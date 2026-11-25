@@ -2991,7 +2991,9 @@ class Throughput(Realm):
                     ClientAnalysis.stats_to_lists(wifi_analysis_stats)
                 total_devices = len(devices)
                 total_disconnects = sum(disconnected)
-                never_connected = sum(1 for connected_count in connected if connected_count == 0)
+                affected = sum(1 for d in disconnected if d > 0)
+                never_connected = sum(1 for phn_name in wifi_analysis_stats
+                                      if wifi_analysis.last_event_is_disconnect(phn_name))
                 plural = "" if total_devices == 1 else "s"
                 if total_devices:
                     if not total_disconnects:
@@ -3000,15 +3002,16 @@ class Throughput(Realm):
                             "test, with no disconnections observed.".format(total=total_devices, s=plural))
                     elif not never_connected:
                         summary.append(
-                            "During the test, clients experienced {n} connect/disconnect event(s); however, "
-                            "all {total} client{s} were able to reconnect successfully by the end of the "
-                            "test.".format(n=total_disconnects, total=total_devices, s=plural))
+                            "During the test, {affected} of {total} client{s} experienced {n} connect/disconnect "
+                            "event(s) in total; every affected client was able to reconnect successfully by the "
+                            "end of the test.".format(affected=affected, total=total_devices, n=total_disconnects, s=plural))
                     else:
                         has_issue = True
                         summary.append(
-                            "During the test, clients experienced {n} connect/disconnect event(s); {never} "
-                            "of {total} client{s} did not reconnect by the end of the test.".format(
-                                n=total_disconnects, never=never_connected, total=total_devices, s=plural))
+                            "During the test, {affected} of {total} client{s} experienced {n} connect/disconnect "
+                            "event(s) in total; {never} of the affected client(s) did not reconnect by the end "
+                            "of the test.".format(affected=affected, total=total_devices, n=total_disconnects,
+                                                   never=never_connected, s=plural))
             except Exception as error:
                 logger.warning("Test summary connectivity bullet could not be computed: %s", error)
 
@@ -3504,10 +3507,21 @@ class Throughput(Realm):
                 parts = entry.split(" ")
                 if parts and parts[-1]:
                     port_to_name[port_name] = parts[-1]
+            resolved_ports = set(devices)
             devices = [port_to_name.get(port_name, port_name) for port_name in devices]
 
             categories = ["Disconnected", "Scans", "Association Attempts", "Association Rejected", "Connected"]
             totals = [sum(disconnected), sum(scanning), sum(connect_attempt), sum(association_rejection), sum(connected)]
+
+            for port_name in self.input_devices_list:
+                if port_name in resolved_ports:
+                    continue
+                devices.append(port_to_name.get(port_name, port_name))
+                connect_attempt.append("N/A")
+                disconnected.append("N/A")
+                scanning.append("N/A")
+                association_rejection.append("N/A")
+                connected.append("N/A")
             # Colors per connection event
             colors = ['#e74c3c', '#f1c40f', '#e67e22', '#95a5a6', '#27ae60']
 
