@@ -676,6 +676,34 @@ class ClientAnalysis(Realm):
             devices.append(stats["port_name"])
         return devices, connect_attempt, disconnected, scanning, association_rejection, connected, remarks, cx_time
 
+    def last_event_is_disconnect(self, phn_name: str) -> Optional[bool]:
+        """Checks if a device was still disconnected at the end of the test.
+
+        Compares the time of the device's last disconnect message with its last
+        connect message, so it works even if the device dropped and reconnected
+        several times.
+
+        Args:
+            phn_name (str): device name, e.g. "1.10.wlan0".
+
+        Returns:
+            bool: True if the last event was a disconnect, False if it was a connect,
+            None if the device had neither.
+
+        Example:
+            analysis.last_event_is_disconnect("1.10.wlan0")
+        """
+        messages = self.device_messages.get(phn_name, {})
+        last_disconnect = max((int(msg["timestamp"]) for msg in messages.get("Disconnected", [])), default=None)
+        last_connect = max((int(msg["timestamp"]) for msg in messages.get("Connected", [])), default=None)
+        if last_disconnect is None and last_connect is None:
+            return None
+        if last_connect is None:
+            return True
+        if last_disconnect is None:
+            return False
+        return last_disconnect > last_connect
+
     def _monitor_loop(self, interval: float) -> None:
         """Watches for new wifi messages and records them against each monitored device.
 
