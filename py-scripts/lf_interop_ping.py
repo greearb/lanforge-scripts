@@ -1666,9 +1666,10 @@ class Ping(Realm):
         duration = str(datetime.timedelta(seconds=int(test_seconds)))
         clients, stations, segments = [], [], []
         for device in self.real_sta_list:
-            sequences = self.bg_packet_results.get(device)
-            if not sequences:
-                continue
+            if device in self.bg_packet_results:
+                sequences = self.bg_packet_results[device]
+            else:  # no ping data for this device, so show it as all dropped in the graph
+                sequences = {}
             spans = []
             covered_until = 0.0
             for sequence in sorted(sequences):
