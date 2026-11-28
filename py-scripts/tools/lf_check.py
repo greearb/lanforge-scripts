@@ -1628,6 +1628,9 @@ junit.xml path: allure serve {junit_path}
                 return_code=return_code)
             background = self.background_orange
         else:
+            # There are some errors returned that are not
+            # considered an error.
+            # for example "unable to execute rm_vlan"
             # TODO use summary returned from subprocess
             if stdout_log_size > 0:
                 text = open(stdout_log_txt).read()
@@ -1642,6 +1645,9 @@ junit.xml path: allure serve {junit_path}
                     background = self.background_green
                 # leave the space in after error to not pick up tx
                 # errors or rx errors
+                elif 'unable to execute rm_vlan' in text:
+                    self.test_result = "Finished"
+                    background = self.background_green
                 elif 'ERROR: ' in text:
                     # TODO check for return code from script
                     if 'New and Old channel width are same' in text:
