@@ -81,6 +81,18 @@ python3 lf_webpage.py --ap_name "Netgear" --mgr 192.168.204.75 --ssid NETGEAR_2G
 --bands 5G --client_type Real --file_size 2MB --device_list 1.12 --robot_test --coordinate 3,4 --robot_ip 192.168.204.101
 --measurement_mode continuous --cycles 2
 
+EXAMPLE-16:
+Command Line Interface to run download scenario with desired resources at desired points with roaming using robo
+python3 lf_webpage.py --mgr 192.168.207.78 --upstream_port eth1 --duration 1m --bands 5G --client_type Real --file_size 2MB
+--robot_ip 192.168.204.144 --coordinate root,node1,node2 --robot_test --do_roaming --cycles 2
+--bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"},"node2":{"2g":"94:A6:7E:74:26:31"}}'
+
+EXAMPLE-17:
+Command Line Interface to run download scenario with roaming using robo and per-client graphs
+python3 lf_webpage.py --mgr 192.168.207.78 --upstream_port eth1 --duration 1m --bands 5G --client_type Real --file_size 2MB
+--robot_ip 192.168.204.144 --coordinate root,node1,node2 --robot_test --do_roaming --cycles 2 --per_client_graphs
+--bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"},"node2":{"2g":"94:A6:7E:74:26:31"}}'
+
 SCRIPT_CLASSIFICATION : Test
 
 SCRIPT_CATEGORIES:   Performance,  Functional,  Report Generation
@@ -131,7 +143,7 @@ import csv
 from lf_base_robo import RobotClass
 from lf_wifi_msgs import ClientAnalysis
 from report_v2.lf_report_v2 import lf_report
-from report_v2.lf_graph_v2 import lf_bar_graph, lf_bar_graph_horizontal, lf_pie_graph
+from report_v2.lf_graph_v2 import lf_bar_graph, lf_bar_graph_horizontal, lf_line_graph, lf_pie_graph
 
 sys.path.append(os.path.join(os.path.abspath(__file__ + "../../../")))
 
@@ -163,7 +175,8 @@ class HttpDownload(Realm):
                  device_list=None, get_url_from_file=None, file_path=None, device_csv_name='', expected_passfail_value=None, file_name=None, group_name=None, profile_name=None, eap_method=None,
                  eap_identity=None, ieee80211=None, ieee80211u=None, ieee80211w=None, enable_pkc=None, bss_transition=None, power_save=None, disable_ofdma=None, roam_ft_ds=None, key_management=None,
                  pairwise=None, private_key=None, ca_cert=None, client_cert=None, pk_passwd=None, pac_file=None, config=False, wait_time=60, get_live_view=False, total_floors=0, robot_test=False,
-                 robot_ip=None, coordinate=None, rotation=None, duration=None, do_bandsteering=False, cycles=None, bssids=None, duration_to_skip=None, measurement_mode="per_point"):
+                 robot_ip=None, coordinate=None, rotation=None, duration=None, do_bandsteering=False, do_roaming=False, cycles=None, bssids=None, roaming_bssids=None,
+                 duration_to_skip=None, measurement_mode="per_point", per_client_graphs=False):
         # super().__init__(lfclient_host=lfclient_host,
         #                  lfclient_port=lfclient_port)
         self.ssid_list = []
@@ -265,11 +278,28 @@ class HttpDownload(Realm):
         self.rx_rate_val = []
         self.max_bytes_rd = []
         self.do_bandsteering = do_bandsteering
+        self.do_roaming = do_roaming
+        self.per_client_graphs = per_client_graphs
         # measurement mode: 'per_point' runs traffic at each point, 'continuous' keeps it running while the robot moves.
-        # Band steering always moves continuously; do_bandsteering only adds the BSSID tracking report.
-        self.is_continuous_run = do_bandsteering or (robot_test and measurement_mode == "continuous")
+        # Band steering and roaming always move continuously; do_bandsteering/do_roaming only add their own tracking report.
+        self.is_continuous_run = do_bandsteering or do_roaming or (robot_test and measurement_mode == "continuous")
         self.cycles = cycles
+        self.cycle_log = []
         self.bssids = bssids.split(',') if bssids else []
+        # {node: {band: bssid}}, e.g. {"root": {"2g": "AA:..", "5g": "BB:.."}, "node1": {"2g": "CC:.."}}
+        self.roaming_bssids = roaming_bssids if roaming_bssids else {}
+        # bssid -> node, used to tell which AP/node a client is currently on
+        self.bssid_to_node = {
+            bssid.strip().lower(): node
+            for node, bands_map in self.roaming_bssids.items()
+            for bssid in bands_map.values()
+        }
+        # bssid -> band (e.g. "2g", "5g", "6g"), from the same --bssids mapping
+        self.bssid_to_band = {
+            bssid.strip().lower(): band
+            for bands_map in self.roaming_bssids.values()
+            for band, bssid in bands_map.items()
+        }
         self.duration_to_skip = duration_to_skip
         self.missing_cx_logged = set()
         self.missing_device_logged = set()
@@ -1807,6 +1837,136 @@ class HttpDownload(Realm):
             report.set_table_dataframe(table_df)
             report.build_table()
 
+    def get_roaming_stats(self, report):
+        """
+        Builds the roaming events table and the roam-count chart. A BSSID change to a
+        different node (self.bssid_to_node) is a roam; a BSSID change within the same
+        node (a band change) is a band steer. Both show up in the events table, tagged
+        by an "Event Type" column; only roams count toward the roam-count chart.
+        """
+
+        report.set_obj_html(_obj_title="Roaming Results", _obj=" ")
+        report.build_objective()
+
+        node_names = list(self.roaming_bssids.keys())
+        if len(node_names) <= 1:
+            node_list_text = "".join(node_names)
+        elif len(node_names) == 2:
+            node_list_text = " and ".join(node_names)
+        else:
+            node_list_text = ", ".join(node_names[:-1]) + ", and " + node_names[-1]
+
+        report.set_obj_html(
+            _obj_title="Roaming Events Distribution Across Access Points",
+            _obj=(
+                "This chart illustrates the distribution of roaming events for each client across the "
+                "access points on the test floor. It provides a summary of client roaming behavior by "
+                "indicating how frequently each device transitioned between {node_list} during the "
+                "test.".format(node_list=node_list_text)
+            )
+        )
+        report.build_objective()
+
+        device_names = []
+        combined_counts = []
+        per_device_tables = []
+
+        for dev_name, df in self.individual_device_data.items():
+            if df.empty:
+                continue
+
+            rename_map = {
+                "timestamp": "TIMESTAMP",
+                "from_coordinate": "From Coordinate",
+                "to_coordinate": "To Coordinate",
+            }
+            df = df.rename(columns=rename_map)
+
+            bssid_series = df["BSSID"].astype(object)
+            previous_bssid = bssid_series.shift()
+            previous_channel = df["Channel"].astype(object).shift()
+            node_series = bssid_series.map(lambda bssid: self.bssid_to_node.get(str(bssid).strip().lower()))
+            previous_node = node_series.shift()
+
+            known = previous_node.notna() & node_series.notna()
+            roamed = known & (previous_node != node_series)
+            band_steered = known & (previous_node == node_series) & (previous_bssid != bssid_series)
+            transitioned = roamed | band_steered
+            filtered_df = df.loc[transitioned]
+
+            from_bssid_list = previous_bssid[transitioned].tolist()
+            bssid_list = filtered_df["BSSID"].tolist()
+            from_node_list = previous_node[transitioned].tolist()
+            node_list = node_series[transitioned].tolist()
+            from_channel_list = previous_channel[transitioned].tolist()
+            channel_list = filtered_df["Channel"].tolist()
+            timestamp_list = filtered_df["TIMESTAMP"].tolist()
+            from_coordinate_list = (
+                filtered_df["From Coordinate"].tolist() if "From Coordinate" in df.columns else []
+            )
+            to_coordinate_list = (
+                filtered_df["To Coordinate"].tolist() if "To Coordinate" in df.columns else []
+            )
+            event_type_list = ["Roaming" if is_roam else "Band Steering" for is_roam in roamed[transitioned].tolist()]
+
+            node_counts = Counter(node_series[roamed].tolist())
+            device_names.append(dev_name)
+            combined_counts.append([float(node_counts.get(node, 0)) for node in node_names])
+
+            per_device_tables.append((dev_name, {
+                "Timestamp": timestamp_list,
+                "Event Type": event_type_list,
+                "From Node": from_node_list,
+                "From BSSID": from_bssid_list,
+                "To Node": node_list,
+                "To BSSID": bssid_list,
+                "From Channel": from_channel_list,
+                "To Channel": channel_list,
+                "From Coordinate": from_coordinate_list,
+                "To Coordinate": to_coordinate_list
+            }))
+
+        if device_names:
+            base_colors = ['steelblue', 'orange', 'seagreen', 'firebrick', 'purple',
+                           'saddlebrown', 'orchid', 'gray', 'olive', 'teal']
+            bar_colors = [base_colors[i % len(base_colors)] for i in range(len(device_names))]
+            graph = lf_bar_graph(_data_set=combined_counts,
+                                 _xaxis_name="Node",
+                                 _yaxis_name="Number of Roams",
+                                 _xaxis_categories=node_names,
+                                 _graph_image_name="roam_count_combined",
+                                 _label=device_names,
+                                 _xaxis_step=1,
+                                 _graph_title="Roam count – All Devices",
+                                 _title_size=16,
+                                 _color_edge='black',
+                                 _bar_width=min(0.8 / len(device_names), 0.25),
+                                 _figsize=(12, 6),
+                                 _legend_loc="best",
+                                 _legend_box=(1.0, 1.0),
+                                 _dpi=96,
+                                 _show_bar_value=True,
+                                 _enable_csv=True,
+                                 _color=bar_colors,
+                                 _color_name=bar_colors,
+                                 _force_series_colors=True,
+                                 )
+
+            graph_png = graph.build_bar_graph()
+            report.set_graph_image(graph_png)
+            report.move_graph_image()
+            report.set_csv_filename(graph.graph_image_name)
+            report.move_csv_file()
+            report.build_graph()
+
+        for dev_name, table_df in per_device_tables:
+            report.set_obj_html(
+                _obj_title=f"Roaming Results for {dev_name}",
+                _obj=" ")
+            report.build_objective()
+            report.set_table_dataframe(pd.DataFrame(table_df))
+            report.build_table()
+
     # (minimum score %, rating, badge colour), highest first
     SCORE_RATING_BANDS = [
         (90, "Excellent", "#1a7a2e"),
@@ -1971,6 +2131,18 @@ class HttpDownload(Realm):
                 "failure rate. The goal is to ensure that the AP can reliably manage HTTP traffic for multiple Real "
                 "clients while maintaining responsive and consistent control of IoT devices."
             )
+        elif self.do_roaming:
+            report.set_obj_html(
+                "Test Overview",
+                "The Candela HTTP Test with Roaming evaluates an Access Point's ability to deliver "
+                "consistent HTTP download performance and maintain seamless client connectivity during "
+                "roaming. Real client devices perform continuous file downloads while moving between the "
+                "coverage areas of multiple APs. The test measures download success, download time, RSSI, "
+                "and client connectivity to verify that the APs provide uninterrupted service and smooth "
+                "handoffs throughout the test. An optimally performing AP deployment should enable clients "
+                "to roam seamlessly between APs with minimal latency and negligible impact on HTTP "
+                "performance."
+            )
         elif self.client_type == "Real":
             report.set_obj_html("Test Overview",
                                 "The HTTP test evaluates the Access Point’s ability to support multiple real Wi-Fi clients "
@@ -2017,6 +2189,21 @@ class HttpDownload(Realm):
             report.write_pdf(_orientation="Landscape")
             logger.info("Monitoring Duration: %s", self.format_monitoring_duration())
             return
+        if self.do_roaming and self.roaming_bssids:
+            report.set_table_title("Roaming APs / BSSIDs")
+            report.build_table_title()
+            nodes, node_bands, ap_bssids = [], [], []
+            for node, band_map in self.roaming_bssids.items():
+                for band, bssid in band_map.items():
+                    nodes.append(node)
+                    node_bands.append(band.upper())
+                    ap_bssids.append(bssid)
+            report.set_table_dataframe(pd.DataFrame({
+                'AP / Node': nodes,
+                'Band': node_bands,
+                'BSSID': ap_bssids,
+            }))
+            report.build_table()
         if self.do_bandsteering:
             self.add_bandsteering_summary_to_report(report)
             self.get_bandsteering_stats(report)
@@ -2033,6 +2220,108 @@ class HttpDownload(Realm):
                     'Band': node_bands,
                 }))
                 report.build_table()
+        if self.do_roaming:
+            self.get_roaming_stats(report)
+        if (self.do_roaming or self.do_bandsteering) and self.cycle_log:
+            report.set_table_title("{} Cycle Summary".format("Roaming" if self.do_roaming else "Band Steering"))
+            report.build_table_title()
+            report.set_custom_html("<p>Total Cycles Completed: {} of {}</p>".format(len(self.cycle_log), self.cycles))
+            report.build_custom()
+            cycle_numbers, start_times, end_times, time_taken = [], [], [], []
+            for cycle_num, start, end in self.cycle_log:
+                cycle_numbers.append(cycle_num)
+                start_times.append(start.strftime("%d/%m %I:%M:%S %p"))
+                end_times.append(end.strftime("%d/%m %I:%M:%S %p"))
+                total_seconds = int((end - start).total_seconds())
+                minutes, seconds = divmod(total_seconds, 60)
+                time_taken.append("{} min {:02d} sec".format(minutes, seconds))
+            report.set_table_dataframe(pd.DataFrame({
+                "Iteration": cycle_numbers,
+                "Start Time": start_times,
+                "End Time": end_times,
+                "Time Taken": time_taken,
+            }))
+            report.build_table()
+        if (self.do_roaming or self.do_bandsteering) and self.per_client_graphs:
+            band_categories = ["2.4 GHz", "5 GHz", "6 GHz"]
+            band_key_to_index = {'2': 0, '5': 1, '6': 2}
+            for dev_name, df in self.individual_device_data.items():
+                if df.empty:
+                    continue
+                client_timestamps = df['TIMESTAMP'].values.tolist()
+                client_channel = df['Channel'].values.tolist()
+                client_bssid = df['BSSID'].values.tolist()
+                client_rssi = pd.to_numeric(df['RSSI'], errors='coerce').tolist()
+
+                def band_index(bssid, channel, band_key_to_index=band_key_to_index):
+                    if self.do_roaming:
+                        band_key = self.bssid_to_band.get(str(bssid).strip().lower())
+                        digits = ''.join(ch for ch in (band_key or '') if ch.isdigit())
+                        if digits in band_key_to_index:
+                            return band_key_to_index[digits]
+                    try:
+                        return 0 if int(channel) <= 14 else 1
+                    except (TypeError, ValueError):
+                        return 0
+
+                client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
+
+                report.set_obj_html(
+                    _obj_title=f"Real Time Band - {dev_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi band {dev_name} was connected to "
+                         f"throughout the test. The X-axis represents time, while the Y-axis "
+                         f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
+                report.build_objective()
+                graph_png = lf_line_graph(
+                    _data_set=[client_band],
+                    _xaxis_name="Time",
+                    _yaxis_name="Band",
+                    _xaxis_categories=client_timestamps,
+                    _yaxis_categories=band_categories,
+                    _label=["Band"],
+                    _graph_image_name=f"line_graph_band_{dev_name}",
+                ).build_line_graph()
+                report.set_graph_image(graph_png)
+                report.move_graph_image()
+                report.build_graph()
+
+                report.set_obj_html(
+                    _obj_title=f"Real Time WiFi Channel - {dev_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi channel {dev_name} was connected to "
+                         f"throughout the test. The X-axis represents time, while the Y-axis "
+                         f"indicates the channel number.")
+                report.build_objective()
+                graph_png = lf_line_graph(
+                    _data_set=[client_channel],
+                    _xaxis_name="Time",
+                    _yaxis_name="WiFi Channel",
+                    _xaxis_categories=client_timestamps,
+                    _label=["Channel"],
+                    _graph_image_name=f"line_graph_channel_{dev_name}",
+                ).build_line_graph()
+                report.set_graph_image(graph_png)
+                report.move_graph_image()
+                report.build_graph()
+
+                report.set_obj_html(
+                    _obj_title=f"Real Time RSSI - {dev_name}",
+                    _obj=f"The graph below illustrates the received signal strength (RSSI) of "
+                         f"{dev_name} throughout the test, against a -75 dBm reference threshold. "
+                         f"The X-axis represents time, while the Y-axis indicates the signal "
+                         f"strength in dBm.")
+                report.build_objective()
+                graph_png = lf_line_graph(
+                    _data_set=[client_rssi, [-75] * len(client_rssi)],
+                    _xaxis_name="Time",
+                    _yaxis_name="RSSI (dBm)",
+                    _xaxis_categories=client_timestamps,
+                    _label=["RSSI", "-75 dBm threshold"],
+                    _dashed=[False, True],
+                    _graph_image_name=f"line_graph_rssi_{dev_name}",
+                ).build_line_graph()
+                report.set_graph_image(graph_png)
+                report.move_graph_image()
+                report.build_graph()
         if self.client_type == "Real":
             # Keep channel/mode/ssid/mac index-aligned with self.devices
             self.get_device_port_details()
@@ -2950,8 +3239,11 @@ class HttpDownload(Realm):
             self.robot_obj.do_bandsteering = True
             self.start()
             curr_cycle = 1
+            cycle_start_time = datetime.now()
+            cycle_just_closed = False
             logger.info("Starting cycle {} of {}".format(curr_cycle, self.cycles))
             for coordinate in cycle_coords:
+                cycle_just_closed = False
                 if test_stopped_by_user or self.all_devices_stopped:
                     break
                 # Check for battery status before moving to next coordinate
@@ -2964,7 +3256,9 @@ class HttpDownload(Realm):
                 if abort:
                     break
                 if self.all_devices_stopped:
-                    if self.do_bandsteering:
+                    if self.do_roaming:
+                        logger.warning("Roaming test stopped because no devices recovered within 40 seconds.")
+                    elif self.do_bandsteering:
                         logger.warning("Band-steering test stopped because no devices recovered within 40 seconds.")
                     else:
                         logger.warning("Robot HTTP test with continuous measurement stopped because no devices recovered within 40 seconds.")
@@ -2972,12 +3266,18 @@ class HttpDownload(Realm):
                 if robo_moved:
                     logger.info("Reached the coordinate {}".format(coordinate))
                 if coordinate == self.coordinate_list[0]:
+                    cycle_end_time = datetime.now()
+                    self.cycle_log.append((curr_cycle, cycle_start_time, cycle_end_time))
                     logger.info("Completed cycle {} of {}".format(curr_cycle, self.cycles))
                     curr_cycle += 1
+                    cycle_start_time = cycle_end_time
+                    cycle_just_closed = True
                     if curr_cycle > int(self.cycles):
                         logger.info("Completed all {} cycles".format(self.cycles))
                     else:
                         logger.info("Starting cycle {} of {}".format(curr_cycle, self.cycles))
+            if curr_cycle <= int(self.cycles) and not cycle_just_closed:
+                self.cycle_log.append((curr_cycle, cycle_start_time, datetime.now()))
             self.stop()
             return
         for coordinate in range(len(self.coordinate_list)):
@@ -3305,6 +3605,18 @@ def main():
     python3 lf_webpage.py --ap_name "Netgear" --mgr 192.168.204.78 --ssid NETGEAR_2G_wpa2 --security wpa2 --passwd Password@123
     --upstream_port eth1 --duration 10m --bands 5G --client_type Real --file_size 2MB --robot_ip 192.168.204.101 --coordinate 3,4 --rotation 30,45 --robot_test
 
+    EXAMPLE-9:
+    Command Line Interface to run download scenario with desired resources at desired points with roaming using robo
+    python3 lf_webpage.py --mgr 192.168.207.78 --upstream_port eth1 --duration 1m --bands 5G --client_type Real --file_size 2MB
+    --robot_ip 192.168.204.144 --coordinate root,node1,node2 --robot_test --do_roaming --cycles 2
+    --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"},"node2":{"2g":"94:A6:7E:74:26:31"}}'
+
+    EXAMPLE-10:
+    Command Line Interface to run download scenario with roaming using robo and per-client graphs
+    python3 lf_webpage.py --mgr 192.168.207.78 --upstream_port eth1 --duration 1m --bands 5G --client_type Real --file_size 2MB
+    --robot_ip 192.168.204.144 --coordinate root,node1,node2 --robot_test --do_roaming --cycles 2 --per_client_graphs
+    --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"},"node2":{"2g":"94:A6:7E:74:26:31"}}'
+
     Verified CLI:
     python3 lf_webpage.py --ap_name "Netgear1234" --mgr 192.168.200.38 --fiveg_ssid NETGEAR_5G --fiveg_security wpa2
     --fiveg_passwd Password@123 --fiveg_radio 1.1.wiphy1 --upstream_port 1.1.eth2 --duration 1m --bands 5G
@@ -3488,12 +3800,18 @@ def main():
     optional.add_argument('--coordinate', type=str, default='', help="The coordinate contains list of coordinates to be ")
     optional.add_argument('--rotation', type=str, default='', help="The set of angles to rotate at a particular point")
     optional.add_argument('--do_bandsteering', help='Enable bandsteering', action='store_true')
+    optional.add_argument('--do_roaming', help='Enable roaming (always a continuous robot run). --bssids must then be a JSON string mapping each node '
+                                               'to its band BSSIDs, e.g. \'{"root":{"2g":"AA:BB:CC:DD:EE:11","5g":"AA:BB:CC:DD:EE:22"},'
+                                               '"node1":{"2g":"AA:BB:CC:DD:EE:33"}}\'', action='store_true')
+    optional.add_argument('--per_client_graphs', action='store_true',
+                          help='Add per-client Band/WiFi Channel/RSSI graphs during bandsteering/roaming runs. Off by default.')
     optional.add_argument('--measurement_mode', choices=['per_point', 'continuous'], default='per_point',
                           help="Robot measurement mode: 'per_point' runs the test at each point (and angle), "
                                "'continuous' keeps the test running while the robot moves through the points --cycles times "
                                "(--duration is not used and defaults to 1m)")
     optional.add_argument('--cycles', type=int, default=1, help='No of times the robot goes through the points in a continuous or band steering run')
-    optional.add_argument('--bssids', type=str, default='', help='hostname for where Robot server is running')
+    optional.add_argument('--bssids', type=str, default='', help='Comma separated list of BSSIDs to be used for the test. '
+                                                                 'With --do_roaming, a JSON string of {node: {band: bssid}} instead - see --do_roaming help')
     optional.add_argument("--duration_to_skip", type=int, help='Specify the maximum time in seconds to skip a point if there is an obstacle', default=60)
 
     help_summary = '''\
@@ -3533,8 +3851,21 @@ times the file is downloaded.
         iot_increment = args.iot_increment
 
     validate_args(args)
+
+    roaming_bssids = {}
+    if args.do_roaming:
+        if args.bssids:
+            try:
+                roaming_bssids = json.loads(args.bssids)
+            except json.JSONDecodeError as e:
+                logger.error("--bssids must be a JSON string like "
+                             "'{\"root\":{\"2g\":\"AA:BB:CC:DD:EE:11\"},\"node1\":{\"2g\":\"AA:BB:CC:DD:EE:22\"}}' "
+                             "when --do_roaming is set: %s", e)
+                exit(1)
+        args.bssids = ""
+
     # Continuous robot run lasts until the robot finishes its laps, so --duration is optional there (default 1m)
-    if not args.duration and (args.do_bandsteering or (args.robot_test and args.measurement_mode == "continuous")):
+    if not args.duration and (args.do_bandsteering or args.do_roaming or (args.robot_test and args.measurement_mode == "continuous")):
         args.duration = "1m"
     if args.duration.endswith('s') or args.duration.endswith('S'):
         args.duration = int(args.duration[0:-1])
@@ -3649,10 +3980,13 @@ times the file is downloaded.
                             rotation=args.rotation,
                             duration=args.duration,
                             do_bandsteering=args.do_bandsteering,
+                            do_roaming=args.do_roaming,
                             cycles=args.cycles,
                             bssids=args.bssids,
+                            roaming_bssids=roaming_bssids,
                             duration_to_skip=args.duration_to_skip,
-                            measurement_mode=args.measurement_mode
+                            measurement_mode=args.measurement_mode,
+                            per_client_graphs=args.per_client_graphs
                             )
         if args.client_type == "Real":
             if not isinstance(args.device_list, list):
