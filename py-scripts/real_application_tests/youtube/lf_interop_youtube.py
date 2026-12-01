@@ -102,6 +102,18 @@
     python3 lf_interop_youtube.py --mgr 192.168.207.78 --url "https://youtu.be/BHACKCNDMW8?si=mjPduPJ5a7KmCUAS" --upstream_port 192.168.204.90 --res 144p
     --do_robo --robo_ip 192.168.200.101 --coordinates 3,2,1 --robot_wait_duration 1 --measurement_mode continuous --cycles 2
 
+    Example-11:
+    Command Line Interface to run the Test with Robo roaming between nodes
+    python3 lf_interop_youtube.py --mgr 192.168.207.78 --url "https://youtu.be/BHACKCNDMW8?si=mjPduPJ5a7KmCUAS" --upstream_port 192.168.204.90 --res 144p
+    --do_robo --robo_ip 192.168.200.101 --coordinates root,node1,node2 --robot_wait_duration 1 --do_roaming --cycles 2
+    --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"}}'
+
+    Example-12:
+    Command Line Interface to run the Test with Robo roaming between nodes and per-client graphs
+    python3 lf_interop_youtube.py --mgr 192.168.207.78 --url "https://youtu.be/BHACKCNDMW8?si=mjPduPJ5a7KmCUAS" --upstream_port 192.168.204.90 --res 144p
+    --do_robo --robo_ip 192.168.200.101 --coordinates root,node1,node2 --robot_wait_duration 1 --do_roaming --cycles 2 --per_client_graphs
+    --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"}}'
+
 
 
     SCRIPT CLASSIFICATION: Test
@@ -170,7 +182,7 @@ DeviceConfig = importlib.import_module("py-scripts.DeviceConfig")
 
 # Importing report and LANforge modules
 from report_v2.lf_report_v2 import lf_report  # noqa: E402
-from report_v2.lf_graph_v2 import lf_bar_graph, lf_bar_graph_horizontal, lf_pie_graph  # noqa: E402
+from report_v2.lf_graph_v2 import lf_bar_graph, lf_bar_graph_horizontal, lf_line_graph, lf_pie_graph  # noqa: E402
 lf_base_interop_profile = importlib.import_module("py-scripts.lf_base_interop_profile")
 robo_base_class = importlib.import_module("py-scripts.lf_base_robo")
 lf_interop_ping = importlib.import_module("py-scripts.lf_interop_ping")
@@ -235,6 +247,9 @@ class Youtube(Realm):
                  cycles=None,
                  bssids=None,
                  do_bandsteering=False,
+                 do_roaming=False,
+                 roaming_bssids=None,
+                 per_client_graphs=False,
                  measurement_mode="per_point",
                  current_cord="",
                  current_angle="NA",
@@ -318,10 +333,27 @@ class Youtube(Realm):
         self.device_names = []
         self.resolution = resolution
         self.do_bandsteering = do_bandsteering
+        self.do_roaming = do_roaming
+        self.per_client_graphs = per_client_graphs
         # measurement mode: 'per_point' plays at each point, 'continuous' keeps the video playing while the robot moves.
-        # Band steering always moves continuously; do_bandsteering only adds the BSSID tracking report.
-        self.is_continuous_run = do_bandsteering or (do_robo and measurement_mode == "continuous")
+        # Band steering and roaming always move continuously; do_bandsteering/do_roaming only add their own tracking report.
+        self.is_continuous_run = do_bandsteering or do_roaming or (do_robo and measurement_mode == "continuous")
+        self.cycle_log = []
         self.bssids = bssids or []
+        # {node: {band: bssid}}, e.g. {"root": {"2g": "AA:..", "5g": "BB:.."}, "node1": {"2g": "CC:.."}}
+        self.roaming_bssids = roaming_bssids if roaming_bssids else {}
+        # bssid -> node, used to tell which AP/node a client is currently on
+        self.bssid_to_node = {
+            bssid.strip().lower(): node
+            for node, bands_map in self.roaming_bssids.items()
+            for bssid in bands_map.values()
+        }
+        # bssid -> band (e.g. "2g", "5g", "6g"), from the same --bssids mapping
+        self.bssid_to_band = {
+            bssid.strip().lower(): band
+            for bands_map in self.roaming_bssids.values()
+            for band, bssid in bands_map.items()
+        }
         self.ap_name = ap_name
         self.ssid = ssid
         self.security = security
@@ -369,7 +401,7 @@ class Youtube(Realm):
             self.csv_headers.append("Angle")
         if self.is_continuous_run:
             self.csv_headers.extend([
-                "BSSID", "Channel", "X", "Y", "From_Coord", "To_Coord"
+                "BSSID", "Channel", "RSSI", "X", "Y", "From_Coord", "To_Coord"
             ])
 
         if self.has_virtual_clients:
@@ -1532,9 +1564,11 @@ class Youtube(Realm):
                         if sta_name in lf_wifi_map:
                             stats["BSSID"] = lf_wifi_map[sta_name]["BSSID"]
                             stats["Channel"] = lf_wifi_map[sta_name]["Channel"]
+                            stats["RSSI"] = lf_wifi_map[sta_name]["RSSI"]
                         else:
                             stats["BSSID"] = "NA"
                             stats["Channel"] = "NA"
+                            stats["RSSI"] = "NA"
 
                         x, y, _fromc, _toc = self.robo_obj.get_robot_pose()
                         stats["X"] = x
@@ -2023,6 +2057,156 @@ class Youtube(Realm):
             report.set_obj_html(_obj_title="Charging Timestamps",
                                 _obj="Robot did not went to charge during this test")
             report.build_objective()
+
+    def get_roaming_stats(self, report=None):
+        """
+        Builds the roaming events table and the roam-count chart. A BSSID change to a
+        different node (self.bssid_to_node) is a roam; a BSSID change within the same
+        node (a band change) is a band steer. Both show up in the events table, tagged
+        by an "Event Type" column; only roams count toward the roam-count chart.
+        """
+        if report is None:
+            logging.error("Roaming report: report object is None")
+            return
+
+        report_dir = self.report_path_date_time
+        if not report_dir or not os.path.isdir(report_dir):
+            logging.error(f"Roaming report: invalid report dir: {report_dir}")
+            return
+
+        csv_files = glob.glob(os.path.join(report_dir, "*_youtube_stats_report.csv"))
+        if not csv_files:
+            logging.warning("No youtube_stats_report CSVs found in report dir for roaming")
+            return
+
+        report.set_obj_html(_obj_title="Roaming Results", _obj=" ")
+        report.build_objective()
+
+        node_names = list(self.roaming_bssids.keys())
+        if len(node_names) <= 1:
+            node_list_text = "".join(node_names)
+        elif len(node_names) == 2:
+            node_list_text = " and ".join(node_names)
+        else:
+            node_list_text = ", ".join(node_names[:-1]) + ", and " + node_names[-1]
+
+        report.set_obj_html(
+            _obj_title="Roaming Events Distribution Across Access Points",
+            _obj=(
+                "This chart illustrates the distribution of roaming events for each client across the "
+                "access points on the test floor. It provides a summary of client roaming behavior by "
+                "indicating how frequently each device transitioned between {node_list} during the "
+                "test.".format(node_list=node_list_text)
+            )
+        )
+        report.build_objective()
+
+        def to_node(bssid):
+            return self.bssid_to_node.get(str(bssid).strip().lower()) if bssid != "NA" else None
+
+        device_names = []
+        combined_counts = []
+        per_device_tables = []
+
+        for csv_file_path in csv_files:
+            try:
+                df = pd.read_csv(csv_file_path, dtype={"From_Coord": str, "To_Coord": str})
+            except Exception as e:
+                logging.error(f"Unable to read CSV {csv_file_path}: {e}", exc_info=True)
+                continue
+
+            required_cols = {"TimeStamp", "BSSID", "From_Coord", "To_Coord", "Channel"}
+            if not required_cols.issubset(df.columns):
+                logging.warning(f"Skipping {csv_file_path}: missing {required_cols - set(df.columns)}")
+                continue
+
+            device_name = os.path.basename(csv_file_path).split("_youtube_stats_report")[0]
+
+            df["BSSID"] = df["BSSID"].fillna("NA").astype(str)
+            df["TimeStamp"] = df["TimeStamp"].fillna("NA").astype(str)
+            df["From_Coord"] = df["From_Coord"].fillna("NA").astype(str)
+            df["To_Coord"] = df["To_Coord"].fillna("NA").astype(str)
+            df["Channel"] = df["Channel"].fillna("NA").astype(str)
+
+            bssid_series = df["BSSID"]
+            previous_bssid = bssid_series.shift()
+            previous_channel = df["Channel"].shift()
+            node_series = bssid_series.map(to_node)
+            previous_node = node_series.shift()
+
+            known = previous_node.notna() & node_series.notna()
+            roamed = known & (previous_node != node_series)
+            band_steered = known & (previous_node == node_series) & (previous_bssid != bssid_series)
+            transitioned = roamed | band_steered
+            filtered_df = df.loc[transitioned]
+
+            from_bssid_list = previous_bssid[transitioned].tolist()
+            bssid_list = filtered_df["BSSID"].tolist()
+            from_node_list = previous_node[transitioned].tolist()
+            node_list = node_series[transitioned].tolist()
+            from_channel_list = previous_channel[transitioned].tolist()
+            channel_list = filtered_df["Channel"].tolist()
+            timestamp_list = filtered_df["TimeStamp"].tolist()
+            from_coordinate_list = filtered_df["From_Coord"].tolist()
+            to_coordinate_list = filtered_df["To_Coord"].tolist()
+            event_type_list = ["Roaming" if is_roam else "Band Steering" for is_roam in roamed[transitioned].tolist()]
+
+            node_counts = Counter(node_series[roamed].tolist())
+            device_names.append(device_name)
+            combined_counts.append([float(node_counts.get(node, 0)) for node in node_names])
+
+            per_device_tables.append((device_name, {
+                "TimeStamp": timestamp_list,
+                "Event Type": event_type_list,
+                "From Node": from_node_list,
+                "From BSSID": from_bssid_list,
+                "To Node": node_list,
+                "To BSSID": bssid_list,
+                "From Channel": from_channel_list,
+                "To Channel": channel_list,
+                "From Coordinate": from_coordinate_list,
+                "To Coordinate": to_coordinate_list,
+            }))
+
+        if device_names:
+            base_colors = ['steelblue', 'orange', 'seagreen', 'firebrick', 'purple',
+                           'saddlebrown', 'orchid', 'gray', 'olive', 'teal']
+            bar_colors = [base_colors[i % len(base_colors)] for i in range(len(device_names))]
+            graph = lf_bar_graph(_data_set=combined_counts,
+                                 _xaxis_name="Node",
+                                 _yaxis_name="Number of Roams",
+                                 _xaxis_categories=node_names,
+                                 _graph_image_name="youtube_roam_count_combined",
+                                 _label=device_names,
+                                 _xaxis_step=1,
+                                 _graph_title="Roam count – All Devices",
+                                 _title_size=16,
+                                 _color_edge='black',
+                                 _bar_width=min(0.8 / len(device_names), 0.25),
+                                 _figsize=(12, 6),
+                                 _legend_loc="best",
+                                 _legend_box=(1.0, 1.0),
+                                 _dpi=96,
+                                 _show_bar_value=True,
+                                 _enable_csv=True,
+                                 _color=bar_colors,
+                                 _color_name=bar_colors,
+                                 )
+
+            graph_png = graph.build_bar_graph()
+            report.set_graph_image(graph_png)
+            report.move_graph_image()
+            report.set_csv_filename(graph.graph_image_name)
+            report.move_csv_file()
+            report.build_graph()
+
+        for device_name, table_df in per_device_tables:
+            report.set_obj_html(
+                _obj_title=f"Roaming Results for {device_name}",
+                _obj=" ")
+            report.build_objective()
+            report.set_table_dataframe(pd.DataFrame(table_df))
+            report.build_table()
 
     @staticmethod
     def _resolution_label(value):
@@ -2841,6 +3025,20 @@ class Youtube(Realm):
                     "IoT device operations with consistent responsiveness and control."
                 )
             )
+        elif self.do_roaming:
+            self.report.set_obj_html(
+                _obj_title='Test Overview',
+                _obj=(
+                    "The Candela YouTube Streaming Test with Roaming evaluates an Access Point's ability to "
+                    "deliver consistent video playback quality and maintain seamless client connectivity "
+                    "during roaming. Real client devices continuously stream YouTube video while moving "
+                    "between the coverage areas of multiple APs. The test measures video resolution, buffer "
+                    "health, dropped frames, and RSSI to verify that the APs provide uninterrupted service and "
+                    "smooth handoffs throughout the test. An optimally performing AP deployment should enable "
+                    "clients to roam seamlessly between APs with minimal latency and negligible impact on "
+                    "playback quality."
+                )
+            )
         else:
             self.report.set_obj_html(
                 _obj_title='Test Overview',
@@ -3157,8 +3355,135 @@ class Youtube(Realm):
         if iot_summary:
             add_iot_report_section(self.report, iot_summary)
 
+        if self.do_roaming and self.roaming_bssids:
+            self.report.set_table_title("Roaming APs / BSSIDs")
+            self.report.build_table_title()
+            nodes, node_bands, ap_bssids = [], [], []
+            for node, band_map in self.roaming_bssids.items():
+                for band, bssid in band_map.items():
+                    nodes.append(node)
+                    node_bands.append(band.upper())
+                    ap_bssids.append(bssid)
+            self.report.set_table_dataframe(pd.DataFrame({
+                'AP / Node': nodes,
+                'Band': node_bands,
+                'BSSID': ap_bssids,
+            }))
+            self.report.build_table()
         if self.do_bandsteering:
             self.add_bandsteering_report_section(report=self.report)
+        if self.do_roaming:
+            self.get_roaming_stats(report=self.report)
+        if self.is_continuous_run and self.cycle_log:
+            self.report.set_table_title("{} Cycle Summary".format("Roaming" if self.do_roaming else "Band Steering"))
+            self.report.build_table_title()
+            self.report.set_custom_html("<p>Total Cycles Completed: {} of {}</p>".format(len(self.cycle_log), self.cycles))
+            self.report.build_custom()
+            cycle_numbers, start_times, end_times, time_taken = [], [], [], []
+            for cycle_num, start, end in self.cycle_log:
+                cycle_numbers.append(cycle_num)
+                start_times.append(start.strftime("%d/%m %I:%M:%S %p"))
+                end_times.append(end.strftime("%d/%m %I:%M:%S %p"))
+                total_seconds = int((end - start).total_seconds())
+                minutes, seconds = divmod(total_seconds, 60)
+                time_taken.append("{} min {:02d} sec".format(minutes, seconds))
+            self.report.set_table_dataframe(pd.DataFrame({
+                "Iteration": cycle_numbers,
+                "Start Time": start_times,
+                "End Time": end_times,
+                "Time Taken": time_taken,
+            }))
+            self.report.build_table()
+        if self.is_continuous_run and self.per_client_graphs:
+            band_categories = ["2.4 GHz", "5 GHz", "6 GHz"]
+            band_key_to_index = {'2': 0, '5': 1, '6': 2}
+            report_dir = self.report_path_date_time
+            csv_files = glob.glob(os.path.join(report_dir, "*_youtube_stats_report.csv")) if report_dir else []
+            for csv_file_path in csv_files:
+                try:
+                    client_df = pd.read_csv(csv_file_path)
+                except Exception as e:
+                    logging.error(f"Unable to read CSV {csv_file_path}: {e}", exc_info=True)
+                    continue
+                required_cols = {"TimeStamp", "BSSID", "Channel", "RSSI"}
+                if not required_cols.issubset(client_df.columns) or client_df.empty:
+                    continue
+                device_name = os.path.basename(csv_file_path).split("_youtube_stats_report")[0]
+
+                client_timestamps = client_df["TimeStamp"].values.tolist()
+                client_channel = client_df["Channel"].values.tolist()
+                client_bssid = client_df["BSSID"].values.tolist()
+                client_rssi = pd.to_numeric(client_df["RSSI"], errors='coerce').tolist()
+
+                def band_index(bssid, channel, band_key_to_index=band_key_to_index):
+                    if self.do_roaming:
+                        band_key = self.bssid_to_band.get(str(bssid).strip().lower())
+                        digits = ''.join(ch for ch in (band_key or '') if ch.isdigit())
+                        if digits in band_key_to_index:
+                            return band_key_to_index[digits]
+                    try:
+                        return 0 if int(channel) <= 14 else 1
+                    except (TypeError, ValueError):
+                        return 0
+
+                client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
+
+                self.report.set_obj_html(
+                    _obj_title=f"Real Time Band - {device_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi band {device_name} was connected to "
+                         f"throughout the test. The X-axis represents time, while the Y-axis "
+                         f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
+                self.report.build_objective()
+                graph_png = lf_line_graph(
+                    _data_set=[client_band],
+                    _xaxis_name="Time",
+                    _yaxis_name="Band",
+                    _xaxis_categories=client_timestamps,
+                    _yaxis_categories=band_categories,
+                    _label=["Band"],
+                    _graph_image_name=f"youtube_line_graph_band_{device_name}",
+                ).build_line_graph()
+                self.report.set_graph_image(graph_png)
+                self.report.move_graph_image()
+                self.report.build_graph()
+
+                self.report.set_obj_html(
+                    _obj_title=f"Real Time WiFi Channel - {device_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi channel {device_name} was connected to "
+                         f"throughout the test. The X-axis represents time, while the Y-axis "
+                         f"indicates the channel number.")
+                self.report.build_objective()
+                graph_png = lf_line_graph(
+                    _data_set=[client_channel],
+                    _xaxis_name="Time",
+                    _yaxis_name="WiFi Channel",
+                    _xaxis_categories=client_timestamps,
+                    _label=["Channel"],
+                    _graph_image_name=f"youtube_line_graph_channel_{device_name}",
+                ).build_line_graph()
+                self.report.set_graph_image(graph_png)
+                self.report.move_graph_image()
+                self.report.build_graph()
+
+                self.report.set_obj_html(
+                    _obj_title=f"Real Time RSSI - {device_name}",
+                    _obj=f"The graph below illustrates the received signal strength (RSSI) of "
+                         f"{device_name} throughout the test, against a -75 dBm reference threshold. "
+                         f"The X-axis represents time, while the Y-axis indicates the signal "
+                         f"strength in dBm.")
+                self.report.build_objective()
+                graph_png = lf_line_graph(
+                    _data_set=[client_rssi, [-75] * len(client_rssi)],
+                    _xaxis_name="Time",
+                    _yaxis_name="RSSI (dBm)",
+                    _xaxis_categories=client_timestamps,
+                    _label=["RSSI", "-75 dBm threshold"],
+                    _dashed=[False, True],
+                    _graph_image_name=f"youtube_line_graph_rssi_{device_name}",
+                ).build_line_graph()
+                self.report.set_graph_image(graph_png)
+                self.report.move_graph_image()
+                self.report.build_graph()
 
         # Keep configuration last, matching the approved report sequence.
         self._build_configuration_card(self.report, test_setup_info)
@@ -3829,8 +4154,13 @@ class Youtube(Realm):
                 )
 
     def perform_robo_bandsteering_test(self):
-        # Continuous robot run: band steering keeps its own wording, otherwise it is a continuous measurement
-        if self.do_bandsteering:
+        # Continuous robot run: band steering/roaming keep their own wording, otherwise it is a continuous measurement
+        if self.do_roaming:
+            logging.info(
+                "Starting roaming robot YouTube test at %s",
+                datetime.now().astimezone().isoformat(timespec="seconds"),
+            )
+        elif self.do_bandsteering:
             logging.info(
                 "Starting band-steering robot YouTube test at %s",
                 datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -3846,8 +4176,11 @@ class Youtube(Realm):
         coordinate_list_with_robo = self.robo_obj.get_coordinates_list()
         self.wait_stop_aware(5, "before coordinate traversal")
         curr_cycle = 1
+        cycle_start_time = datetime.now()
+        cycle_just_closed = False
         logger.info("Starting cycle {} of {}".format(curr_cycle, self.cycles))
         for coordinate in coordinate_list_with_robo:
+            cycle_just_closed = False
             if self.stop_signal:
                 break
             logging.info(f"Moving robot to coordinate: {coordinate}")
@@ -3873,8 +4206,12 @@ class Youtube(Realm):
             if abort:
                 break
             if coordinate == self.coordinates_list[0]:
+                cycle_end_time = datetime.now()
+                self.cycle_log.append((curr_cycle, cycle_start_time, cycle_end_time))
                 logger.info("Completed cycle {} of {}".format(curr_cycle, self.cycles))
                 curr_cycle += 1
+                cycle_start_time = cycle_end_time
+                cycle_just_closed = True
                 if curr_cycle > int(self.cycles):
                     logger.info("Completed all {} cycles".format(self.cycles))
                 else:
@@ -3904,8 +4241,16 @@ class Youtube(Realm):
                         break
                     time.sleep(min(0.25, sleep_remaining))
 
+        if curr_cycle <= int(self.cycles) and not cycle_just_closed:
+            self.cycle_log.append((curr_cycle, cycle_start_time, datetime.now()))
+
         if self.stop_signal:
-            if self.do_bandsteering:
+            if self.do_roaming:
+                logging.info(
+                    "Roaming test stopped before all coordinates completed at %s",
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                )
+            elif self.do_bandsteering:
                 logging.info(
                     "Band-steering test stopped before all coordinates completed at %s",
                     datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -3916,7 +4261,12 @@ class Youtube(Realm):
                     datetime.now().astimezone().isoformat(timespec="seconds"),
                 )
         else:
-            if self.do_bandsteering:
+            if self.do_roaming:
+                logging.info(
+                    "All roaming coordinates completed at %s; stopping the test",
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                )
+            elif self.do_bandsteering:
                 logging.info(
                     "All band-steering coordinates completed at %s; stopping the test",
                     datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -3929,7 +4279,9 @@ class Youtube(Realm):
         self.stop_bandsteering_test()
 
     def stop_bandsteering_test(self):
-        if self.do_bandsteering:
+        if self.do_roaming:
+            logging.info("Stopping Roaming YouTube Test")
+        elif self.do_bandsteering:
             logging.info("Stopping Band-Steering YouTube Test")
         else:
             logging.info("Stopping robot YouTube test with continuous measurement")
@@ -3937,7 +4289,9 @@ class Youtube(Realm):
         # Common finalization waits for client uploads and cleans endpoints once.
         self.stop_signal = True
 
-        if self.do_bandsteering:
+        if self.do_roaming:
+            logging.info("Roaming Test stopped")
+        elif self.do_bandsteering:
             logging.info("Band-Steering Test stopped")
         else:
             logging.info("Robot YouTube test with continuous measurement stopped")
@@ -4411,6 +4765,18 @@ python3 lf_interop_youtube.py --mgr 192.168.207.78 --url "https://youtu.be/BHACK
 --do_robo --robo_ip 192.168.200.101 --coordinates 3,2,1 --rotations "" --robot_wait_duration 1 --do_bandsteering --cycles 2
 --bssids 94:A6:7E:74:26:22,94:A6:7E:74:26:31
 
+Example-12:
+Command Line Interface to run the Test with Robo roaming between nodes
+python3 lf_interop_youtube.py --mgr 192.168.207.78 --url "https://youtu.be/BHACKCNDMW8?si=mjPduPJ5a7KmCUAS" --upstream_port 192.168.204.90 --res 144p
+--do_robo --robo_ip 192.168.200.101 --coordinates root,node1,node2 --robot_wait_duration 1 --do_roaming --cycles 2
+--bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"}}'
+
+Example-13:
+Command Line Interface to run the Test with Robo roaming between nodes and per-client graphs
+python3 lf_interop_youtube.py --mgr 192.168.207.78 --url "https://youtu.be/BHACKCNDMW8?si=mjPduPJ5a7KmCUAS" --upstream_port 192.168.204.90 --res 144p
+--do_robo --robo_ip 192.168.200.101 --coordinates root,node1,node2 --robot_wait_duration 1 --do_roaming --cycles 2 --per_client_graphs
+--bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"}}'
+
 SCRIPT CLASSIFICATION: Test
 
 NOTES:
@@ -4528,13 +4894,19 @@ NOTES:
         robo.add_argument('--rotations', help='Comma-separated list of rotation angles (in degrees)')
         robo.add_argument('--do_robo', help='Specify this flag to perform the test with robo', action='store_true')
         robo.add_argument('--do_bandsteering', help='Specify this flag to perform Bandsteering Scenario', action='store_true')
-        robo.add_argument('--bssids', type=str, help='Comma-separated list of BSSIDs for bandsteering test')
+        robo.add_argument('--do_roaming', help='Enable roaming (always a continuous robot run). --bssids must then be a JSON string mapping each node '
+                                               'to its band BSSIDs, e.g. \'{"root":{"2g":"AA:BB:CC:DD:EE:11","5g":"AA:BB:CC:DD:EE:22"},'
+                                               '"node1":{"2g":"AA:BB:CC:DD:EE:33"}}\'', action='store_true')
+        robo.add_argument('--per_client_graphs', action='store_true',
+                          help='Add per-client Band/WiFi Channel/RSSI graphs during bandsteering/roaming runs. Off by default.')
+        robo.add_argument('--bssids', type=str, help='Comma-separated list of BSSIDs for bandsteering test. '
+                                                     'With --do_roaming, a JSON string of {node: {band: bssid}} instead - see --do_roaming help')
         robo.add_argument('--measurement_mode', choices=['per_point', 'continuous'], default='per_point',
                           help="Robot measurement mode: 'per_point' plays the video at each point (and angle), "
                                "'continuous' keeps the video playing while the robot moves through the points --cycles times "
                                "(--duration is not used)")
         robo.add_argument('--cycles', type=int, default=1,
-                          help='Number of times the robot goes through the points in a continuous or bandsteering run')
+                          help='Number of times the robot goes through the points in a continuous, bandsteering, or roaming run')
 
         parser.add_argument(
             '--wifi_analysis', action='store_true',
@@ -4576,15 +4948,26 @@ NOTES:
         mgr_ip = args.mgr
         mgr_port = args.mgr_port
         url = args.url
-        # continuous robot run (band steering or measurement mode 'continuous'): the video plays until the robot finishes its laps
-        is_continuous_run = args.do_bandsteering or (args.do_robo and args.measurement_mode == "continuous")
+        # continuous robot run (band steering, roaming, or measurement mode 'continuous'): the video plays until the robot finishes its laps
+        is_continuous_run = args.do_bandsteering or args.do_roaming or (args.do_robo and args.measurement_mode == "continuous")
         if args.duration is None and not is_continuous_run:
             parser.error("--duration is required unless the robot runs continuously")
         duration = args.duration
         bssids = None
+        roaming_bssids = {}
         if is_continuous_run:
             args.duration = 999999
-        if args.do_bandsteering:
+        if args.do_roaming:
+            if args.bssids:
+                try:
+                    roaming_bssids = json.loads(args.bssids)
+                except json.JSONDecodeError as e:
+                    logging.error("--bssids must be a JSON string like "
+                                  "'{\"root\":{\"2g\":\"AA:BB:CC:DD:EE:11\"},\"node1\":{\"2g\":\"AA:BB:CC:DD:EE:22\"}}' "
+                                  "when --do_roaming is set: %s", e)
+                    exit(1)
+            bssids = []
+        elif args.do_bandsteering:
             bssids = args.bssids.split(',') if args.bssids else []
 
         do_webUI = args.do_webUI
@@ -4707,6 +5090,9 @@ NOTES:
                 do_robo=args.do_robo,
                 cycles=args.cycles,
                 do_bandsteering=args.do_bandsteering,
+                do_roaming=args.do_roaming,
+                roaming_bssids=roaming_bssids,
+                per_client_graphs=args.per_client_graphs,
                 measurement_mode=args.measurement_mode,
                 bssids=bssids,
                 rotations_enabled=rotations_enabled,
