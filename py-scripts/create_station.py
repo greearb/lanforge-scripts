@@ -586,6 +586,39 @@ class CreateStation(Realm):
                                     _txpower=tx_power,
                                     _country_code=country_code)
 
+    def get_sub_radios(self, radio):
+        """Query LANforge system for sub-wiphys of a combined WiFi radio."""
+        shelf, resource, name, *nil = LFUtils.name_to_eid(radio)
+        if not name.endswith('c'):
+            return []
+
+        response = super().json_get("/port/{}/{}?fields=alias,parent+dev,port+type".format(shelf, resource))
+        if not response:
+            logger.warning("Could not read ports for %s", radio)
+            return []
+
+        interfaces = response.get('interfaces', [])
+        if 'interface' in response:
+            interfaces = [{radio: response['interface']}]
+
+        sub_radios = []
+        for entry in interfaces:
+            for eid, info in entry.items():
+                if info.get('port type') == 'WIFI-Radio' and info.get('parent dev') == name:
+                    sub_radios.append(eid)
+        return sorted(sub_radios)
+
+    def configure_sub_radios(self, mgr, radio, antenna):
+        """Configure antenna on all sub-wiphys of a combined WiFi radio."""
+        sub_radios = self.get_sub_radios(radio)
+        if not sub_radios:
+            return
+        logger.info("%s is a combined radio, applying antenna %s to sub radios: %s",
+                    radio, antenna, ', '.join(sub_radios))
+        for sub_radio in sub_radios:
+            self.modify_radio(mgr=mgr, radio=sub_radio, antenna=antenna,
+                              channel=None, tx_power=None, country_code=None)
+
     def get_station_list(self):
         """Query LANforge system for list of all WiFi Station ports."""
         response = super().json_get("/port/list?fields=_links,alias,device,port+type")
@@ -1091,6 +1124,9 @@ def main():
                     logger.error('You can create stations from the start id {}'.format(max(used_indices) + 1))
                     exit(1)
 
+    create_station.configure_sub_radios(mgr=args.mgr,
+                                        radio=args.radio,
+                                        antenna=args.radio_antenna)
     create_station.modify_radio(mgr=args.mgr,
                                 radio=args.radio,
                                 antenna=args.radio_antenna,
