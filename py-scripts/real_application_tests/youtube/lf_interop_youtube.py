@@ -113,8 +113,9 @@
     4. Enter the resource numbers separated by commas (,) in the resource argument.
     5. For --url, you can specify the YouTube URL (e.g., https://youtu.be/BHACKCNDMW8?si=psTEUzrc77p38aU1).
     6. iOS devices are tested using Cesium. Run this script on the LANforge the iOS devices are plugged into.
-       The LANforge app must be connected when the test starts. iOS devices are skipped in robot runs,
-       and --res is not applied to them.
+       Keep the iOS devices unlocked (set Auto-Lock to Never). The LANforge app is configured with the upstream IP
+       and started before the test if it is not connected, and after every test.
+       iOS devices are skipped in robot runs. --res is set on iPhones, but not on iPads.
 
 """
 import argparse
@@ -370,6 +371,7 @@ class Youtube(Realm):
         self.cesium_sdk_dir = cesium_sdk_dir
         self.ios_udid_map = {}  # app resource (1.46) -> UDID
         self.ios_adb_map = {}  # UDID -> (shelf, resource) the device is plugged into
+        self.ios_user_names = {}  # UDID -> user name, only used to show the device in the report
         self.ios_processes = {}  # UDID -> subprocess
         self.ios_deadline = None
         self.android_log_received = Event()
@@ -892,6 +894,8 @@ class Youtube(Realm):
         if real_sta_list is None:
             self.real_sta_list, _, _ = real_devices.query_user()
         else:
+            if self.enable_ios:
+                self.connect_ios_apps(real_sta_list)
             interface_data = self.json_get_with_retry("/port/all")
             interfaces = interface_data["interfaces"]
             final_device_list = []  # Initialize the list
@@ -901,13 +905,7 @@ class Youtube(Realm):
                     for key, value in interface_dict.items():
                         key_parts = key.split(".")
                         extracted_key = ".".join(key_parts[:2])
-                        if (
-                            extracted_key == device
-                            and not value["phantom"]
-                            and not value["down"]
-                            and value["parent dev"] != ""
-                            and value["ip"] != "0.0.0.0"
-                        ):
+                        if extracted_key == device and self._is_usable_port(value):
                             final_device_list.append(key)
                             break
 
@@ -1126,7 +1124,7 @@ class Youtube(Realm):
                 "protocol": 5 * multiplier
             }
         elif os_type.lower() == "ios":
-            # The requested resolution is not applied on iOS, and total frames may not be shown.
+            # The requested resolution may not be available on iOS, and total frames may not be shown.
             # Leave out what was not measured and share its weight between the other metrics.
             weights = dict(laptop_weights, resolution=0)
             stability_percent = None
@@ -1258,17 +1256,95 @@ class Youtube(Realm):
             }
             self.updating_webui_runningjson(obj)
 
+    @staticmethod
+    def _is_usable_port(port_data):
+        return (not port_data["phantom"] and not port_data["down"]
+                and port_data["parent dev"] != "" and port_data["ip"] != "0.0.0.0")
+
+    def start_ios_app(self, app_resource, udid):
+        """
+        Apply the LANforge app configuration on an iOS device, then start the app and enter the testroom.
+
+        Args:
+            app_resource (str): Resource of the LANforge app, for example 1.46.
+            udid (str): UDID of the device.
+        """
+        try:
+            shelf, resource = self.ios_adb_map[udid]
+            user_name = self.ios_user_names.get(udid)
+            realm = ((self.json_get("/") or {}).get("VersionInfo") or {}).get("Realm")
+            # Opening an app that is already running does not enter the testroom again, so close it first
+            commands = ["__stop_app", "__enter_testroom"]
+            if realm and user_name:
+                # The app needs all of these keys.
+                config = {
+                    "mgt_dev": "en0",
+                    "lfVersion": "5.5.4",
+                    "unique_id": udid,
+                    "realm": str(realm),
+                    "resource": app_resource.split(".")[1],
+                    "conn_mgr": self.upstream_port,
+                    "user": user_name,
+                }
+                logger.info("Applying the LANforge app configuration on %s: %s", udid, config)
+                commands.insert(0, "__apply_cfg " + json.dumps(config, separators=(",", ":")))
+            else:
+                logger.error("The LANforge app configuration cannot be applied on %s, the realm (%s) or user name (%s) "
+                             "is missing", udid, realm, user_name)
+            for command in commands:
+                self.json_post("cli-json/adb_bt", {
+                    "shelf": shelf,
+                    "resource": resource,
+                    "adb_id": udid,
+                    "keystrokes": command,
+                })
+                if command != "__enter_testroom":
+                    time.sleep(3)  # LANforge runs these commands in the background
+        except Exception:
+            logger.exception("Unable to start the LANforge app on %s", udid)
+
+    def connect_ios_apps(self, devices, timeout=90):
+        """
+        Start the LANforge app on selected iOS devices that are not connected.
+
+        Devices with phantom ports are not selected for the test, so this waits for their ports.
+
+        Args:
+            devices (list): Selected resources, for example ['1.46'].
+            timeout (int): Seconds to wait. Connecting can take more than 30 seconds.
+        """
+        def get_disconnected(resources):
+            interfaces = self.json_get_with_retry("/port/all")["interfaces"]
+            connected = {".".join(port.split(".")[:2]) for interface in interfaces
+                         for port, port_data in interface.items() if self._is_usable_port(port_data)}
+            return [resource for resource in resources if resource not in connected]
+
+        waiting = []
+        for app_resource in get_disconnected(dict.fromkeys(".".join(str(device).split(".")[:2]) for device in devices)):
+            udid = self.get_ios_udid(app_resource)  # None if this is not an iOS device connected over USB
+            if udid:
+                logger.info("Starting the LANforge app on iOS device %s (UDID: %s)", app_resource, udid)
+                self.start_ios_app(app_resource, udid)
+                waiting.append(app_resource)
+
+        deadline = time.monotonic() + timeout
+        while waiting:
+            self.wait_stop_aware(5, "while waiting for the LANforge app on iOS devices")
+            waiting = get_disconnected(waiting)
+            if waiting and time.monotonic() >= deadline:
+                logger.error("The LANforge app did not connect on iOS device(s) %s. Unlock the device and check that it "
+                             "can reach the upstream IP %s.", ", ".join(waiting), self.upstream_port)
+                return
+
     def start_ios_automations(self):
         """Start youtube_ios_cesium_test.py as a subprocess for each selected iOS device."""
         udids = dict.fromkeys(
             hostname for hostname, os_type in zip(self.real_sta_hostname, self.real_sta_os_types) if os_type == 'ios')
         if not udids:
             return
-        if self.resolution and self.resolution.lower() != 'auto':
-            logger.warning("--res %s is not applied to iOS devices. YouTube chooses their resolution.", self.resolution)
-
-        # Opening the video and Stats for Nerds happens before the duration starts. Allow 5 extra minutes for it.
-        self.ios_deadline = time.monotonic() + int(self.duration) * 60 + 300
+        # Ads, setting the resolution and opening Stats for Nerds happen before the duration starts.
+        # Allow 10 extra minutes for them.
+        self.ios_deadline = time.monotonic() + int(self.duration) * 60 + 600
         for udid in udids:
             cmd = [
                 self.ios_python, IOS_TEST_SCRIPT,
@@ -1277,6 +1353,7 @@ class Youtube(Realm):
                 '--duration', str(self.duration),
                 '--host', '127.0.0.1',  # this script's Flask server, the subprocess runs on the same machine
                 '--device_name', udid,
+                '--res', self.resolution or 'Auto',
                 '--cesium_sdk_dir', self.cesium_sdk_dir,
             ]
             try:
@@ -1294,11 +1371,12 @@ class Youtube(Realm):
         return bool(running)
 
     def stop_ios_automations(self, timeout=30):
-        """Stop the iOS tests that are still running, then reopen the LANforge app on each device."""
+        """Stop the iOS tests that are still running, then start the LANforge app on each device."""
         for process in self.ios_processes.values():
             if process.poll() is None:
                 process.terminate()  # the test closes YouTube and uploads its log before it exits
 
+        app_resources = {udid: app_resource for app_resource, udid in self.ios_udid_map.items()}
         deadline = time.monotonic() + timeout
         for udid, process in self.ios_processes.items():
             try:
@@ -1309,17 +1387,7 @@ class Youtube(Realm):
                 process.wait()
             if process.returncode != 0:
                 logger.error("iOS YouTube test failed on %s (exit code %s)", udid, process.returncode)
-
-            try:
-                shelf, resource = self.ios_adb_map[udid]
-                self.json_post("cli-json/adb_bt", {
-                    "shelf": shelf,
-                    "resource": resource,
-                    "adb_id": udid,
-                    "keystrokes": "__enter_testroom",
-                })
-            except Exception:
-                logger.exception("Unable to reopen the LANforge app on %s", udid)
+            self.start_ios_app(app_resources[udid], udid)
         self.ios_processes = {}
 
     def start_generic(self):
@@ -1406,6 +1474,9 @@ class Youtube(Realm):
                 if self.start_time is None:
                     return
                 self.add_virtual_report_clients()
+            if not getattr(self, "real_sta_os_types", None):
+                logger.error("No devices were tested, so no report was created")
+                return
             if args.do_robo and not self.is_continuous_run:
                 self.create_robo_report()
             else:
@@ -2121,8 +2192,24 @@ class Youtube(Realm):
         return (f"<span style='color:{color}; font-weight:800;'>{label}</span>"
                 if color else label)
 
+    def _report_name(self, hostname):
+        """Return the name shown in the report: the user name for iOS devices that have one."""
+        name = self.ios_user_names.get(hostname)
+        if not name:
+            return hostname
+        other_names = [self.ios_user_names.get(other) or other for other in self.real_sta_hostname if other != hostname]
+        return f"{name} ({hostname[-6:]})" if name in other_names else name
+
+    def _ios_unavailable_text(self, metrics, field, is_available):
+        """Return a message naming the iOS devices that do not have a field, or an empty string."""
+        names = [escape(self._report_name(name))
+                 for name, os_type in zip(self.real_sta_hostname, self.real_sta_os_types)
+                 if os_type == 'ios' and metrics.get(name) and not is_available(metrics[name])]
+        return f"{field} not available for iOS: {', '.join(names)}." if names else ""
+
     def _build_client_metrics_table(self, rows):
         frame = pd.DataFrame(rows)
+        frame["Device Name"] = frame["Device Name"].map(self._report_name)
         for column in frame.columns:
             frame[column] = frame[column].map(
                 self._rating_html if column == "Rating" else lambda value: escape(str(value)))
@@ -2195,7 +2282,8 @@ class Youtube(Realm):
                     score_input[column] = float("nan")
             score_data = self.calculate_device_score(score_input, os_type=os_type)
             resolution_counts = {}
-            if "CurrentRes" in data and "TimeStamp" in data:
+            has_resolution = "CurrentRes" in data and data["CurrentRes"].notna().any()
+            if "CurrentRes" in data and "TimeStamp" in data and (has_resolution or os_type.lower() != "ios"):
                 labels = data["CurrentRes"].map(self._resolution_label)
                 elapsed = self._elapsed_seconds(data["TimeStamp"])
                 # Attribute each observed interval to its starting resolution.
@@ -2265,7 +2353,10 @@ class Youtube(Realm):
             total = self.sum_reset_counter(data["TotalFrames"])
             if total > 0:
                 drop = 100 * self.sum_reset_counter(data["DroppedFrames"]) / total
-        if drop is None:
+        ios_without_drop = drop is None and hostname in self.ios_adb_map
+        if ios_without_drop:
+            observations.append("Dropped frames (%) not available on iOS")
+        elif drop is None:
             observations.append("Dropped-frame measurements unavailable")
         else:
             description = ("No" if drop == 0 else "Negligible" if drop <= 0.1 else
@@ -2283,7 +2374,7 @@ class Youtube(Realm):
             observations.append("Sampled buffer and frame measurements are consistent with smooth playback")
         elif drop is not None and (drop >= 1 or (not buffers.empty and (buffers < 10).any())):
             observations.append("Elevated frame loss or low buffer reserve may affect playback smoothness")
-        else:
+        elif not ios_without_drop:
             observations.append("Available measurements are insufficient to assess playback smoothness")
 
         if item["missing"]:
@@ -2399,7 +2490,7 @@ class Youtube(Realm):
             _data_set=[values],
             _xaxis_name="Dropped Frames (%)",
             _yaxis_name="Wireless Clients",
-            _yaxis_categories=names,
+            _yaxis_categories=[self._report_name(name) for name in names],
             _graph_image_name="youtube-dropped-frames",
             _label=["Dropped Frames (%)"])
         report.set_graph_image(graph.build_bar_graph_horizontal())
@@ -2419,7 +2510,7 @@ class Youtube(Realm):
                 for resolution in resolutions],
             _xaxis_name="VIDEO RESOLUTION PERCENTAGE",
             _yaxis_name="WIRELESS CLIENTS",
-            _yaxis_categories=names,
+            _yaxis_categories=[self._report_name(name) for name in names],
             _graph_image_name="youtube-resolution-distribution",
             _label=resolutions,
             _stacked=True)
@@ -2474,8 +2565,8 @@ class Youtube(Realm):
             ".".join(station.split(".")[:2]): hostname
             for station, hostname in station_to_hostname.items()
         }
-        return [station_to_hostname.get(
-            device, resource_to_hostname.get(".".join(device.split(".")[:2]), device))
+        return [self._report_name(station_to_hostname.get(
+            device, resource_to_hostname.get(".".join(device.split(".")[:2]), device)))
             for device in devices]
 
     def start_connectivity_monitoring(self, args):
@@ -2709,6 +2800,9 @@ class Youtube(Realm):
         interval = float(ping.interval)
         for device in ping.real_sta_list:
             metadata = ping.bg_stats.get(device, {})
+            ios_udid = self.ios_udid_map.get(".".join(device.split(".")[:2]))
+            if ios_udid:
+                metadata = {**metadata, "name": self._report_name(ios_udid)}
             samples = {
                 sequence: value
                 for sequence, value in (ping.bg_packet_results.get(device) or {}).items()
@@ -2822,19 +2916,31 @@ class Youtube(Realm):
         except Exception as error:
             logger.warning("Background ping timeline could not be added to the report: %s", error)
 
-    @staticmethod
-    def _add_ios_notes_to_report(report):
-        report.set_custom_html(
-            "<h3>Note:</h3><ol>"
-            "<li>YouTube may not show <strong>Total Frames</strong> on iOS. If it does not, dropped frames are "
-            "shown as Unavailable and are not scored.</li>"
-            "<li>iOS does not show <strong>Buffer Health</strong>, so its <strong>Readahead</strong> value is used "
-            "instead.</li>"
-            "<li>The requested resolution is not applied on iOS, so resolution is not scored. The weight of metrics "
-            "that are not scored is shared between the others, so iOS scores are not directly comparable with "
-            "scores for other platforms.</li></ol>")
-        report.build_custom()
-        report.set_custom_html("")
+    def _add_ios_notes_to_report(self, report, metrics):
+        """Add only the notes that apply to the iOS devices in this report."""
+        items = [metrics[name] for name, os_type in zip(self.real_sta_hostname, self.real_sta_os_types)
+                 if os_type == 'ios' and metrics.get(name)]
+        notes = []
+        if any(pd.notna(item["avg_buffer"]) for item in items):
+            notes.append("Buffer health on iOS is YouTube's Readahead value.")
+        buffer_text = self._ios_unavailable_text(metrics, "Buffer health", lambda item: pd.notna(item["avg_buffer"]))
+        if buffer_text:
+            notes.append(buffer_text)
+        if self.resolution and self.resolution.lower() != 'auto':
+            names = [escape(self._report_name(name))
+                     for name, os_type in zip(self.real_sta_hostname, self.real_sta_os_types)
+                     if os_type == 'ios' and metrics.get(name) and metrics[name]["resolutions"]
+                     and self.resolution.lower() not in metrics[name]["resolutions"]]
+            if names:
+                notes.append(f"The video did not play in the requested resolution ({escape(self.resolution)}) on iOS: "
+                             f"{', '.join(names)}.")
+        if any(item["score"] is not None for item in items):
+            notes.append("iOS scores do not use all the metrics used for other platforms, so they are not directly "
+                         "comparable.")
+        if notes:
+            report.set_custom_html("<h3>iOS Notes:</h3><ul>" + "".join(f"<li>{note}</li>" for note in notes) + "</ul>")
+            report.build_custom()
+            report.set_custom_html("")
 
     def _build_configuration_card(self, report, configuration):
         items = []
@@ -2848,7 +2954,7 @@ class Youtube(Realm):
         platforms = {"android": "Android", "windows": "Windows", "linux": "Linux",
                      "macos": "macOS", "ios": "iOS"}
         report.build_device_summary_card([
-            {"name": name, "platform": platforms.get(str(platform).lower(), str(platform))}
+            {"name": self._report_name(name), "platform": platforms.get(str(platform).lower(), str(platform))}
             for name, platform in zip(self.real_sta_hostname, self.real_sta_os_types)
         ])
 
@@ -2921,7 +3027,8 @@ class Youtube(Realm):
                 _obj=(
                     "The objective is to conduct an automated YouTube streaming test across "
                     + ("real devices and LANforge virtual stations " if self.mixed else
-                       "LANforge virtual stations " if self.virtual else "multiple Android devices and laptops ") +
+                       "LANforge virtual stations " if self.virtual else
+                       "real devices, including iOS devices, " if self.ios else "multiple Android devices and laptops ") +
                     "to gather streaming performance statistics. The test will collect key metrics related to video playback "
                     "behavior, quality, buffering, and stability. Additionally, automated graphs will be generated using the collected data."
                 )
@@ -3019,19 +3126,28 @@ class Youtube(Realm):
         self.report.set_custom_html('<h2 class="youtube-results-heading">Test Results</h2>')
         self.report.build_custom()
         self.report.set_custom_html("")
-        self.report.set_obj_html(
-            _obj_title="Dropped Frames per Device (%)",
-            _obj="The graph below illustrates the percentage of dropped video frames observed for each wireless "
-                 "device during the test. The X-axis represents the dropped frame percentage, while the Y-axis lists "
-                 "the individual wireless client devices.")
+        drop_text = ("The graph below illustrates the percentage of dropped video frames observed for each wireless "
+                     "device during the test. The X-axis represents the dropped frame percentage, while the Y-axis lists "
+                     "the individual wireless client devices.")
+        ios_text = self._ios_unavailable_text(
+            metrics, "Dropped frames (%)", lambda item: item["drop_percent"] is not None)
+        if ios_text:
+            has_graph = any(item["drop_percent"] is not None for _, item in measured)
+            drop_text = f"{drop_text} {ios_text}" if has_graph else ios_text
+        self.report.set_obj_html(_obj_title="Dropped Frames per Device (%)", _obj=drop_text)
         self.report.build_objective()
         self._build_dropped_frames_percentage_graph(self.report, metrics)
 
+        resolution_text = (
+            "Each stacked bar shows the percentage of observed playback time at each resolution. "
+            "Intervals use the resolution at their starting sample; no duration is assumed after the last sample. "
+            "Hover over a segment to inspect its resolution and percentage.")
+        ios_text = self._ios_unavailable_text(metrics, "Video resolution", lambda item: item["resolutions"])
+        if ios_text:
+            has_graph = any(item["resolutions"] for _, item in measured)
+            resolution_text = f"{resolution_text} {ios_text}" if has_graph else ios_text
         self.report.set_obj_html(
-            _obj_title="Video Playback Resolution Distribution Across Devices",
-            _obj="Each stacked bar shows the percentage of observed playback time at each resolution. "
-                 "Intervals use the resolution at their starting sample; no duration is assumed after the last sample. "
-                 "Hover over a segment to inspect its resolution and percentage.")
+            _obj_title="Video Playback Resolution Distribution Across Devices", _obj=resolution_text)
         self.report.build_objective()
         self._build_resolution_distribution_graph(self.report, metrics)
 
@@ -3051,12 +3167,14 @@ class Youtube(Realm):
                 observation_rows.append({"Device Name": hostname, "Rating": "No streaming data",
                                          "Observations": "No valid streaming samples were collected; inspect the client log."})
                 continue
+            is_ios = self.real_sta_os_types[index].lower() == "ios"
+            unavailable = "Not available" if is_ios else "Unavailable"
             network = item["network_activity"] if item["network_activity"] is not None else (
-                "Not applicable" if self.real_sta_os_types[index].lower() == "android" else "Unavailable")
+                "Not applicable" if self.real_sta_os_types[index].lower() == "android" else unavailable)
             table_rows.append({
                 "Device Name": hostname, "MAC": mac, "SSID": ssid, "RSSI (dBm)": rssi,
-                "Avg Buffer Health (s)": item["avg_buffer"],
-                "Dropped Frames (%)": item["drop_percent"] if item["drop_percent"] is not None else "Unavailable",
+                "Avg Buffer Health (s)": unavailable if is_ios and pd.isna(item["avg_buffer"]) else item["avg_buffer"],
+                "Dropped Frames (%)": item["drop_percent"] if item["drop_percent"] is not None else unavailable,
                 "Avg Network Activity (KB)": network,
                 "Score": item["score"] if item["score"] is not None else "Unavailable", "Rating": item["rating"],
             })
@@ -3091,7 +3209,8 @@ class Youtube(Realm):
         if observation_rows:
             observations_frame = pd.DataFrame(
                 observation_rows, columns=["Device Name", "Observations", "Rating"])
-            observations_frame["Device Name"] = observations_frame["Device Name"].map(lambda name: escape(str(name)))
+            observations_frame["Device Name"] = observations_frame["Device Name"].map(
+                lambda name: escape(str(self._report_name(name))))
             observations_frame["Rating"] = observations_frame["Rating"].map(self._rating_html)
             observations_html = observations_frame.to_html(
                 index=False, escape=False, justify="center", classes="data-table youtube-observations")
@@ -3100,7 +3219,7 @@ class Youtube(Realm):
             self.report.set_custom_html("")
 
         if self.ios:
-            self._add_ios_notes_to_report(self.report)
+            self._add_ios_notes_to_report(self.report, metrics)
 
         # Match the report specification: connectivity analysis precedes the
         # per-client buffer-health timelines.
@@ -3229,7 +3348,8 @@ class Youtube(Realm):
                 continue
 
             self._build_buffer_health_graph(
-                self.report, report_device_name, timestamps, buffer_health, clock_times=data['TimeStamp'])
+                self.report, self._report_name(report_device_name), timestamps, buffer_health,
+                clock_times=data['TimeStamp'])
 
         os.chdir(original_dir)
         if iot_summary:
@@ -3624,6 +3744,7 @@ class Youtube(Realm):
                         and str(device_data.get('phantom')).lower() == 'false'):
                     shelf, resource, udid = name.split('.', 2)
                     self.ios_adb_map[udid] = (int(shelf), int(resource))
+                    self.ios_user_names[udid] = (device_data.get('user-name') or '').strip()
                     return udid
         return None
 
