@@ -743,6 +743,8 @@ lf_graph = importlib.import_module("py-scripts.lf_graph")
 lf_kpi_csv = importlib.import_module("py-scripts.lf_kpi_csv")
 lf_logger_config = importlib.import_module("py-scripts.lf_logger_config")
 lf_wifi_msgs = importlib.import_module("py-scripts.lf_wifi_msgs")
+# Background ping on the real clients (--enable_bg_ping)
+lf_interop_ping = importlib.import_module("py-scripts.lf_interop_ping")
 LFUtils = importlib.import_module("py-json.LANforge.LFUtils")
 realm = importlib.import_module("py-json.realm")
 LFCliBase = realm.LFCliBase
@@ -977,6 +979,9 @@ class L3VariableTime(Realm):
         self.multicast_profile.name_prefix = "MLT-"
         self.station_profiles = []
         self.args = args
+        self.background_ping = None
+        self.background_ping_start_attempted = False
+        self.background_ping_stopped = False
         self.outfile = outfile
         self.client_issue_csv_name = os.path.join(os.path.dirname(self.outfile),
                                                   "client_issue.csv")
@@ -2947,6 +2952,8 @@ class L3VariableTime(Realm):
                                 host=self.lfclient_host, port=self.lfclient_port, serno='all', idx='all', val=atten_val, _debug_on=self.debug)
                             atten_mod_test.build()
 
+                    # Ports have been brought up and checked for IPs; connection setup is complete.
+                    self.start_background_ping()
                     logger.info(
                         "Starting multicast traffic (if any configured)")
                     self.multicast_profile.start_mc(debug_=self.debug)
@@ -6868,6 +6875,45 @@ class L3VariableTime(Realm):
             self.report.set_table_dataframe(table_df)
             self.report.build_table()
 
+    def start_background_ping(self):
+        """Start optional multicast background ping once, after clients have IP addresses."""
+        args = self.args
+        if args is None or self.background_ping_start_attempted or not getattr(args, 'enable_bg_ping', False):
+            return
+        if not self.endp_types or not all(etype in ('mc_udp', 'mc_udp6') for etype in self.endp_types):
+            return
+        self.background_ping_start_attempted = True
+        try:
+            self.background_ping = lf_interop_ping.Ping(host=self.lfmgr, port=self.lfmgr_port,
+                                                        target=args.bg_ping_target or self.upstream_port,
+                                                        interval=args.bg_ping_interval,
+                                                        sta_list=[], real=True, virtual=False, duration=0)
+            if not self.background_ping.start_background_ping(self.station_names_list):
+                self.cleanup_background_ping()
+        except (Exception, SystemExit) as error:
+            logger.warning("Background ping could not be started: %s", error)
+            self.cleanup_background_ping()
+
+    def stop_background_ping(self):
+        """Stop background ping once and collect its report statistics."""
+        if not self.background_ping or self.background_ping_stopped:
+            return
+        self.background_ping_stopped = True
+        try:
+            self.background_ping.stop_background_ping()
+        except (Exception, SystemExit) as error:
+            logger.warning("Background ping results could not be collected: %s", error)
+
+    def cleanup_background_ping(self):
+        """Remove background ping endpoints and clear the ping object."""
+        if not self.background_ping:
+            return
+        try:
+            self.background_ping.cleanup()
+        except (Exception, SystemExit) as error:
+            logger.warning("Background ping could not be cleaned up: %s", error)
+        self.background_ping = None
+
     def start_wifi_analysis(self, host, port, device_list):
         """Starts live Wi-Fi message monitoring (ClientAnalysis) for the devices under test.
         If no device can be resolved, it logs a warning and skips the analysis instead of
@@ -9718,6 +9764,21 @@ INCLUDE_IN_README: False
                           default=None,
                           help='Toolbox action: Set specified stations/ports admin DOWN (comma-separated list, e.g. "sta0000,sta0001" or default: all stations with "sta" prefix).')
 
+    # Background ping (used alongside --wifi_analysis to build the modernized multicast report),
+    # same options as lf_interop_throughput.py
+    background_ping = parser.add_argument_group('Background ping')
+    background_ping.add_argument('--enable_bg_ping',
+                                 action='store_true',
+                                 help='Run a ping on the real clients in the background while the multicast test runs and report its statistics at the end of the report')
+    background_ping.add_argument('--bg_ping_target',
+                                 type=str,
+                                 default=None,
+                                 help='IP, domain name or LANforge port the background ping should target. Defaults to the upstream port of the test when not given')
+    background_ping.add_argument('--bg_ping_interval',
+                                 type=float,
+                                 default=1,
+                                 help='Packet interval of the background ping in seconds. Defaults to 1')
+
     return parser.parse_args()
 
 
@@ -11206,6 +11267,9 @@ Examples:
         else:
             ip_var_test.start(False)
 
+        # Stop ping before the optional manual wait and station shutdown.
+        ip_var_test.stop_background_ping()
+
         if args.wait > 0:
             logger.info(f"Pausing {args.wait} seconds for manual inspection before test conclusion and "
                         "possible traffic stop/post-test cleanup")
@@ -11252,8 +11316,11 @@ Examples:
         ip_var_test.write_report()
 
     finally:
-        # Also runs when the test fails part way: stop the Wi-Fi monitoring (does nothing if already stopped).
+        # Also runs when the test fails part way: stop the Wi-Fi monitoring and the background
+        # ping (both do nothing if already stopped) and remove the background ping endpoints.
         ip_var_test.stop_wifi_analysis()
+        ip_var_test.stop_background_ping()
+        ip_var_test.cleanup_background_ping()
 
     # TODO move to after reporting
     if not ip_var_test.passes():
