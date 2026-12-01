@@ -2178,9 +2178,12 @@ class L3VariableTime(Realm):
             endpoint_list = endp_data["endpoint"]
             if isinstance(endpoint_list, dict):
                 endpoint_list = [{endpoint_list['name']: endpoint_list}]
+            current_run_endp_names = self.mtx_endps | self.mrx_endps
             for endp_item in endpoint_list:
                 for name, info in endp_item.items():
-                    endpoints[name] = info
+                    # Only this run's endpoints; leftovers from earlier runs would be counted as extra stations
+                    if name in current_run_endp_names:
+                        endpoints[name] = info
 
         eth_tx_total = 0
         sta_rx_total = 0
@@ -2503,13 +2506,13 @@ class L3VariableTime(Realm):
             endp_data['endpoint'] = [{endpoint['name']: endpoint}]
 
         # Only take endpoints created by this test, so we skip other tests' endpoints (e.g. QoS).
-        owned_endp_names = set(self.tcp_endps) | set(self.udp_endps) | self.mtx_endps | self.mrx_endps
+        current_run_endp_names = set(self.tcp_endps) | set(self.udp_endps) | self.mtx_endps | self.mrx_endps
 
         for endp in endp_data.get('endpoint', []):
             endp_key = list(endp.keys())[0]
             endp_info = endp[endp_key]
 
-            if endp_info.get('name') not in owned_endp_names:
+            if endp_info.get('name') not in current_run_endp_names:
                 continue
 
             # Process only if TOS matches or name contains TOS for non-Mcast types
@@ -3751,11 +3754,18 @@ class L3VariableTime(Realm):
         if isinstance(endpoint, dict):
             logger.info("endpoint is a dict, converting to list")
             self.endp_data['endpoint'] = [{endpoint['name']: endpoint}]
+
+        # Multicast: report only the endpoints this run created, not ones left on the LANforge by earlier runs.
+        current_run_endp_names = set(self.tcp_endps) | set(self.udp_endps) | self.mtx_endps | self.mrx_endps
+        if self.mtx_endps:
+            self.endp_data['endpoint'] = [endp for endp in self.endp_data.get('endpoint', [])
+                                          if list(endp.keys())[0] in current_run_endp_names]
+
         for endp_data in self.endp_data.get('endpoint', []):
             # The dictionary only has one key
             endp_data_key = list(endp_data.keys())[0]
             if not self.dowebgui:
-               pass
+                pass
 
             # Gather data for upload , download for the four data types BK, BE, VI, VO, place the
             # the data_set will be the upload and download rates for each client
