@@ -1263,7 +1263,7 @@ class Youtube(Realm):
 
     def start_ios_app(self, app_resource, udid):
         """
-        Apply the LANforge app configuration on an iOS device, then start the app and enter the testroom.
+        Open the LANforge app on an iOS device and apply its configuration, which also connects it.
 
         Args:
             app_resource (str): Resource of the LANforge app, for example 1.46.
@@ -1273,33 +1273,28 @@ class Youtube(Realm):
             shelf, resource = self.ios_adb_map[udid]
             user_name = self.ios_user_names.get(udid)
             realm = ((self.json_get("/") or {}).get("VersionInfo") or {}).get("Realm")
-            # Opening an app that is already running does not enter the testroom again, so close it first
-            commands = ["__stop_app", "__enter_testroom"]
-            if realm and user_name:
-                # The app needs all of these keys.
-                config = {
-                    "mgt_dev": "en0",
-                    "lfVersion": "5.5.4",
-                    "unique_id": udid,
-                    "realm": str(realm),
-                    "resource": app_resource.split(".")[1],
-                    "conn_mgr": self.upstream_port,
-                    "user": user_name,
-                }
-                logger.info("Applying the LANforge app configuration on %s: %s", udid, config)
-                commands.insert(0, "__apply_cfg " + json.dumps(config, separators=(",", ":")))
-            else:
-                logger.error("The LANforge app configuration cannot be applied on %s, the realm (%s) or user name (%s) "
-                             "is missing", udid, realm, user_name)
-            for command in commands:
-                self.json_post("cli-json/adb_bt", {
-                    "shelf": shelf,
-                    "resource": resource,
-                    "adb_id": udid,
-                    "keystrokes": command,
-                })
-                if command != "__enter_testroom":
-                    time.sleep(3)  # LANforge runs these commands in the background
+            if not realm or not user_name:
+                logger.error("The LANforge app cannot be started on %s, the realm (%s) or user name (%s) is missing",
+                             udid, realm, user_name)
+                return
+            # The app needs all of these keys.
+            config = {
+                "mgt_dev": "en0",
+                "lfVersion": "5.5.4",
+                "unique_id": udid,
+                "realm": str(realm),
+                "resource": app_resource.split(".")[1],
+                "conn_mgr": self.upstream_port,
+                "user": user_name,
+            }
+            logger.info("Applying the LANforge app configuration on %s: %s", udid, config)
+            # Do not send __stop_app or __enter_testroom after this, they can leave the app disconnected
+            self.json_post("cli-json/adb_bt", {
+                "shelf": shelf,
+                "resource": resource,
+                "adb_id": udid,
+                "keystrokes": "__apply_cfg " + json.dumps(config, separators=(",", ":")),
+            })
         except Exception:
             logger.exception("Unable to start the LANforge app on %s", udid)
 
