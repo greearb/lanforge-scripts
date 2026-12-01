@@ -114,6 +114,14 @@
     --do_robo --robo_ip 192.168.200.101 --coordinates root,node1,node2 --robot_wait_duration 1 --do_roaming --cycles 2 --per_client_graphs
     --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"}}'
 
+    Example-13:
+    Command Line Interface to run the Test with Robo roaming, embedding robot markers on a floor-plan image via --robo_coordinates_json from webui
+    python3 lf_interop_youtube.py --mgr 192.168.207.75 --url "https://youtu.be/QhmPJ70ojOk?si=C5aiUZUi8OcQ3F9L" --duration 1 --resources 1.59.wlan0,1.65.wlan0,1.30.wlan0
+    --do_webUI --ui_report_dir /home/litin/Document/local/interop-webGUI/results/y767483 --test_name y767483 --upstream_port 192.168.50.178 --res 144p
+    --do_robo --robo_ip 127.0.0.1:5000 --coordinates 23,15 --rotations "" --robot_wait_duration 1 --do_roaming --cycles 1
+    --bssids '{"root":{"2g":"8C:90:2D:26:15:66","5g":"8C:90:2D:26:15:67"},"node1":{"2g":"8C:90:2D:26:16:26","5g":"8C:90:2D:26:16:27"}}'
+    --robo_coordinates_json /home/litin/Document/local/interop-webGUI/results/y767483/robo_coordinates.json --per_client_graphs
+
 
 
     SCRIPT CLASSIFICATION: Test
@@ -138,6 +146,7 @@ import asyncio
 import json
 import shutil
 import glob
+import base64
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify
 import pickle
@@ -185,6 +194,7 @@ from report_v2.lf_report_v2 import lf_report  # noqa: E402
 from report_v2.lf_graph_v2 import lf_bar_graph, lf_bar_graph_horizontal, lf_line_graph, lf_pie_graph  # noqa: E402
 lf_base_interop_profile = importlib.import_module("py-scripts.lf_base_interop_profile")
 robo_base_class = importlib.import_module("py-scripts.lf_base_robo")
+FloorPlanMarkers = importlib.import_module("py-scripts.lf_floor_plan_markers").FloorPlanMarkers
 lf_interop_ping = importlib.import_module("py-scripts.lf_interop_ping")
 ClientAnalysis = importlib.import_module("py-scripts.lf_wifi_msgs").ClientAnalysis
 
@@ -249,6 +259,7 @@ class Youtube(Realm):
                  do_bandsteering=False,
                  do_roaming=False,
                  roaming_bssids=None,
+                 robo_coordinates_json=None,
                  per_client_graphs=False,
                  measurement_mode="per_point",
                  current_cord="",
@@ -410,6 +421,7 @@ class Youtube(Realm):
         self.do_robo = do_robo
         self.robo_ip = robo_ip
         self.coordinates_list = coordinates_list or []
+        self.robo_coordinates = FloorPlanMarkers(robo_coordinates_json, selected_coordinates=self.coordinates_list if do_robo else None)
         self.angles_list = angles_list or []
         self.current_cord = current_cord
         self.current_angle = current_angle
@@ -2039,25 +2051,6 @@ class Youtube(Realm):
             report.set_table_dataframe(table_df)
             report.build_table()
 
-        if self.do_robo and len(self.robo_obj.charging_timestamps) != 0:
-            report.set_obj_html(_obj_title="Charging Timestamps",
-                                _obj="")
-            report.build_objective()
-            df = pd.DataFrame(
-                self.robo_obj.charging_timestamps,
-                columns=[
-                    "charge_dock_arrival_timestamp",
-                    "charging_completion_timestamp"
-                ]
-            )
-            df.insert(0, "S.No", range(1, len(df) + 1))
-            report.set_table_dataframe(df)
-            report.build_table()
-        elif self.do_robo:
-            report.set_obj_html(_obj_title="Charging Timestamps",
-                                _obj="Robot did not went to charge during this test")
-            report.build_objective()
-
     def get_roaming_stats(self, report=None):
         """
         Builds the roaming events table and the roam-count chart. A BSSID change to a
@@ -2207,6 +2200,27 @@ class Youtube(Realm):
             report.build_objective()
             report.set_table_dataframe(pd.DataFrame(table_df))
             report.build_table()
+
+    def add_robo_coordinates_images_to_report(self, report):
+        """Adds the rendered floor-plan images (marked with each robot's coordinates) to the
+        report, one per floor that has usable robo_coordinates.
+
+        Args:
+            report (lf_report): report to add the images to.
+
+        Example:
+            self.add_robo_coordinates_images_to_report(report)
+        """
+        output_dir = os.path.abspath(report.path_date_time) if hasattr(report, 'path_date_time') else os.path.abspath(self.report_path_date_time)
+        rendered_images = self.robo_coordinates.render_floor_images(output_dir)
+
+        for floor_id, image_path in rendered_images:
+            with open(image_path, "rb") as image_file:
+                image_base64 = base64.b64encode(image_file.read()).decode("ascii")
+            report.set_custom_html(
+                f"<h3>Floor Plan (Floor {floor_id})</h3>"
+                f"<div class='chart-card'><img src='data:image/png;base64,{image_base64}' alt='' /></div>")
+            report.build_custom()
 
     @staticmethod
     def _resolution_label(value):
@@ -3096,9 +3110,7 @@ class Youtube(Realm):
         if iot_summary:
             test_setup_info['Test Name'] = 'YouTube Streaming Test with IoT Devices'
             test_setup_info = with_iot_params_in_table(test_setup_info, iot_summary)
-        if self.is_continuous_run:
-            test_setup_info['Traffic Duration (hh:mm:ss)'] = "NA"
-        else:
+        if not self.is_continuous_run:
             total_seconds = int(float(self.duration) * 60)
             test_setup_info['Traffic Duration (hh:mm:ss)'] = (
                 f"{total_seconds // 3600:02d}:{total_seconds % 3600 // 60:02d}:{total_seconds % 60:02d}")
@@ -3116,6 +3128,7 @@ class Youtube(Realm):
                 test_setup_info["Virtual Station SSID"], test_setup_info["Virtual Station Security"], _ = self.virtual_network
         test_setup_info.pop('Duration (in Minutes)', None)
         if self.is_continuous_run:
+            test_setup_info['Robot IP'] = self.robo_ip
             test_setup_info['Coordinates'] = self.coordinates_list
             test_setup_info['Total Cycles'] = self.cycles
 
@@ -3139,6 +3152,24 @@ class Youtube(Realm):
         self.report.set_obj_html(_obj_title="Key Findings", _obj="<ul>" + "".join(
             f"<li>{escape(finding)}</li>" for finding in findings) + "</ul>")
         self.report.build_objective()
+
+        if self.is_continuous_run and self.robo_coordinates.has_valid_coordinates():
+            self.add_robo_coordinates_images_to_report(self.report)
+        if self.do_roaming and self.roaming_bssids:
+            self.report.set_table_title("Roaming APs / BSSIDs")
+            self.report.build_table_title()
+            nodes, node_bands, ap_bssids = [], [], []
+            for node, band_map in self.roaming_bssids.items():
+                for band, bssid in band_map.items():
+                    nodes.append(node)
+                    node_bands.append(band.upper())
+                    ap_bssids.append(bssid)
+            self.report.set_table_dataframe(pd.DataFrame({
+                'AP / Node': nodes,
+                'Band': node_bands,
+                'BSSID': ap_bssids,
+            }))
+            self.report.build_table()
 
         self.report.set_custom_html('<h2 class="youtube-results-heading">Test Results</h2>')
         self.report.build_custom()
@@ -3224,7 +3255,8 @@ class Youtube(Realm):
 
         # Match the report specification: connectivity analysis precedes the
         # per-client buffer-health timelines.
-        self._add_connectivity_report(self.report)
+        if not self.is_continuous_run:
+            self._add_connectivity_report(self.report)
 
         for file_path in self.devices_list:
             self.move_files(file_path, self.report_path_date_time)
@@ -3355,21 +3387,6 @@ class Youtube(Realm):
         if iot_summary:
             add_iot_report_section(self.report, iot_summary)
 
-        if self.do_roaming and self.roaming_bssids:
-            self.report.set_table_title("Roaming APs / BSSIDs")
-            self.report.build_table_title()
-            nodes, node_bands, ap_bssids = [], [], []
-            for node, band_map in self.roaming_bssids.items():
-                for band, bssid in band_map.items():
-                    nodes.append(node)
-                    node_bands.append(band.upper())
-                    ap_bssids.append(bssid)
-            self.report.set_table_dataframe(pd.DataFrame({
-                'AP / Node': nodes,
-                'Band': node_bands,
-                'BSSID': ap_bssids,
-            }))
-            self.report.build_table()
         if self.do_bandsteering:
             self.add_bandsteering_report_section(report=self.report)
         if self.do_roaming:
@@ -3393,6 +3410,19 @@ class Youtube(Realm):
                 "End Time": end_times,
                 "Time Taken": time_taken,
             }))
+            self.report.build_table()
+        if self.do_robo and self.is_continuous_run and len(self.robo_obj.charging_timestamps) != 0:
+            self.report.set_obj_html(_obj_title="Charging Timestamps", _obj="")
+            self.report.build_objective()
+            df = pd.DataFrame(
+                self.robo_obj.charging_timestamps,
+                columns=[
+                    "charge_dock_arrival_timestamp",
+                    "charging_completion_timestamp"
+                ]
+            )
+            df.insert(0, "S.No", range(1, len(df) + 1))
+            self.report.set_table_dataframe(df)
             self.report.build_table()
         if self.is_continuous_run and self.per_client_graphs:
             band_categories = ["2.4 GHz", "5 GHz", "6 GHz"]
@@ -3484,6 +3514,8 @@ class Youtube(Realm):
                 self.report.set_graph_image(graph_png)
                 self.report.move_graph_image()
                 self.report.build_graph()
+        if self.is_continuous_run:
+            self._add_connectivity_report(self.report)
 
         # Keep configuration last, matching the approved report sequence.
         self._build_configuration_card(self.report, test_setup_info)
@@ -4063,7 +4095,7 @@ class Youtube(Realm):
             )
             exit(1)
 
-    def perform_robo_test(self):
+    def perform_robo_test(self, args):
         if self.do_webUI:
             base_dir = os.path.dirname(os.path.dirname(self.ui_report_dir))
             nav_data = os.path.join(base_dir, 'nav_data.json')  # To generate nav_data.json in webgui folder
@@ -4078,6 +4110,7 @@ class Youtube(Realm):
             if not matched:
                 continue
             self.current_cord = coordinate
+            self.start_connectivity_monitoring(args)
             if self.rotations_enabled:
                 for angle in self.angles_list:
                     if self.stop_signal:
@@ -4153,7 +4186,7 @@ class Youtube(Realm):
                     datetime.now().astimezone().isoformat(timespec="seconds"),
                 )
 
-    def perform_robo_bandsteering_test(self):
+    def perform_robo_bandsteering_test(self, args):
         # Continuous robot run: band steering/roaming keep their own wording, otherwise it is a continuous measurement
         if self.do_roaming:
             logging.info(
@@ -4187,6 +4220,7 @@ class Youtube(Realm):
             if self.to_coordinate == "":
                 self.to_coordinate = coordinate
                 self.start_generic()
+                self.start_connectivity_monitoring(args)
             else:
                 self.from_coordinate = self.to_coordinate
                 self.to_coordinate = coordinate
@@ -4777,6 +4811,14 @@ python3 lf_interop_youtube.py --mgr 192.168.207.78 --url "https://youtu.be/BHACK
 --do_robo --robo_ip 192.168.200.101 --coordinates root,node1,node2 --robot_wait_duration 1 --do_roaming --cycles 2 --per_client_graphs
 --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"}}'
 
+Example-14:
+Command Line Interface to run the Test with Robo roaming, embedding robot markers on a floor-plan image via --robo_coordinates_json from webui
+python3 lf_interop_youtube.py --mgr 192.168.207.75 --url "https://youtu.be/QhmPJ70ojOk?si=C5aiUZUi8OcQ3F9L" --duration 1 --resources 1.59.wlan0,1.65.wlan0,1.30.wlan0
+--do_webUI --ui_report_dir /home/litin/Document/local/interop-webGUI/results/y767483 --test_name y767483 --upstream_port 192.168.50.178 --res 144p
+--do_robo --robo_ip 127.0.0.1:5000 --coordinates 23,15 --rotations "" --robot_wait_duration 1 --do_roaming --cycles 1
+--bssids '{"root":{"2g":"8C:90:2D:26:15:66","5g":"8C:90:2D:26:15:67"},"node1":{"2g":"8C:90:2D:26:16:26","5g":"8C:90:2D:26:16:27"}}'
+--robo_coordinates_json /home/litin/Document/local/interop-webGUI/results/y767483/robo_coordinates.json --per_client_graphs
+
 SCRIPT CLASSIFICATION: Test
 
 NOTES:
@@ -4907,6 +4949,9 @@ NOTES:
                                "(--duration is not used)")
         robo.add_argument('--cycles', type=int, default=1,
                           help='Number of times the robot goes through the points in a continuous, bandsteering, or roaming run')
+        robo.add_argument('--robo_coordinates_json', default=None,
+                          help='Path to a JSON file (or an inline JSON string) with floor/robot-coordinate data, used to draw robot '
+                               'markers on the floor-plan image in the report. Only used when --do_bandsteering or --do_roaming is also set.')
 
         parser.add_argument(
             '--wifi_analysis', action='store_true',
@@ -4969,6 +5014,8 @@ NOTES:
             bssids = []
         elif args.do_bandsteering:
             bssids = args.bssids.split(',') if args.bssids else []
+
+        robo_coordinates_json = FloorPlanMarkers.parse_json(args.robo_coordinates_json)
 
         do_webUI = args.do_webUI
         ui_report_dir = args.ui_report_dir
@@ -5093,6 +5140,7 @@ NOTES:
                 do_roaming=args.do_roaming,
                 roaming_bssids=roaming_bssids,
                 per_client_graphs=args.per_client_graphs,
+                robo_coordinates_json=robo_coordinates_json,
                 measurement_mode=args.measurement_mode,
                 bssids=bssids,
                 rotations_enabled=rotations_enabled,
@@ -5249,14 +5297,15 @@ NOTES:
             youtube.wait_stop_aware(10, "before YouTube streaming started")
 
             # Start only the optional monitoring requested for this test.
-            youtube.start_connectivity_monitoring(args)
+            if not args.do_robo:
+                youtube.start_connectivity_monitoring(args)
 
             youtube.start_time = datetime.now()
             if args.do_robo:
                 if is_continuous_run:
-                    youtube.perform_robo_bandsteering_test()
+                    youtube.perform_robo_bandsteering_test(args)
                 else:
-                    youtube.perform_robo_test()
+                    youtube.perform_robo_test(args)
             else:
                 youtube.start_generic()
                 end_time = datetime.now() + timedelta(minutes=args.duration)
