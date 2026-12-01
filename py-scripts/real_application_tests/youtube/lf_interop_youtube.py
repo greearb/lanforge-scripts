@@ -170,7 +170,7 @@ DeviceConfig = importlib.import_module("py-scripts.DeviceConfig")
 
 # Importing report and LANforge modules
 from report_v2.lf_report_v2 import lf_report  # noqa: E402
-from report_v2.lf_graph_v2 import lf_bar_graph, lf_bar_graph_horizontal  # noqa: E402
+from report_v2.lf_graph_v2 import lf_bar_graph, lf_bar_graph_horizontal, lf_pie_graph  # noqa: E402
 lf_base_interop_profile = importlib.import_module("py-scripts.lf_base_interop_profile")
 robo_base_class = importlib.import_module("py-scripts.lf_base_robo")
 lf_interop_ping = importlib.import_module("py-scripts.lf_interop_ping")
@@ -1794,6 +1794,62 @@ class Youtube(Realm):
         with open(file_path, 'w') as file:
             json.dump(data, file, indent=4)
 
+    def add_bandsteering_summary_to_report(self, report):
+        """Adds the "Overall Band Steer Events Occurred Per Client" pie chart to the report,
+        showing how many band-steer events each client had during the test.
+
+        Args:
+            report (lf_report): report to add the chart to.
+
+        Example:
+            self.add_bandsteering_summary_to_report(report)
+        """
+        report_dir = self.report_path_date_time
+        if not report_dir or not os.path.isdir(report_dir):
+            return
+        csv_files = glob.glob(os.path.join(report_dir, "*_youtube_stats_report.csv"))
+        if not csv_files:
+            return
+
+        wanted = {bssid.strip().lower() for bssid in self.bssids} if self.bssids else None
+        event_counts = {}
+        for csv_file_path in csv_files:
+            try:
+                df = pd.read_csv(csv_file_path)
+            except Exception as e:
+                logging.error(f"Unable to read CSV {csv_file_path}: {e}", exc_info=True)
+                continue
+            if "BSSID" not in df.columns:
+                continue
+            device_name = os.path.basename(csv_file_path).split("_youtube_stats_report")[0]
+            bssid_series = df["BSSID"].fillna("NA").astype(str)
+            previous_bssid = bssid_series.shift()
+            steered = bssid_series != previous_bssid
+            if wanted:
+                normalised = bssid_series.str.strip().str.lower()
+                steered &= normalised.shift().isin(wanted) & normalised.isin(wanted)
+            else:
+                steered &= (previous_bssid != "NA") & (bssid_series != "NA")
+            event_counts[device_name] = int(steered.sum())
+
+        if not event_counts:
+            return
+
+        report.set_obj_html(
+            _obj_title="Overall Band Steer Events Occurred Per Client",
+            _obj="The chart below shows how many times each client was steered between the tracked "
+                 "BSSIDs during the test.")
+        report.build_objective()
+        pie = lf_pie_graph(
+            _data_set=list(event_counts.values()),
+            _label=list(event_counts.keys()),
+            _graph_title="Overall Band Steer Events Occurred Per Client",
+            _graph_image_name="youtube_bandsteer_events_summary",
+            _label_formatter="{c}",
+        )
+        report.set_graph_image(pie.build_pie_graph())
+        report.build_graph()
+
     def add_bandsteering_report_section(self, report=None):
         """
         Bandsteering reporting (Robo-style):
@@ -1829,6 +1885,8 @@ class Youtube(Realm):
         )
         report.build_objective()
 
+        self.add_bandsteering_summary_to_report(report)
+
         allowed_bssids = set(self.bssids)
 
         for csv_file_path in csv_files:
@@ -1851,36 +1909,40 @@ class Youtube(Realm):
             df["To_Coord"] = df["To_Coord"].fillna("NA").astype(str)
             df["Channel"] = df["Channel"].fillna("NA").astype(str)
 
+            # A steer moves between two tracked BSSIDs, so both the previous and current row must be one of them.
+            bssid_series = df["BSSID"]
+            previous_bssid = bssid_series.shift()
+            previous_channel = df["Channel"].shift()
+            steered = bssid_series != previous_bssid
             if allowed_bssids:
-                df = df[df["BSSID"].isin(allowed_bssids)]
+                # LANforge reports the AP in whatever case the driver gives it, so compare normalised.
+                wanted = {bssid.strip().lower() for bssid in self.bssids}
+                normalised = bssid_series.str.strip().str.lower()
+                steered &= normalised.shift().isin(wanted) & normalised.isin(wanted)
+            else:
+                steered &= (previous_bssid != "NA") & (bssid_series != "NA")
 
-            if df.empty:
-                logging.info(f"No matching BSSID rows for {device_name}")
-
-            df["prev_bssid"] = df["BSSID"].shift()
-
-            mask = (
-                (df["BSSID"] != df["prev_bssid"]) &
-                (df["BSSID"] != "NA")
-            )
-
-            bssid_list = df.loc[mask, "BSSID"].tolist()
-            timestamp_list = df.loc[mask, "TimeStamp"].tolist()
-            from_coordinate_list = df.loc[mask, "From_Coord"].tolist()
-            to_coordinate_list = df.loc[mask, "To_Coord"].tolist()
-            channel_list = df.loc[mask, "Channel"].tolist()
-
-            skip_table = not mask.any()
+            skip_table = not steered.any()
 
             if skip_table:
-                bssid_counts = {bssid: 0 for bssid in self.bssids}
+                # Initialize all BSSID counts to zero if no events found
+                final_bssid_counts = {bssid: 0 for bssid in self.bssids}
             else:
-                bssid_counts = Counter(bssid_list)
+                filtered_df = df.loc[steered]
+                from_bssid_list = previous_bssid[steered].tolist()
+                bssid_list = filtered_df["BSSID"].tolist()
+                from_channel_list = previous_channel[steered].tolist()
+                channel_list = filtered_df["Channel"].tolist()
+                timestamp_list = filtered_df["TimeStamp"].tolist()
+                from_coordinate_list = filtered_df["From_Coord"].tolist()
+                to_coordinate_list = filtered_df["To_Coord"].tolist()
 
-            final_bssid_counts = {
-                bssid: bssid_counts.get(bssid, 0)
-                for bssid in self.bssids
-            }
+                steered_counts = Counter(str(bssid).strip().lower() for bssid in bssid_list)
+                # Ensure all configured BSSIDs are present in final count (default = 0)
+                final_bssid_counts = {
+                    bssid: steered_counts.get(bssid.strip().lower(), 0)
+                    for bssid in self.bssids
+                }
 
             x_axis = list(final_bssid_counts.keys())
             y_axis = [[float(value)] for value in final_bssid_counts.values()]
@@ -1932,8 +1994,10 @@ class Youtube(Realm):
 
             table_df = pd.DataFrame({
                 "TimeStamp": timestamp_list,
-                "BSSID": bssid_list,
-                "Channel": channel_list,
+                "From BSSID": from_bssid_list,
+                "To BSSID": bssid_list,
+                "From Channel": from_channel_list,
+                "To Channel": channel_list,
                 "From Coordinate": from_coordinate_list,
                 "To Coordinate": to_coordinate_list,
             })
@@ -4340,6 +4404,12 @@ python3 lf_interop_youtube.py --mgr 192.168.207.75 --upstream_port 1.1.eth1 \
   --url 'https://youtu.be/08tDJtvpZTY?si=BRQNVvfSITgKD7HJ' --duration 2 \
   --clients_type virtual --num_sta 2 --radio wiphy0 \
   --ssid 'NETGEAR_2G_WPA2' --passwd 'PASSWORD@123' --encryp wpa2
+
+Example-11:
+Command Line Interface to run the Test with Robo band steering
+python3 lf_interop_youtube.py --mgr 192.168.207.78 --url "https://youtu.be/BHACKCNDMW8?si=mjPduPJ5a7KmCUAS" --duration 1 --upstream_port 192.168.204.90 --res 144p
+--do_robo --robo_ip 192.168.200.101 --coordinates 3,2,1 --rotations "" --robot_wait_duration 1 --do_bandsteering --cycles 2
+--bssids 94:A6:7E:74:26:22,94:A6:7E:74:26:31
 
 SCRIPT CLASSIFICATION: Test
 
