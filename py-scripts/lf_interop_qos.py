@@ -1693,66 +1693,6 @@ class ThroughputQOS(Realm):
         except Exception as error:
             logger.warning("Wifi connectivity analysis could not be added to the report: %s", error)
 
-    def add_background_ping_timeline_to_report(self, report):
-        """Adds the "Wireless Client Connectivity Status vs Time" graph, built from the background
-        ping results: green for replies, red for lost pings. Does nothing if the background
-        ping did not run.
-
-        Args:
-            report (lf_report): report to add the graph to.
-
-        Example:
-            self.add_background_ping_timeline_to_report(report)
-        """
-        background_ping = self.background_ping
-        if not background_ping or not background_ping.bg_stats or background_ping.bg_start_time is None \
-                or background_ping.bg_stop_time is None:
-            return
-        try:
-            test_seconds = background_ping.bg_stop_time - background_ping.bg_start_time
-            interval = float(background_ping.interval)
-            clients, stations, segments = [], [], []
-            for device in background_ping.real_sta_list:
-                sequences = background_ping.bg_packet_results.get(device) or {}
-                spans = []
-                covered_until = 0.0
-                for sequence in sorted(sequences):
-                    start, end = (sequence - 1) * interval, min(test_seconds, sequence * interval)
-                    if end <= start:
-                        continue
-                    if start > covered_until:
-                        spans.append(['up', covered_until, start])
-                    spans.append(['drop' if sequences[sequence] == 0 else 'up', start, end])
-                    covered_until = max(covered_until, end)
-                merged = []
-                for span in spans:
-                    if merged and merged[-1][0] == span[0]:
-                        merged[-1][2] = span[2]
-                    else:
-                        merged.append(span)
-                segments.extend({'clientIndex': len(clients), 'start': round(start, 3), 'end': round(end, 3), 'status': status} for status, start, end in merged)
-                clients.append(background_ping.bg_stats[device]['name'])
-                stations.append(device)
-            payload = {'clients': clients, 'stations': stations, 'segments': segments, 'duration': round(test_seconds, 3),
-                       'emptyMessage': "No time-series ping samples were collected"}
-            report.set_obj_html(
-                _obj_title="Client Connectivity Results Throughout the Test Duration",
-                _obj=("The graph illustrates the connectivity status of all wireless clients during the test based on connectivity monitoring during the test execution. "
-                      "Green segments represent successful responses, while red segments indicate packet loss or connectivity drops observed during the test."))
-            report.build_objective()
-            report.set_custom_html("""
-                <div class='chart-card'>
-                  <h3>Wireless Client Connectivity Status vs Time</h3>
-                  <div id='background-ping-connectivity-timeline' class='chart'></div>
-                  <script>
-                    window.__lfModernReport.renderConnectivityTimeline('background-ping-connectivity-timeline', {payload});
-                  </script>
-                </div>
-                """.format(payload=json.dumps(payload)))
-            report.build_custom()
-        except Exception as error:
-            logger.warning("Background ping timeline could not be added to the report: %s", error)
-
     def get_channel_and_rssi_list(self, station_names):
         """Live channel/RSSI snapshot per device port (mirrors get_ssid_list's /ports/all/
         lookup); the RSSI values feed the signal-quality bullet of Key Findings."""
@@ -2336,7 +2276,7 @@ class ThroughputQOS(Realm):
         if real:  # tdr: opt-in wifi analysis / background ping sections, then the Test Configuration and Device Summary cards at the end
             self.add_wifi_analysis_to_report(report)
             if self.background_ping:
-                self.add_background_ping_timeline_to_report(report)
+                # Add background ping timeline and stats using shared method from lf_interop_ping.py
                 self.background_ping.add_background_ping_to_report(report)
             report.build_info_card(title="Test Configuration", items=[{"label": label, "value": str(value)} for label, value in test_setup_info.items()])
             report.build_device_summary_card([{"name": name.split("(")[0], "platform": platform} for name, platform in zip(all_devices_names, device_type)])
