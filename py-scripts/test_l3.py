@@ -392,6 +392,24 @@ wifi_settings==wifi_settings,wifi_mode==0,enable_flags==8021x_radius,wifi_extra=
              --coordinate 21,29
              --robot_ip 192.168.200.179
 
+        # Example : Command Line Interface to run Multicast test on real devices with Wi-Fi analysis and background ping
+             ./test_l3.py
+             --lfmgr 192.168.207.78
+             --test_duration 1m
+             --polling_interval 5s
+             --upstream_port eth1
+             --endp_type mc_udp
+             --side_b_min_bps=3000000
+             --test_tag test_l3
+             --cleanup_cx
+             --tos BE
+             --real
+             --device_list 1.10,1.12
+             --wifi_analysis
+             --enable_bg_ping
+             --bg_ping_target 192.168.1.1
+             --bg_ping_interval 1
+
 SCRIPT_CLASSIFICATION:  Creation & Runs Traffic
 
 SCRIPT_CATEGORIES:  Performance, Functional,  KPI Generation,  Report Generation
@@ -709,6 +727,7 @@ INCLUDE_IN_README: False
 
 """
 import argparse
+import base64
 import csv
 import datetime
 import importlib
@@ -729,7 +748,6 @@ from collections import OrderedDict
 from collections import Counter
 import asyncio
 import copy
-from lf_graph import lf_bar_graph
 from lf_base_robo import RobotClass
 if sys.version_info[0] != 3:
     print("This script requires Python 3")
@@ -742,6 +760,9 @@ lf_report = importlib.import_module("py-scripts.lf_report")
 lf_graph = importlib.import_module("py-scripts.lf_graph")
 lf_kpi_csv = importlib.import_module("py-scripts.lf_kpi_csv")
 lf_logger_config = importlib.import_module("py-scripts.lf_logger_config")
+# Modern (v2) report framework, used for the multicast report
+lf_report_v2 = importlib.import_module("py-scripts.report_v2.lf_report_v2")
+lf_graph_v2 = importlib.import_module("py-scripts.report_v2.lf_graph_v2")
 lf_wifi_msgs = importlib.import_module("py-scripts.lf_wifi_msgs")
 # Background ping on the real clients (--enable_bg_ping)
 lf_interop_ping = importlib.import_module("py-scripts.lf_interop_ping")
@@ -770,6 +791,9 @@ class L3VariableTime(Realm):
     query data for relevant LANforge ports and traffic pairs during
     the test, and generate reports upon completion.
     """
+
+    # Shared score thresholds, rating labels, and colors for multicast reports.
+    SCORE_RATING_BANDS = lf_report_v2.lf_report.SCORE_RATING_BANDS
 
     def __init__(self,
                  endp_types,
@@ -1408,6 +1432,12 @@ class L3VariableTime(Realm):
         self.endp_input_list = endp_input_list
         self.graph_input_list = graph_input_list
         self.real = real
+        # Virtual stations, shown as "Virtual Station" in the multicast report. Existing stations count only in a
+        # CLI run without --real (the webGUI and --real pass real devices as existing stations); build() adds the
+        # stations it creates.
+        self.virtual_station_names = set()
+        if self.use_existing_station_lists and not self.real and not self.dowebgui:
+            self.virtual_station_names.update(self.existing_station_lists or [])
         # Initialize variables to store aggregated throughput metrics
         self.total_dl_bps = None
         self.total_ul_bps = None
@@ -1417,6 +1447,15 @@ class L3VariableTime(Realm):
         # per-client rx rate history collected over the run, for averaging
         self.client_dl_rates_A = {}
         self.client_dl_rates_B = {}
+        # per-client RSSI readings (positive magnitude, e.g. 55 means -55 dBm), for averaging:
+        # Reset alongside throughput samples for each traffic configuration / robot position.
+        self.client_rssi_A = {}
+        # per-client last seen rx drop % (LANforge reports it cumulatively, so the last value is kept);
+        # reset with the samples above, used for devices whose endpoint is gone at report time.
+        self.client_drop_A = {}
+        # endpoint name -> {'port': '1.65.wlan0', 'tos': 'VO'}, filled while monitoring and never reset,
+        # so the multicast report can still place a device's samples after its endpoint is gone.
+        self.mc_endp_port_map = {}
 
         # AP information import the module
         if self.ap_read and self.ap_module is not None:
@@ -2078,6 +2117,7 @@ class L3VariableTime(Realm):
                         sta_names_=self.station_lists[index],
                         debug=self.debug,
                         sleep_time=0)
+                    self.virtual_station_names.update(station_profile.station_names)
                     index += 1
 
                 self.station_count += len(station_profile.station_names)
@@ -2198,12 +2238,14 @@ class L3VariableTime(Realm):
         for name, info in endpoints.items():
             if "MLT-mrx-" in name:
                 last_reported_rate = info.get("rx rate", 0)
-                rx_rate = self._average_client_download_rate(self.client_dl_rates_A, name, last_reported_rate)
+                rx_rate = self._average_client_value(self.client_dl_rates_A, name, last_reported_rate)
                 rx_bytes = info.get("rx bytes", 0)
                 drop_percent = info.get("rx drop %", 0.0)
                 sta_rx_total += rx_rate if isinstance(rx_rate, (int, float)) else 0
                 stations_data.append({
                     "station": name,
+                    "port": self._mc_endp_port(name, info.get("eid")),
+                    "tos": info.get("tos") or name.split('-')[2],      # MLT-mrx-<tos>-<port>-<n>
                     "rx_rate_mbps": self._bps_to_mbps(rx_rate),
                     "rx_bytes": rx_bytes,
                     "drop_percent": drop_percent,
@@ -2212,7 +2254,7 @@ class L3VariableTime(Realm):
                 })
             elif "MLT-mtx-" in name:
                 last_reported_rate = info.get("tx rate", 0)
-                tx_rate = self._average_client_download_rate(self.client_dl_rates_B, name, last_reported_rate)
+                tx_rate = self._average_client_value(self.client_dl_rates_B, name, last_reported_rate)
                 tx_bytes = info.get("tx bytes", 0)
                 drop_percent = info.get("tx drop %", 0.0)
                 eth_tx_total += tx_rate if isinstance(tx_rate, (int, float)) else 0
@@ -2243,7 +2285,35 @@ class L3VariableTime(Realm):
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
 
-        self.multicast_robot_results[position_key]["stations"] = stations_data
+        # Average RSSI over this position (collected by the monitor loop), for the robot multicast report
+        for station in stations_data:
+            rssi = self._average_client_value(self.client_rssi_A, station["station"], None)
+            station["rssi"] = round(rssi, 2) if rssi is not None else None
+
+        # Devices the test started with but whose endpoint is not in this position's data still get a
+        # report row, from this position's samples or zeros. They are left out of the summary totals
+        # and robot_station_data.csv so those stay as before. Checked per device and TOS, like the
+        # normal multicast report.
+        reported = {(station["port"], station["tos"]) for station in stations_data}
+        missing_stations = []
+        for port_eid in self.station_names_list:
+            for tos in self.tos:
+                if (port_eid, tos) in reported:
+                    continue
+                endp_names, avg_dl_bps, avg_rssi, last_drop = self._multicast_samples(port_eid, tos)
+                missing_stations.append({
+                    "station": endp_names[0] if endp_names else port_eid,
+                    "port": port_eid,
+                    "tos": tos,
+                    "rx_rate_mbps": self._bps_to_mbps(avg_dl_bps) if avg_dl_bps is not None else 0.0,
+                    "rx_bytes": 0,
+                    "drop_percent": last_drop if last_drop is not None else "NA",
+                    "coordinate": coordinate,
+                    "rotation": rotation,
+                    "rssi": avg_rssi,
+                })
+
+        self.multicast_robot_results[position_key]["stations"] = stations_data + missing_stations
         self.multicast_robot_results[position_key]["summary"] = summary
 
         json_filename = os.path.join(self.result_dir, "test_l3_robot_multicast_detailed.json")
@@ -2475,14 +2545,14 @@ class L3VariableTime(Realm):
 
         # Gather endpoint data (name, tx/rx rate, a/b, tos, eid, type)
         endp_type_present = False
-        endp_url = 'endp/all?fields=name,tx+rate,rx+rate,a/b,tos,eid,type'
+        endp_url = 'endp/all?fields=name,tx+rate,rx+rate,a/b,tos,eid,type,rx+drop+%25'
         endp_data = self.json_get(endp_url, debug_=True)
         if endp_data is not None:
             endp_type_present = True
         else:
             logger.info(
                 "Consider upgrading to 5.4.7 + endp field type not supported in LANforge GUI version results for Multicast reversed in graphs and tables")
-            endp_url = 'endp/all?fields=name,tx+rate,rx+rate,a/b,eid'
+            endp_url = 'endp/all?fields=name,tx+rate,rx+rate,a/b,eid,rx+drop+%25'
             endp_data = self.json_get(endp_url, debug_=True)
             endp_type_present = False
         if not endp_data:
@@ -2500,6 +2570,8 @@ class L3VariableTime(Realm):
         tos_dl_A = []
         resource_alias_A = []
         port_signal_A = []
+        port_A = []
+        drop_A = []
 
         clients_B = []
         tos_ul_B = []
@@ -2555,7 +2627,8 @@ class L3VariableTime(Realm):
                 for port in port_data.get('interfaces', []):
                     port_key = list(port.keys())[0]
                     if port_key == eid_tmp_port:
-                        signal = port[port_key]['signal']
+                        # LANforge reports signal either as "-37 dBm" or as "-25"; keep only the number
+                        signal, _ = self.normalize_signal_channel(port[port_key])
                         break
 
                 if endp_type_present and endp_info['type'] == 'Mcast':
@@ -2565,6 +2638,8 @@ class L3VariableTime(Realm):
                         tos_dl_A.append(endp_info["rx rate"])
                         resource_alias_A.append(alias)
                         port_signal_A.append(signal)
+                        port_A.append(eid_tmp_port)
+                        drop_A.append(endp_info.get("rx drop %"))
                     elif endp_info['a/b'] == "A":
                         clients_B.append(endp_info['name'])
                         tos_dl_B.append(endp_info["tx rate"])
@@ -2578,6 +2653,8 @@ class L3VariableTime(Realm):
                         tos_dl_A.append(endp_info["rx rate"])
                         resource_alias_A.append(alias)
                         port_signal_A.append(signal)
+                        port_A.append(eid_tmp_port)
+                        drop_A.append(endp_info.get("rx drop %"))
                     elif endp_info['a/b'] == "B":
                         clients_B.append(endp_info['name'])
                         tos_dl_B.append(endp_info["tx rate"])
@@ -2593,6 +2670,8 @@ class L3VariableTime(Realm):
                 "dl_A": tos_dl_A,
                 "resource_alias_A": resource_alias_A,
                 "port_signal_A": port_signal_A,
+                "port_A": port_A,
+                "drop_A": drop_A,
                 "clients_B": clients_B,
                 "ul_B": tos_ul_B,
                 "dl_B": tos_dl_B,
@@ -2973,6 +3052,8 @@ class L3VariableTime(Realm):
                     self.overall = []
                     self.client_dl_rates_A = {}
                     self.client_dl_rates_B = {}
+                    self.client_rssi_A = {}
+                    self.client_drop_A = {}
                     # monitor stats
                     if self.do_bandsteering:
                         return available, ul, dl, ul_pdu_str, dl_pdu_str, atten_val, ul_pdu, dl_pdu, passes, expected_passes, coordinate, rotation
@@ -3084,9 +3165,21 @@ class L3VariableTime(Realm):
             real_client_endpoint_data = self.l3_endp_port_data(self.tos[0])
             l3_port_data = real_client_endpoint_data[self.tos[0]]
 
-            for name, dl_rate in zip(l3_port_data['clients_A'], l3_port_data['dl_A']):
+            for name, dl_rate, signal, port_eid, drop in zip(l3_port_data['clients_A'], l3_port_data['dl_A'],
+                                                             l3_port_data['port_signal_A'], l3_port_data['port_A'],
+                                                             l3_port_data['drop_A']):
+                # Remember the endpoint's device port first (before any 'continue'), so the report
+                # can still use its samples if the endpoint disappears
+                self.mc_endp_port_map[name] = {'port': port_eid, 'tos': self.tos[0]}
                 if isinstance(dl_rate, (int, float)):
                     self.client_dl_rates_A.setdefault(name, []).append(dl_rate)
+                if isinstance(drop, (int, float)):
+                    self.client_drop_A[name] = drop      # cumulative in LANforge, so keep the last value
+                try:
+                    rssi = abs(float(signal))
+                except (TypeError, ValueError):
+                    continue
+                self.client_rssi_A.setdefault(name, []).append(rssi)
             for name, dl_rate in zip(l3_port_data['clients_B'], l3_port_data['dl_B']):
                 if isinstance(dl_rate, (int, float)):
                     self.client_dl_rates_B.setdefault(name, []).append(dl_rate)
@@ -3131,7 +3224,7 @@ class L3VariableTime(Realm):
                 total = self._bps_to_mbps(total_dl_ll_bps)
 
                 if rssi_values:
-                    avg_rssi = sum(rssi_values) / len(rssi_values)
+                    avg_rssi = round(sum(rssi_values) / len(rssi_values), 2)
                 else:
                     avg_rssi = 0
 
@@ -3638,19 +3731,22 @@ class L3VariableTime(Realm):
             self.csv_results_writer.writerow(row)
             self.csv_results_file.flush()
 
-    def create_resource_alias(self, eid='NA', host='NA', hw_version='NA', kernel='NA'):
+    @staticmethod
+    def get_os_type(hw_version, kernel=''):
+        """OS type of a resource from its hw version (and kernel for iOS), as used in resource
+        aliases: 'Win', 'Linux', 'Apple', 'iOS' or 'Android'."""
+        hw_version, kernel = str(hw_version or ''), str(kernel or '')
         if "Win" in hw_version:
-            hardware = "Win"
-        elif "Linux" in hw_version:
-            hardware = "Linux"
-        elif "Apple" in hw_version:
-            if "iOS" in kernel:
-                hardware = "iOS"
-            else:
-                hardware = "Apple"
-        else:
-            hardware = "Android"
-        alias = eid + "_" + host + "_" + hardware
+            return "Win"
+        if "Linux" in hw_version:
+            return "Linux"
+        if "Apple" in hw_version:
+            return "iOS" if "iOS" in kernel else "Apple"
+        return "Android"
+
+    def create_resource_alias(self, eid='NA', host='NA', hw_version='NA', kernel='NA'):
+        os_type = self.get_os_type(hw_version, kernel)
+        alias = eid + "_" + host + "_" + os_type
 
         return alias
 
@@ -3665,11 +3761,13 @@ class L3VariableTime(Realm):
         except (TypeError, ValueError):
             return value
 
-    def _average_client_download_rate(self, client_dl_rates, client_name, last_reported_rate):
-        dl_rates = client_dl_rates.get(client_name)
-        if dl_rates:
-            return sum(dl_rates) / len(dl_rates)
-        return last_reported_rate
+    @staticmethod
+    def _average_client_value(client_data, client_name, last_known_value):
+        """Return the client's average, or last_known_value if no values exist."""
+        client_values = client_data.get(client_name)
+        if client_values:
+            return sum(client_values) / len(client_values)
+        return last_known_value
 
     def evaluate_qos(self):
         # for port:
@@ -3686,7 +3784,7 @@ class L3VariableTime(Realm):
 
         # gather port data
         # TODO
-        url = 'port/all?fields=alias,port,mac,channel,ssid,mode,bps+rx,rx-rate,bps+tx,tx-rate'
+        url = 'port/all?fields=alias,port,mac,channel,ssid,mode,bps+rx,rx-rate,bps+tx,tx-rate,signal'
         self.port_data = self.json_get(url, debug_=True)
         if self.port_data is None:
             logger.error(
@@ -3699,10 +3797,15 @@ class L3VariableTime(Realm):
             self.port_data.pop("uri", None)
             self.port_data.pop("warnings", None)
 
+        # Same port data keyed by port ('1.65.wlan0' -> {mac, channel, signal, ...}) for direct lookups
+        self.port_data_by_eid = {port_eid: port_info
+                                 for port in self.port_data.get('interfaces', [])
+                                 for port_eid, port_info in port.items()}
+
         if not self.dowebgui:
             logger.info("self.port_data type: {dtype} data: {data}".format(dtype=type(self.port_data), data=self.port_data))
 
-        url = "/resource/all?fields=eid,hostname,hw+version,kernel"
+        url = "/resource/all?fields=eid,hostname,hw+version,kernel,user"
         self.resource_data = self.json_get(url, debug_=True)
 
         if self.resource_data is None:
@@ -3793,7 +3896,7 @@ class L3VariableTime(Realm):
                         if endp_data[endp_data_key]['a/b'] == "B":
                             self.bk_clients_A.append(endp_data[endp_data_key]['name'])
                             self.bk_tos_ul_A.append(endp_data[endp_data_key]["tx rate"])
-                            self.bk_tos_dl_A.append(self._average_client_download_rate(
+                            self.bk_tos_dl_A.append(self._average_client_value(
                                 self.client_dl_rates_A, endp_data[endp_data_key]['name'], endp_data[endp_data_key]["rx rate"]))
                             self.bk_port_protocol_A.append(endp_data[endp_data_key]['type'])
                             self.bk_rx_drop_percent_A.append(endp_data[endp_data_key]["rx drop %"])
@@ -3859,7 +3962,7 @@ class L3VariableTime(Realm):
                         # downstream for multicast
                         if endp_data[endp_data_key]['a/b'] == "A":
                             self.bk_clients_B.append(endp_data[endp_data_key]['name'])
-                            self.bk_tos_dl_B.append(self._average_client_download_rate(
+                            self.bk_tos_dl_B.append(self._average_client_value(
                                 self.client_dl_rates_B, endp_data[endp_data_key]['name'], endp_data[endp_data_key]["tx rate"]))
                             self.bk_tos_ul_B.append(endp_data[endp_data_key]["rx rate"])
                             self.bk_port_protocol_B.append(endp_data[endp_data_key]['type'])
@@ -3930,7 +4033,7 @@ class L3VariableTime(Realm):
                         if endp_data[endp_data_key]['a/b'] == "B":
                             self.be_clients_A.append(endp_data[endp_data_key]['name'])
                             self.be_tos_ul_A.append(endp_data[endp_data_key]["tx rate"])
-                            self.be_tos_dl_A.append(self._average_client_download_rate(
+                            self.be_tos_dl_A.append(self._average_client_value(
                                 self.client_dl_rates_A, endp_data[endp_data_key]['name'], endp_data[endp_data_key]["rx rate"]))
                             self.be_port_protocol_A.append(endp_data[endp_data_key]['type'])
                             self.be_rx_drop_percent_A.append(endp_data[endp_data_key]["rx drop %"])
@@ -3997,7 +4100,7 @@ class L3VariableTime(Realm):
                         # downstream for multicast
                         if endp_data[endp_data_key]['a/b'] == "A":
                             self.be_clients_B.append(endp_data[endp_data_key]['name'])
-                            self.be_tos_dl_B.append(self._average_client_download_rate(
+                            self.be_tos_dl_B.append(self._average_client_value(
                                 self.client_dl_rates_B, endp_data[endp_data_key]['name'], endp_data[endp_data_key]["tx rate"]))
                             self.be_tos_ul_B.append(endp_data[endp_data_key]["rx rate"])
                             self.be_port_protocol_B.append(endp_data[endp_data_key]['type'])
@@ -4068,7 +4171,7 @@ class L3VariableTime(Realm):
                         if endp_data[endp_data_key]['a/b'] == "B":
                             self.vi_clients_A.append(endp_data[endp_data_key]['name'])
                             self.vi_tos_ul_A.append(endp_data[endp_data_key]["tx rate"])
-                            self.vi_tos_dl_A.append(self._average_client_download_rate(
+                            self.vi_tos_dl_A.append(self._average_client_value(
                                 self.client_dl_rates_A, endp_data[endp_data_key]['name'], endp_data[endp_data_key]["rx rate"]))
                             self.vi_port_protocol_A.append(endp_data[endp_data_key]['type'])
                             self.vi_rx_drop_percent_A.append(endp_data[endp_data_key]["rx drop %"])
@@ -4135,7 +4238,7 @@ class L3VariableTime(Realm):
                         # downstream for multicast
                         if endp_data[endp_data_key]['a/b'] == "A":
                             self.vi_clients_B.append(endp_data[endp_data_key]['name'])
-                            self.vi_tos_dl_B.append(self._average_client_download_rate(
+                            self.vi_tos_dl_B.append(self._average_client_value(
                                 self.client_dl_rates_B, endp_data[endp_data_key]['name'], endp_data[endp_data_key]["tx rate"]))
                             self.vi_tos_ul_B.append(endp_data[endp_data_key]["rx rate"])
                             self.vi_port_protocol_B.append(endp_data[endp_data_key]['type'])
@@ -4206,7 +4309,7 @@ class L3VariableTime(Realm):
                         if endp_data[endp_data_key]['a/b'] == "B":
                             self.vo_clients_A.append(endp_data[endp_data_key]['name'])
                             self.vo_tos_ul_A.append(endp_data[endp_data_key]["tx rate"])
-                            self.vo_tos_dl_A.append(self._average_client_download_rate(
+                            self.vo_tos_dl_A.append(self._average_client_value(
                                 self.client_dl_rates_A, endp_data[endp_data_key]['name'], endp_data[endp_data_key]["rx rate"]))
                             self.vo_port_protocol_A.append(endp_data[endp_data_key]['type'])
                             self.vo_rx_drop_percent_A.append(endp_data[endp_data_key]["rx drop %"])
@@ -4273,7 +4376,7 @@ class L3VariableTime(Realm):
                         # downstream for multicast
                         if endp_data[endp_data_key]['a/b'] == "A":
                             self.vo_clients_B.append(endp_data[endp_data_key]['name'])
-                            self.vo_tos_dl_B.append(self._average_client_download_rate(
+                            self.vo_tos_dl_B.append(self._average_client_value(
                                 self.client_dl_rates_B, endp_data[endp_data_key]['name'], endp_data[endp_data_key]["tx rate"]))
                             self.vo_tos_ul_B.append(endp_data[endp_data_key]["rx rate"])
                             self.vo_port_protocol_B.append(endp_data[endp_data_key]['type'])
@@ -6713,12 +6816,13 @@ class L3VariableTime(Realm):
                 self.client_dict_A[tos]["offered_download_rate_B"] = offered_dl_rates_B
                 self.client_dict_A[tos]["offered_upload_rate_B"] = offered_ul_rates_B
 
-    def add_live_view_images_to_report(self):
+    def add_live_view_images_to_report(self, report):
         """
         This function looks for throughput and RSSI images for each floor
         in the 'live_view_images' folder within `self.result_dir`.
-        It waits up to **60 seconds** for each image. If an image is found,
-        it's added to the `report` on a new page; otherwise, it's skipped.
+        It waits up to 60 seconds per floor for both images. Each available image
+        is added to the modern multicast report; otherwise,
+        a note indicates that the image is unavailable.
         """
         if self.robo_test:
             self.total_floors = 1
@@ -6730,35 +6834,24 @@ class L3VariableTime(Realm):
 
             while not (os.path.exists(throughput_image_path) and os.path.exists(rssi_image_path)):
                 if time.time() - start_time > timeout:
-                    print("Timeout: Images not found within 60 seconds.")
+                    logger.warning("Timeout: live view images not found within 60 seconds.")
                     break
                 time.sleep(1)
-            if os.path.exists(throughput_image_path):
-                self.report.set_custom_html('<div style="page-break-before: always;"></div>')
-                self.report.build_custom()
-                self.report.set_custom_html(f'<img src="file://{throughput_image_path}"></img>')
-                self.report.build_custom()
+            for label, image_path in (("Throughput", throughput_image_path), ("RSSI", rssi_image_path)):
+                report.set_custom_html('<div style="page-break-before: always;"></div>')
+                report.build_custom()
+                if os.path.exists(image_path):
+                    with open(image_path, "rb") as image_file:
+                        image_base64 = base64.b64encode(image_file.read()).decode("ascii")
+                    report.set_custom_html(f"<div class='chart-card'><img src='data:image/png;base64,{image_base64}' alt='' /></div>")
+                else:
+                    report.set_custom_html(
+                        f'<p><i>{label} heatmap (Floor {floor + 1}) is not available - the capture may '
+                        'have failed or the browser was closed before it was uploaded.</i></p>')
+                report.build_custom()
 
-            if os.path.exists(rssi_image_path):
-                self.report.set_custom_html('<div style="page-break-before: always;"></div>')
-                self.report.build_custom()
-                self.report.set_custom_html(f'<img src="file://{rssi_image_path}"></img>')
-                self.report.build_custom()
-
-    def get_bandsteering_stats(self):
-        """
-        Analyze band steering statistics from downloaded CSV files and generate reports.
-
-        Args:
-            self:
-                dl_port_csv_files (dict): Dictionary mapping device names to CSV file objects.
-                existing_station_lists (list): List of device names to include for processing.
-                bssids (list): Optional list of BSSIDs to filter results.
-                report (object): Report object used for generating graphs, tables, and HTML output.
-
-        Returns:
-            None
-        """
+    def get_bandsteering_stats(self, report):
+        """Add per-device BSSID change graphs and tables to the modern multicast report."""
         merged_df = None
         df = None
         if bool(self.dl_port_csv_files):
@@ -6768,11 +6861,11 @@ class L3VariableTime(Realm):
                     file_path = value.name
                     df = pd.read_csv(file_path)
                     df = df[['Time', 'AP', 'Channel', 'Robot X', 'Robot Y', 'From Coordinate', 'To Coordinate']]
-                    df.rename(columns={
+                    df = df.rename(columns={
                         'Time': 'TIMESTAMP',
                         'AP': f'BSSID {device_name}',
                         'Channel': f'Channel {device_name}'
-                    }, inplace=True)
+                    })
 
                     if merged_df is None:
                         merged_df = df
@@ -6787,6 +6880,10 @@ class L3VariableTime(Realm):
                             on=['TIMESTAMP', 'Robot X', 'Robot Y', 'From Coordinate', 'To Coordinate'],
                             how='outer'
                         )
+
+        if merged_df is None:
+            logger.warning("No band steering data was collected, skipping the band steering section")
+            return
 
         bssid_cols = [c for c in merged_df.columns if c.startswith("BSSID")]
         channel_cols = [c for c in merged_df.columns if c.startswith("Channel")]
@@ -6824,46 +6921,46 @@ class L3VariableTime(Realm):
                 y_axis = [[float(bssid_counts.get(bssid, 0))] for bssid in self.bssids]
             device_name = col.replace('BSSID ', '')
             device_name = col.split()[-1]
-            self.report.set_obj_html(
+            report.set_obj_html(
                 _obj_title=f"BSSID change count of the {device_name}",
                 _obj=" ")
-            self.report.build_objective()
-            graph = lf_bar_graph(_data_set=y_axis,
-                                 _xaxis_name="BSSID",
-                                 _yaxis_name="Number of Changes",
-                                 # _xaxis_categories = [", ".join(x_axis)],
-                                 _xaxis_categories=[""],
-                                 _xaxis_label=x_axis,
-                                 _graph_image_name=f"bssid_change_count_{device_name}",
-                                 _label=x_axis,
-                                 _xaxis_step=1,
-                                 _graph_title=f"BSSID change count – {device_name}",
-                                 _title_size=16,
-                                 _color_edge='black',
-                                 _bar_width=0.15,
-                                 _figsize=(18, 6),
-                                 _legend_loc="best",
-                                 _legend_box=(1.0, 1.0),
-                                 _dpi=96,
-                                 _show_bar_value=True,
-                                 _enable_csv=True,
-                                 _color=['orange', 'lightcoral', 'steelblue', 'lightgrey'],
-                                 _color_name=['orange', 'lightcoral', 'steelblue', 'lightgrey'],
-
-                                 )
+            report.build_objective()
+            graph = lf_graph_v2.lf_bar_graph(_data_set=y_axis,
+                                             _xaxis_name="BSSID",
+                                             _yaxis_name="Number of Changes",
+                                             # _xaxis_categories = [", ".join(x_axis)],
+                                             _xaxis_categories=[""],
+                                             _xaxis_label=x_axis,
+                                             _graph_image_name=f"bssid_change_count_{device_name}",
+                                             _label=x_axis,
+                                             _xaxis_step=1,
+                                             _graph_title=f"BSSID change count – {device_name}",
+                                             _title_size=16,
+                                             _color_edge='black',
+                                             _bar_width=0.15,
+                                             _figsize=(18, 6),
+                                             _legend_loc="best",
+                                             _legend_box=(1.0, 1.0),
+                                             _dpi=96,
+                                             _show_bar_value=True,
+                                             _enable_csv=True,
+                                             _color=['orange', 'lightcoral', 'steelblue', 'lightgrey'],
+                                             _color_name=['orange', 'lightcoral', 'steelblue', 'lightgrey'])
 
             graph_png = graph.build_bar_graph()
-            self.report.set_graph_image(graph_png)
+            report.set_graph_image(graph_png)
             # need to move the graph image to the results directory
-            self.report.move_graph_image()
-            self.report.set_csv_filename(graph_png)
-            self.report.move_csv_file()
-            self.report.build_graph()
+            report.move_graph_image()
+            # Built from the graph name, not graph_png: the v2 graph returns chart markup, not a file
+            # name. ".csv" is added so the dots in a device name (1.10.wlan0) are not cut off.
+            report.set_csv_filename(graph.graph_image_name + ".csv")
+            report.move_csv_file()
+            report.build_graph()
 
-            self.report.set_obj_html(
+            report.set_obj_html(
                 _obj_title=f"Band Steering Results for {device_name}",
                 _obj=" ")
-            self.report.build_objective()
+            report.build_objective()
             table_df = {
                 "Timestamp": timestamp_list,
                 "BSSID": bssid_list,
@@ -6872,8 +6969,8 @@ class L3VariableTime(Realm):
                 "To Coordinate": to_coordinate_list
             }
             table_df = pd.DataFrame(table_df)
-            self.report.set_table_dataframe(table_df)
-            self.report.build_table()
+            report.set_table_dataframe(table_df)
+            report.build_table()
 
     def start_background_ping(self):
         """Start optional multicast background ping once, after clients have IP addresses."""
@@ -6955,6 +7052,685 @@ class L3VariableTime(Realm):
         except (Exception, SystemExit) as error:
             logger.warning("Wifi connectivity analysis results could not be collected: %s", error)
 
+    def add_wifi_analysis_to_report(self, report, port_to_name=None):
+        """Adds the "Client Connectivity Event Summary" bar graph and the Wi-Fi connectivity
+        analysis table to the report. Does nothing if there are no Wi-Fi analysis stats.
+        """
+        wifi_analysis_log = getattr(self, 'wifi_analysis_log', None)
+        if wifi_analysis_log and os.path.exists(wifi_analysis_log):
+            try:
+                shutil.copy(wifi_analysis_log, os.path.join(report.path_date_time, "wifi_analysis_messages.json"))
+            except OSError as error:
+                logger.warning("Wifi analysis messages could not be copied to the report folder: %s", error)
+        if not getattr(self, 'wifi_analysis_stats', None):
+            return
+        try:
+            devices, connect_attempt, disconnected, scanning, association_rejection, connected, remarks, cx_time = \
+                lf_wifi_msgs.ClientAnalysis.stats_to_lists(self.wifi_analysis_stats)
+            port_to_name = port_to_name or {}
+            devices = [port_to_name.get(device, device) for device in devices]
+
+            categories = ["Disconnected", "Scans", "Association Attempts", "Association Rejected", "Connected"]
+            totals = [sum(disconnected), sum(scanning), sum(connect_attempt), sum(association_rejection), sum(connected)]
+            # Colors per connection event
+            colors = ['#e74c3c', '#f1c40f', '#e67e22', '#95a5a6', '#27ae60']
+
+            report.set_obj_html(
+                _obj_title="Client Connectivity Event Summary",
+                _obj="This graph summarizes connection-related events observed during the multicast test. "
+                     "These metrics provide insight into client stability and wireless connectivity performance.")
+            report.build_objective()
+            # One series per event for the legend
+            data_set = [[value if index == series_index else 0 for index, value in enumerate(totals)]
+                        for series_index in range(len(categories))]
+            graph = lf_graph_v2.lf_bar_graph(_data_set=data_set,
+                                             _xaxis_name="",
+                                             _yaxis_name="Count",
+                                             _xaxis_categories=categories,
+                                             _graph_image_name="multicast_wifi_connectivity_status",
+                                             _label=categories,
+                                             _graph_title="Client Connectivity Status",
+                                             _title_size=16,
+                                             _color_edge='black',
+                                             _bar_width=0.5,
+                                             _figsize=(10, 6),
+                                             _legend_loc="best",
+                                             _dpi=96,
+                                             _show_bar_value=True,
+                                             _enable_csv=True,
+                                             _stacked=True,
+                                             _color=colors,
+                                             _color_name=colors)
+            graph_png = graph.build_bar_graph()
+            report.set_graph_image(graph_png)
+            report.move_graph_image()
+            report.set_csv_filename(graph.graph_image_name)
+            report.move_csv_file()
+            report.build_graph()
+
+            dataframe = pd.DataFrame({
+                "Device": devices,
+                "Association Attempts": connect_attempt,
+                "Disconnected": disconnected,
+                "Scanning": scanning,
+                "Association Rejection": association_rejection,
+                "Connected": connected,
+            })
+            report.set_table_title("Wifi Connectivity Analysis")
+            report.build_table_title()
+            report.set_table_dataframe(dataframe)
+            report.build_table()
+        except Exception as error:
+            logger.warning("Wifi connectivity analysis could not be added to the report: %s", error)
+
+    @staticmethod
+    def _parse_mbps(value):
+        """Return the numeric Mbps value, or zero if invalid."""
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _throughput_ratio_to_score(achieved_mbps, offered_mbps):
+        """Score out of 100: how much of the offered/intended load was achieved."""
+        if offered_mbps <= 0:
+            return 100.0 if achieved_mbps > 0 else 0.0
+        return max(0.0, min(100.0, round(achieved_mbps / offered_mbps * 100, 2)))
+
+    @classmethod
+    def _classify_score_rating(cls, score):
+        """Turns a 0-100 score into a (label, color) rating using SCORE_RATING_BANDS."""
+        for threshold, label, color in cls.SCORE_RATING_BANDS:
+            if score >= threshold:
+                return label, color
+        return cls.SCORE_RATING_BANDS[-1][1], cls.SCORE_RATING_BANDS[-1][2]
+
+    def build_multicast_client_scores(self, intended_dl_list, achieved_dl_list):
+        """Per-client DL score and rating (no upload side for multicast traffic)."""
+        dl_scores = [self._throughput_ratio_to_score(achieved, intended)
+                     for achieved, intended in zip(achieved_dl_list, intended_dl_list)]
+        ratings, rating_colors = [], []
+        for score in dl_scores:
+            label, color = self._classify_score_rating(score)
+            ratings.append(label)
+            rating_colors.append(color)
+        return dl_scores, ratings, rating_colors
+
+    def _mc_endp_port(self, endp_name, eid):
+        """Device port ('1.65.wlan0') of a multicast endpoint: from the map filled while monitoring,
+        else resource from its eid and port from its name (MLT-mrx-<tos>-<port>-<n>), as
+        l3_endp_port_data() does."""
+        port_eid = self.mc_endp_port_map.get(endp_name, {}).get('port')
+        if port_eid or not eid:
+            return port_eid
+        try:
+            shelf, resource = self.name_to_eid(eid)[:2]
+            return "{}.{}.{}".format(shelf, resource, endp_name.split('-')[3])
+        except (ValueError, IndexError):
+            return None
+
+    def _multicast_samples(self, port_eid, tos):
+        """Averages of the samples collected during the run for a device's endpoint(s) of one
+        traffic class, plus its last seen drop %.
+        Returns (endpoint names, avg rx bps or None, avg RSSI or None, last drop % or None)."""
+        endp_names = [name for name, info in self.mc_endp_port_map.items()
+                      if info['port'] == port_eid and info['tos'] == tos]
+        dl_samples = [value for name in endp_names for value in self.client_dl_rates_A.get(name, [])]
+        rssi_samples = [value for name in endp_names for value in self.client_rssi_A.get(name, [])]
+        drops = [self.client_drop_A[name] for name in endp_names if name in self.client_drop_A]
+        avg_dl_bps = sum(dl_samples) / len(dl_samples) if dl_samples else None
+        avg_rssi = round(sum(rssi_samples) / len(rssi_samples), 2) if rssi_samples else None
+        last_drop = drops[-1] if drops else None
+        return endp_names, avg_dl_bps, avg_rssi, last_drop
+
+    def _multicast_os_display_name(self, hw_version, kernel=''):
+        """OS name shown in the multicast report ('Windows', 'Mac', 'Linux', 'iOS', 'Android'),
+        from get_os_type(). 'Unknown' when the resource's hw version is not available."""
+        if str(hw_version or '') in ('', 'NA'):
+            return 'Unknown'
+        os_type = self.get_os_type(hw_version, kernel)
+        os_display_names = {'Win': 'Windows', 'Apple': 'Mac'}
+        return os_display_names.get(os_type, os_type)
+
+    def _multicast_device_info(self, port_eid):
+        """Device name, type, MAC, channel and current signal for a port such as '1.65.wlan0',
+        from the port and resource data evaluate_qos() already fetched. Does not depend on the
+        port's endpoints."""
+        eid = self.name_to_eid(port_eid)
+        resource_key = "{}.{}".format(eid[0], eid[1])
+        device_name, device_type = port_eid, 'Unknown'
+        for resource in (getattr(self, 'resource_data', None) or {}).get('resources', []):
+            key = list(resource.keys())[0]
+            if key == resource_key:
+                resource_info = resource[key]
+                # User name when set (Android), like the throughput and ping reports; otherwise the hostname
+                device_name = resource_info.get('user') or resource_info.get('hostname') or port_eid
+                device_type = self._multicast_os_display_name(resource_info.get('hw version'),
+                                                              resource_info.get('kernel'))
+                break
+        # Virtual stations share the LANforge's resource and hostname, so show each one by its port
+        if port_eid in getattr(self, 'virtual_station_names', set()):
+            device_name, device_type = port_eid, 'Virtual Station'
+        port_entry = getattr(self, 'port_data_by_eid', {}).get(port_eid, {})
+        mac = port_entry.get('mac', 'NA')
+        signal, channel = self.normalize_signal_channel(port_entry)
+        return device_name, device_type, mac, channel, signal
+
+    def _multicast_missing_client_row(self, port_eid, tos):
+        """Report row for a device whose endpoint for this traffic class is gone at report time,
+        filled from the samples collected during the run, or zeros. RSSI falls back to the port's
+        current signal when no samples exist (device may still be connected)."""
+        device_name, device_type, mac, channel, signal = self._multicast_device_info(port_eid)
+        endp_names, avg_dl_bps, avg_rssi, last_drop = self._multicast_samples(port_eid, tos)
+        if avg_rssi is None:
+            try:
+                avg_rssi = round(abs(float(signal)), 2)
+            except (TypeError, ValueError):
+                avg_rssi = None
+        return {
+            'endpoint': endp_names[0] if endp_names else port_eid,
+            'port_name': port_eid,
+            'tos': tos,
+            'device_type': device_type,
+            'device_name': device_name,
+            'mac': mac,
+            'channel': channel,
+            'rssi': avg_rssi,
+            'intended_dl_mbps': self._parse_mbps(self._bps_to_mbps(self.cx_profile.side_b_min_bps)),
+            'achieved_dl_mbps': self._parse_mbps(self._bps_to_mbps(avg_dl_bps)) if avg_dl_bps is not None else 0.0,
+            'drop_percent': last_drop if last_drop is not None else 'NA',
+        }
+
+    @staticmethod
+    def _unique_multicast_clients(client_rows):
+        """Return one client per port EID, regardless of its traffic classes."""
+        clients = {}
+        for row in client_rows:
+            clients.setdefault(row['port_name'], row)
+        return list(clients.values())
+
+    def build_multicast_test_verdict(self, report, intended_dl_list, achieved_dl_list, device_count, average_dl_score, title="Overall Test Verdict"):
+        """Adds the "Overall Test Verdict" card (DL-only). title is changed for the per-position robot sections."""
+        intended_dl = sum(intended_dl_list)
+        achieved_dl = sum(achieved_dl_list)
+        rating, rating_color = self._classify_score_rating(average_dl_score)
+        rating_html = "<span style='color:{}; font-weight:800;'>{}</span>".format(rating_color, rating)
+        report.build_info_card(
+            title=title,
+            items=[
+                {"label": "Total Devices Tested", "value": device_count},
+                {"label": "Intended Load (DL)", "value": "{} Mbps".format(round(intended_dl, 2))},
+                {"label": "Achieved Load (DL)", "value": "{} Mbps".format(round(achieved_dl, 2))},
+                {"label": "Overall Load Achievement", "value": "{}%".format(average_dl_score)},
+                {"label": "Overall Rating", "value": rating_html},
+            ])
+        # Name the per-client intended load when every client has the same one (e.g. "its 10 Mbps intended load")
+        per_client_loads = {round(load, 2) for load in intended_dl_list}
+        load_text = "its {:g} Mbps intended load".format(per_client_loads.pop()) if len(per_client_loads) == 1 \
+            else "its intended load"
+        report.set_custom_html(
+            "<p style='font-size:12px; color:#5f6f82;'>Note: Overall Load Achievement is the average of "
+            "each client's attained throughput as a percentage of {}.</p>".format(load_text))
+        report.build_custom()
+
+    def build_multicast_test_summary(self, client_rows, unique_clients, dl_scores, average_dl_score):
+        """Builds a plain-English test summary as a list of strings, in the same style as the
+        reference multicast report: client platforms, how many hit the load target, the
+        attained-throughput range, packet loss, and an overall verdict."""
+        summary = []
+        if not client_rows:
+            return summary
+        num_clients = len(unique_clients)
+        num_streams = len(client_rows)
+
+        # 1. Which platforms were under test. Virtual stations are not a platform, so they are counted on their own.
+        virtual_count = sum(1 for row in unique_clients if row['device_type'] == 'Virtual Station')
+        real_count = num_clients - virtual_count
+        platforms = []
+        for row in unique_clients:
+            if row['device_type'] != 'Virtual Station' and row['device_type'] not in platforms:
+                platforms.append(row['device_type'])
+        if not platforms:
+            platform_text = ""
+        elif len(platforms) == 1:
+            platform_text = platforms[0]
+        elif len(platforms) == 2:
+            platform_text = " and ".join(platforms)
+        else:
+            platform_text = ", ".join(platforms[:-1]) + ", and " + platforms[-1]
+        virtual_text = "{n} virtual station{s}".format(n=virtual_count, s="" if virtual_count == 1 else "s")
+        if real_count and virtual_count:
+            summary.append("The test was conducted with {n} real client{s} across {platforms} platform{ps} "
+                           "and {virtual}.".format(n=real_count, s="" if real_count == 1 else "s",
+                                                   platforms=platform_text, ps="" if len(platforms) == 1 else "s",
+                                                   virtual=virtual_text))
+        elif virtual_count:
+            summary.append("The test was conducted with {virtual}.".format(virtual=virtual_text))
+        else:
+            summary.append("The test was conducted with {n} Wi-Fi client{s} across {platforms} "
+                           "platform{ps}.".format(n=num_clients, s="" if num_clients == 1 else "s",
+                                                  platforms=platform_text, ps="" if len(platforms) == 1 else "s"))
+
+        # 2. Evaluate each stream separately so a weak traffic class stays visible.
+        on_target = sum(1 for score in dl_scores if score > 95)
+        below_target = num_streams - on_target
+        if below_target:
+            summary.append("{on} client stream{os} achieved more than 95% of the intended multicast load, while {below} "
+                           "client stream{bs} recorded significantly reduced throughput.".format(
+                               on=on_target, os="" if on_target == 1 else "s",
+                               below=below_target, bs="" if below_target == 1 else "s"))
+        else:
+            summary.append("All {n} client stream{s} achieved more than 95% of the intended multicast "
+                           "load.".format(n=num_streams, s="" if num_streams == 1 else "s"))
+
+        # 3. Spread of attained throughput across client streams / traffic classes.
+        achieved_values = [row['achieved_dl_mbps'] for row in client_rows]
+        low, high = min(achieved_values), max(achieved_values)
+        avg = sum(achieved_values) / num_streams
+        if avg and (high - low) > avg * 0.5:
+            summary.append("Multicast performance varied significantly across client streams, with attained throughput "
+                           "ranging from {low} Mbps to {high} Mbps per stream.".format(
+                               low=low, high=high))
+        else:
+            summary.append("Multicast performance was consistent across client streams, with attained throughput "
+                           "ranging from {low} Mbps to {high} Mbps per stream.".format(
+                               low=low, high=high))
+
+        # 4. Connectivity / packet loss, from the background ping.
+        background_ping = getattr(self, 'background_ping', None)
+        if background_ping and background_ping.bg_stats:
+            loss_values = [row['loss_percent'] for row in background_ping.bg_stats.values() if row['sent']]
+            if loss_values:
+                threshold = 2
+                clients_over = sum(1 for value in loss_values if value >= threshold)
+                if not clients_over:
+                    summary.append("Most clients maintained stable wireless connectivity during the test, with "
+                                   "packet loss below {t}% for all clients.".format(t=threshold))
+                else:
+                    summary.append("{n} of {total} clients experienced packet loss of {t}% or higher during the "
+                                   "test.".format(n=clients_over, total=len(loss_values), t=threshold))
+
+        # 5. Overall verdict, using the same stream average as the Overall Test Verdict card.
+        rating, _ = self._classify_score_rating(average_dl_score)
+        summary.append("Overall, the AP demonstrated {rating} multicast performance.".format(rating=rating.lower()))
+
+        return summary
+
+    def add_multicast_test_summary_to_report(self, report, client_rows, unique_clients, dl_scores, average_dl_score):
+        """Adds the Test Summary card to the report, as a bulleted list."""
+        summary = self.build_multicast_test_summary(client_rows, unique_clients, dl_scores, average_dl_score)
+        if not summary:
+            return
+        try:
+            items = "".join("<li style='font-size:14px;'>{}</li>".format(point) for point in summary)
+            report.set_custom_html(
+                "<div class='info-card'><div class='info-card-header'>Key Findings</div>"
+                "<ul style='margin:0; padding-left:20px;'>{}</ul></div>".format(items))
+            report.build_custom()
+        except Exception as e:
+            logger.warning("Multicast test summary could not be added to the report: %s", e)
+
+    def _multicast_client_rows(self):
+        """Build per-client report rows with throughput, averaged RSSI, and device details.
+
+        Every device the test started with gets a row for each traffic class under test. A device
+        whose endpoint is gone at report time is filled from the samples collected during the run
+        (or zeros).
+        """
+        rows = []
+        tos_list = ['BK', 'BE', 'VI', 'VO']
+        for tos in tos_list:
+            if (self.real or self.dowebgui) and tos not in self.tos:
+                continue
+            tos_data = self.client_dict_A.get(tos, {})
+            client_names = tos_data.get('clients_A') or []
+
+            macs = tos_data.get('mac_A', [])
+            channels = tos_data.get('channel_A', [])
+            port_names = tos_data.get('port_A', [])
+            offered_download_rates = tos_data.get('offered_download_rate_A', [])
+            achieved_download_rates = tos_data.get('dl_A', [])
+            drop_percents = tos_data.get('download_rx_drop_percent_A', [])
+
+            for client_index, client_name in enumerate(client_names):
+                port_eid = port_names[client_index] if client_index < len(port_names) else client_name
+                device_name, device_type = self._multicast_device_info(port_eid)[:2]
+
+                # Current signal straight from the port manager data (keyed by port, not endpoint)
+                raw_signal = getattr(self, 'port_data_by_eid', {}).get(port_eid, {}).get('signal', 'NA')
+                raw_channel = channels[client_index] if client_index < len(channels) else 'NA'
+                signal_val, channel_val = self.normalize_signal_channel({'signal': raw_signal, 'channel': raw_channel})
+                # CLI multi-TOS runs sample only the first TOS; others use the current signal.
+                rssi = self._average_client_value(self.client_rssi_A, client_name, signal_val)
+                try:
+                    # Store RSSI magnitude; reports add the minus sign.
+                    rssi = round(abs(float(rssi)), 2)
+                except (TypeError, ValueError):
+                    rssi = None
+
+                rows.append({
+                    'endpoint': client_name,
+                    'port_name': port_eid,
+                    'tos': tos,
+                    'device_type': device_type,
+                    'device_name': device_name,
+                    'mac': macs[client_index] if client_index < len(macs) else 'NA',
+                    'channel': channel_val,
+                    'rssi': rssi,
+                    'intended_dl_mbps': self._parse_mbps(self._bps_to_mbps(offered_download_rates[client_index]))
+                    if client_index < len(offered_download_rates) else 0.0,
+                    'achieved_dl_mbps': self._parse_mbps(self._bps_to_mbps(achieved_download_rates[client_index]))
+                    if client_index < len(achieved_download_rates) else 0.0,
+                    'drop_percent': drop_percents[client_index] if client_index < len(drop_percents) else 0.0,
+                })
+
+            # Devices the test started with that have no endpoint for this traffic class at report time
+            if tos in self.tos:
+                reported_ports = {row['port_name'] for row in rows if row['tos'] == tos}
+                rows.extend(self._multicast_missing_client_row(port_eid, tos)
+                            for port_eid in self.station_names_list
+                            if port_eid not in reported_ports)
+        return rows
+
+    def _prepare_multicast_report(self, title):
+        """Add the banner and test overview to the configured modern multicast report."""
+        report = self.report
+        report.set_title(title)
+        report.build_banner()
+        # Describe the clients this run used: real devices, virtual stations, or both
+        has_virtual = any(port in self.virtual_station_names for port in self.station_names_list)
+        has_real = any(port not in self.virtual_station_names for port in self.station_names_list)
+        if has_virtual and has_real:
+            clients_text = ("a mix of real clients (Android, Linux, Windows, iOS) and virtual stations "
+                            "created on LANforge radios")
+        elif has_virtual:
+            clients_text = "multiple virtual stations created on LANforge radios"
+        else:
+            clients_text = "multiple real clients like Android, Linux, Windows, and iOS"
+        report.set_obj_html(
+            _obj_title="Test Overview",
+            _obj="The Candela multicast test is designed to measure an Access Point's ability to deliver "
+                 "Layer-3 multicast traffic to {} at the same time. ".format(clients_text) +
+                 "A single multicast stream is sourced from the upstream port and "
+                 "delivered to every connected client, and the test measures the per-client and overall "
+                 "multicast throughput achieved against the intended load. The expected behavior is for "
+                 "the AP to deliver the full multicast stream to every client regardless of client type or "
+                 "band. An AP that handles multicast well will show consistent throughput across all "
+                 "clients with minimal packet loss.")
+        report.build_objective()
+        return report
+
+    def _add_multicast_results_section(self, report, client_rows, unique_clients, verdict_title="Overall Test Verdict", suffix=""):
+        """Add the verdict, key findings, throughput and RSSI graphs, and client results table.
+
+        Used once for normal and band-steering reports, and once per coordinate/angle
+        for robot reports. The suffix gives each position's graphs unique names.
+        """
+        device_names = ["{} ({})".format(row['device_name'], row['device_type']) for row in unique_clients]
+        intended_dl_list = [row['intended_dl_mbps'] for row in client_rows]
+        achieved_dl_list = [row['achieved_dl_mbps'] for row in client_rows]
+
+        dl_scores, ratings, _ = self.build_multicast_client_scores(intended_dl_list, achieved_dl_list)
+        average_dl_score = round(sum(dl_scores) / len(dl_scores), 2) if dl_scores else 0.0
+
+        # Test Verdict
+        self.build_multicast_test_verdict(report, intended_dl_list, achieved_dl_list,
+                                          device_count=len(unique_clients), average_dl_score=average_dl_score,
+                                          title=verdict_title)
+
+        # Key Findings
+        self.add_multicast_test_summary_to_report(report, client_rows, unique_clients, dl_scores, average_dl_score)
+
+        if not client_rows:
+            report.set_custom_html("<p><i>No multicast client data was available to report.</i></p>")
+            report.build_custom()
+            return
+
+        # Keep the class suffix visible even when a device name is shortened.
+        stream_labels = ["{} [{}]".format(row['device_name'][:17], row['tos']) for row in client_rows]
+        devices_trimmed = [name[:17] if len(name) > 17 else name for name in device_names]
+        x_fig_size = 15
+        y_fig_size = len(client_rows) * .5 + 4
+
+        # Per Client Average Throughput
+        report.set_obj_html(
+            _obj_title="Per Client Average Throughput",
+            _obj="The graph below illustrates the intended load and the observed average download "
+                 "throughput achieved by each Wi-Fi client and traffic class during the test. The X-axis represents the "
+                 "average throughput attained, while the Y-axis lists the individual wireless client "
+                 "identifiers.")
+        report.build_objective()
+        graph = lf_graph_v2.lf_bar_graph_horizontal(_data_set=[intended_dl_list, achieved_dl_list],
+                                                    _xaxis_name="Avg Throughput(Mbps)",
+                                                    _yaxis_name="Devices",
+                                                    _graph_image_name="multicast_per_client_throughput" + suffix,
+                                                    _label=['Intended Load (DL)', 'Attained Throughput (DL)'],
+                                                    _yaxis_categories=stream_labels,
+                                                    _legend_loc="best",
+                                                    _legend_box=(1.0, 1.0),
+                                                    _show_bar_value=True,
+                                                    _figsize=(x_fig_size, y_fig_size))
+        graph_png = graph.build_bar_graph_horizontal()
+        report.set_graph_image(graph_png)
+        report.move_graph_image()
+        report.build_graph()
+
+        # RSSI Of The Clients Connected
+        report.set_obj_html(
+            _obj_title="RSSI Of The Clients Connected",
+            _obj="The graph below shows the signal strength (RSSI) reported by each connected Wi-Fi "
+                 "client during the test. The X-axis represents the signal level in -dBm (lower values "
+                 "indicate a stronger signal), while the Y-axis lists the individual client identifiers.")
+        report.build_objective()
+        rssi_for_graph = [row['rssi'] for row in unique_clients]
+        rssi_labels = list(devices_trimmed)
+        if any(value is not None for value in rssi_for_graph):
+            graph = lf_graph_v2.lf_bar_graph_horizontal(_data_set=[rssi_for_graph],
+                                                        _xaxis_name="Signal(-dBm)",
+                                                        _yaxis_name="Devices",
+                                                        _graph_image_name="multicast_signal_strength" + suffix,
+                                                        _label=['RSSI'],
+                                                        _yaxis_categories=rssi_labels,
+                                                        _legend_loc="best",
+                                                        _legend_box=(1.0, 1.0),
+                                                        _show_bar_value=True,
+                                                        _figsize=(x_fig_size, len(unique_clients) * .5 + 4))
+            graph_png = graph.build_bar_graph_horizontal()
+            report.set_graph_image(graph_png)
+            report.move_graph_image()
+            report.build_graph()
+        else:
+            report.set_custom_html("<p>RSSI data unavailable for this position.</p>")
+            report.build_custom()
+
+        # Overall Tabular Results for all Wi-Fi Clients
+        report.set_obj_html(
+            _obj_title="Overall Tabular Results for all Wi-Fi Clients", _obj="")
+        report.build_objective()
+        table_data = {
+            "Device Type": [row['device_type'] for row in client_rows],
+            "Device Name": [row['device_name'] for row in client_rows],
+            "Traffic Class": [row['tos'] for row in client_rows],
+            "MAC": [row['mac'] for row in client_rows],
+            "Channel": [row['channel'] for row in client_rows],
+            "RSSI": ["N/A" if row['rssi'] is None else '-' + str(row['rssi']) for row in client_rows],
+            "Intended Load DL (Mbps)": [str(rate) for rate in intended_dl_list],
+            "Attained Throughput DL (Mbps)": [str(rate) for rate in achieved_dl_list],
+            "Drop % (DL)": [row['drop_percent'] for row in client_rows],
+            "DL Score": dl_scores,
+            "Rating": ratings,
+        }
+        dataframe = pd.DataFrame(table_data)
+        report.set_table_dataframe(dataframe)
+        report.rating_build_table("Rating", {label: color for _, label, color in self.SCORE_RATING_BANDS})
+
+    def _finish_multicast_report(self, report, client_rows, unique_clients):
+        """Add Wi-Fi analysis, background ping results, test configuration, and
+        the device summary, then write the multicast HTML and PDF reports.
+        """
+        intended_dl_list = [row['intended_dl_mbps'] for row in client_rows]
+
+        # Client Connectivity Event Summary
+        self.add_wifi_analysis_to_report(report, port_to_name={row['port_name']: row['device_name'] for row in client_rows})
+
+        # Connectivity-vs-time graph + ping stats table
+        if self.background_ping:
+            self.background_ping.add_background_ping_to_report(report)
+
+        # Test Configuration
+        report_test_duration = self.actual_test_duration_display if self.need_endps_stopped else self.test_duration
+        configuration_items = [
+            {"label": "Upstream", "value": self.upstream_port},
+            {"label": "Type of Service", "value": ", ".join(self.tos)},
+            {"label": "Download Rate (Mbps)", "value": "{} Mbps".format(intended_dl_list[0])
+             if intended_dl_list else "NA"},
+        ]
+        # Band steering moves continuously, so it has no fixed test duration
+        if not (self.robo_test and self.do_bandsteering):
+            configuration_items.append({"label": "Test Duration", "value": report_test_duration})
+        configuration_items += [
+            {"label": "Polling Interval", "value": self.polling_interval},
+            {"label": "Total No. of Devices", "value": self.station_count},
+        ]
+        if self.robo_test:
+            configuration_items.append({"label": "Robot IP", "value": self.robo_ip})
+            configuration_items.append({"label": "Coordinates", "value": ", ".join(self.coordinate_list)})
+            if self.do_bandsteering:
+                configuration_items.append({"label": "Total Cycles", "value": self.cycles})
+                if self.bssids:
+                    configuration_items.append({"label": "BSSIDs", "value": ", ".join(self.bssids)})
+            elif self.rotation_list:
+                configuration_items.append({"label": "Rotations", "value": ", ".join(self.rotation_list)})
+        for label, value in [
+                ("SSID", getattr(self.args, "ssid", None)),
+                ("DUT Name", self.dut_model_num),
+                ("DUT Hardware Version", self.dut_hw_version),
+                ("DUT Software Version", self.dut_sw_version),
+                ("DUT Serial Number", self.dut_serial_num)]:
+            if value is not None and str(value).strip() not in ("", "Not Set"):
+                configuration_items.append({"label": label, "value": value})
+        report.build_info_card(title="Test Configuration", items=configuration_items)
+        report.build_device_summary_card(
+            [{"name": row['device_name'], "platform": row['device_type']} for row in unique_clients])
+
+        report.build_footer()
+        html_file = report.write_html()
+        if html_file:
+            try:
+                shutil.copy(html_file, os.path.join(report.path_date_time, "readme.html"))
+            except OSError as error:
+                logger.warning("readme.html could not be written to the report folder: %s", error)
+        # lf_check.py looks for this line to find the report folder
+        logger.info("Report Location:::%s", report.path_date_time)
+        report.write_pdf(_orientation="Landscape")
+        logger.info("Multicast report generated at: %s", report.path_date_time)
+
+    def generate_multicast_report(self, iot_summary=None):
+        """Generate the modern multicast HTML and PDF report for normal and band-steering runs.
+
+        Collect endpoint results and add throughput, RSSI, scores, and client tables.
+        Band-steering runs also include BSSID change graphs and tables.
+        Robot coordinate/angle runs use generate_multicast_report_robo().
+        """
+        self.evaluate_qos()
+        if self.dowebgui or self.real:
+            self.filter_mlt_data()
+
+        title = "LANforge Interop<br>Multicast Test" + ("<br>with Band Steering" if self.robo_test and self.do_bandsteering else "")
+        report = self._prepare_multicast_report(title)
+        client_rows = self._multicast_client_rows()
+        unique_clients = self._unique_multicast_clients(client_rows)
+
+        # Heatmaps from the WebGUI (Testhouse scenario run)
+        if self.dowebgui and self.get_live_view:
+            self.add_live_view_images_to_report(report)
+
+        self._add_multicast_results_section(report, client_rows, unique_clients)
+
+        # Band steering (BSSID changes while the robot moves)
+        if self.robo_test and self.do_bandsteering:
+            self.get_bandsteering_stats(report)
+
+        # IoT results (--iot_test), like the old report
+        if iot_summary:
+            self.build_iot_report_section(report, iot_summary)
+
+        self._finish_multicast_report(report, client_rows, unique_clients)
+
+    def _robot_position_rows(self, result, client_rows):
+        """Build client rows for one robot coordinate and angle.
+
+        Use the client rows for device details and intended load.
+        Read achieved throughput, packet loss, and RSSI from the position's results.
+        """
+        # client_rows has every device the test started with, so match each station by device + TOS,
+        # like the normal multicast report
+        template_by_port_tos = {(row['port_name'], row['tos']): row for row in client_rows}
+        upstream_rate = self._parse_mbps(result.get("upstream", {}).get("tx_rate_mbps", 0.0))
+        rows = []
+        for station in result.get("stations", []):
+            endpoint = station.get("station")
+            template = template_by_port_tos.get((station.get("port"), station.get("tos")))
+            row = dict(template or {
+                'endpoint': endpoint, 'port_name': endpoint, 'tos': 'NA', 'device_type': 'Unknown',
+                'device_name': endpoint, 'mac': 'NA', 'channel': 'NA', 'rssi': None,
+                'intended_dl_mbps': upstream_rate})
+            row['achieved_dl_mbps'] = self._parse_mbps(station.get("rx_rate_mbps", 0.0))
+            row['drop_percent'] = station.get("drop_percent", 0.0)
+            # Never inherit another position's RSSI from the template.
+            row['rssi'] = station.get("rssi")
+            rows.append(row)
+        return rows
+
+    def generate_multicast_report_robo(self, iot_summary=None):
+        """Generate the modern multicast HTML and PDF report for robot coordinate/angle runs.
+
+        Include available WebGUI heatmaps and separate results for each coordinate
+        and angle: verdict, key findings, throughput and RSSI graphs, and client tables.
+        Finish with shared Wi-Fi analysis, background ping results, test configuration,
+        and the device summary.
+        """
+        self.evaluate_qos()
+        if self.dowebgui or self.real:
+            self.filter_mlt_data()
+
+        report = self._prepare_multicast_report("LANforge Interop<br>Multicast Test with Robot")
+        client_rows = self._multicast_client_rows()
+        unique_clients = self._unique_multicast_clients(client_rows)
+
+        # Heatmaps from the WebGUI
+        if self.dowebgui:
+            self.add_live_view_images_to_report(report)
+
+        robot_results = getattr(self, "multicast_robot_results", None) or {}
+        if not robot_results:
+            report.set_custom_html("<p><i>No robot test results found.</i></p>")
+            report.build_custom()
+        for result in robot_results.values():
+            coordinate = result.get("coordinate", "NA")
+            rotation = result.get("rotation")
+            if rotation is not None:
+                position_title = "Coordinate {} : Rotation {}".format(coordinate, rotation)
+                suffix = "_coord_{}_rot_{}".format(coordinate, rotation)
+            else:
+                position_title = "Coordinate {}".format(coordinate)
+                suffix = "_coord_{}".format(coordinate)
+            report.set_custom_html('<div style="page-break-before: always;"></div>')
+            report.build_custom()
+            report.set_obj_html(_obj_title="Multicast Test Results - Robot Position: {}".format(position_title), _obj="")
+            report.build_objective()
+            position_rows = self._robot_position_rows(result, client_rows)
+            position_clients = self._unique_multicast_clients(position_rows)
+            self._add_multicast_results_section(report, position_rows, position_clients,
+                                                verdict_title="Test Verdict - {}".format(position_title), suffix=suffix)
+
+        # IoT results (--iot_test), like the old report
+        if iot_summary:
+            self.build_iot_report_section(report, iot_summary)
+
+        self._finish_multicast_report(report, client_rows, unique_clients)
+
     def generate_report(self, config_devices=None, group_device_map=None, iot_summary=None):
         if iot_summary:
             self.report.set_obj_html(
@@ -7012,35 +7788,22 @@ class L3VariableTime(Realm):
             }
         else:
             report_test_duration = self.actual_test_duration_display if self.need_endps_stopped else self.test_duration
-            if self.robo_test:
-                test_input_info = {
-                    "LANforge ip": self.lfmgr,
-                    "LANforge port": self.lfmgr_port,
-                    "Upstream": self.upstream_port,
-                    "Test Duration": report_test_duration,
-                    "Polling Interval": self.polling_interval,
-                    "Total No. of Devices": self.station_count,
-                    "Robot Coordinates": ", ".join(self.coordinate_list),
-                    "Robot Rotations": ", ".join(self.rotation_list) if self.rotation_list and self.rotation_list[0] != "" else "None"
-                }
-            else:
-                test_input_info = {
-                    "LANforge ip": self.lfmgr,
-                    "LANforge port": self.lfmgr_port,
-                    "Upstream": self.upstream_port,
-                    "Test Duration": report_test_duration,
-                    "Polling Interval": self.polling_interval,
-                    "Total No. of Devices": self.station_count,
-                }
+            test_input_info = {
+                "LANforge ip": self.lfmgr,
+                "LANforge port": self.lfmgr_port,
+                "Upstream": self.upstream_port,
+                "Test Duration": report_test_duration,
+                "Polling Interval": self.polling_interval,
+                "Total No. of Devices": self.station_count,
+            }
 
         self.report.set_table_title("Test Configuration")
         self.report.build_table_title()
         self.report.test_setup_table(value="Test Configuration",
                                      test_setup_data=test_input_info)
 
-        if not self.robo_test:
-            self.report.set_table_title("Radio Configuration")
-            self.report.build_table_title()
+        self.report.set_table_title("Radio Configuration")
+        self.report.build_table_title()
 
         wifi_mode_dict = {
             0: 'AUTO',  # 802.11g
@@ -7114,346 +7877,136 @@ class L3VariableTime(Realm):
         # try to do as a loop
         tos_list = ['BK', 'BE', 'VI', 'VO']
 
-        # Generate per-coordinate/rotation graphs and tables for robot test
-        if self.robo_test and not self.do_bandsteering:
-            logger.info("Building per-coordinate/rotation graphs and tables for robot test (from memory dict)")
-            if self.dowebgui:
-                self.add_live_view_images_to_report()
-            if not hasattr(self, "multicast_robot_results") or not self.multicast_robot_results:
-                self.report.set_custom_html("<p><i>No robot test results found.</i></p>")
-                self.report.build_custom()
-            else:
-                # Iterate through each coordinate/rotation result
-                for _, result in self.multicast_robot_results.items():
-                    coord = result.get("coordinate", "NA")
-                    rot = result.get("rotation", "NA")
-                    stations = result.get("stations", [])
-                    upstream = result.get("upstream", {})
-                    summary = result.get("summary", {})
+        for tos in tos_list:
+            # processing tos's which are included in test for real_clients ensuring no blocker for virtual
+            if (self.real or self.dowebgui) and tos not in self.tos:
+                continue
+            if (self.client_dict_A[tos]["ul_A"] and self.client_dict_A[tos]["dl_A"]):
+                dataset_list = [self._bps_values_to_mbps(self.client_dict_A[tos]["ul_A"]),
+                                self._bps_values_to_mbps(self.client_dict_A[tos]["dl_A"])]
+                # TODO possibly explain the wording for upload and download
+                dataset_length = len(self.client_dict_A[tos]["ul_A"])
+                x_fig_size = 20
+                y_fig_size = len(self.client_dict_A[tos]["clients_A"]) * .4 + 5
+                logger.debug("length of clients_A {clients} resource_alias_A {alias_A}".format(
+                    clients=len(self.client_dict_A[tos]["clients_A"]), alias_A=len(self.client_dict_A[tos]["resource_alias_A"])))
+                logger.debug("clients_A {clients}".format(clients=self.client_dict_A[tos]["clients_A"]))
+                logger.debug("resource_alias_A {alias_A}".format(alias_A=self.client_dict_A[tos]["resource_alias_A"]))
 
-                    # Section header
-                    if rot is not None:
-                        self.report.set_custom_html(
-                            f"<h2 style='margin-top:25px;color:darkgreen;'>Coordinate: {coord} | Rotation: {rot}°</h2>"
-                        )
-                    else:
-                        self.report.set_custom_html(
-                            f"<h2 style='margin-top:25px;color:darkgreen;'>Coordinate: {coord}</h2>"
-                        )
-                    self.report.build_custom()
+                min_mbps_a = self._bps_to_mbps(self.client_dict_A["min_bps_a"])
+                min_mbps_b = self._bps_to_mbps(self.client_dict_A["min_bps_b"])
+                if min_mbps_a != 0:
+                    self.report.set_obj_html(
+                        _obj_title=f"Individual throughput measured  upload tcp or udp Mbps: {min_mbps_a},  download tcp, udp, or mcast  Mbps: {min_mbps_b} station for traffic {tos} (WiFi).",
+                        _obj=f"The below graph represents individual throughput for {dataset_length} clients running {tos} "
+                        f"(WiFi) traffic.  Y- axis shows “Client names“ and X-axis shows “"
+                        f"Throughput in Mbps”.")
+                else:
+                    self.report.set_obj_html(
+                        _obj_title=f"Individual throughput mcast download Mbps: {min_mbps_b} traffic {tos} (WiFi).",
+                        _obj=f"The below graph represents individual throughput for {dataset_length} clients running {tos} "
+                        f"(WiFi) traffic.  Y- axis shows “Client names“ and X-axis shows “"
+                        f"Throughput in Mbps”.")
 
-                    if upstream:
-                        tx_rate = upstream.get("tx_rate_mbps", 0)
-                        dataset_list = [[tx_rate]]
-                        labels = ["TX (Mbps)"]
-                        yaxis_categories = [upstream.get("endpoint", "eth-unknown")]
+                self.report.build_objective()
 
-                        graph = lf_graph.lf_bar_graph_horizontal(
-                            _data_set=dataset_list,
-                            _xaxis_name="TX Throughput (Mbps)",
-                            _yaxis_name="Upstream Endpoint",
-                            _yaxis_categories=yaxis_categories,
-                            _graph_image_name=f"robot_coord_{coord}_rot_{rot}_upstream_tx",
-                            _label=labels,
-                            _color_name=["darkorange"],
-                            _color_edge=["black"],
-                            _graph_title=f"Upstream TX Throughput — Coord {coord}, Rot {rot}",
-                            _title_size=10,
-                            _figsize=(14, 4.5),
-                            _show_bar_value=True,
-                            _enable_csv=True,
-                            _text_font=6,
-                            _legend_loc="best",
-                            _legend_box=(1.0, 1.0)
-                        )
-                        graph_png = graph.build_bar_graph_horizontal()
-                        self.report.set_graph_image(graph_png)
-                        self.report.move_graph_image()
-                        self.report.build_graph()
-                        self.report.set_csv_filename(graph_png)
-                        self.report.move_csv_file()
+                graph = lf_graph.lf_bar_graph_horizontal(_data_set=dataset_list,
+                                                         _xaxis_name="Throughput in Mbps",
+                                                         _yaxis_name="Client names",
+                                                         # _yaxis_categories=self.client_dict_A[tos]["clients_A"],
+                                                         _yaxis_categories=self.client_dict_A[tos]["resource_alias_A"],
+                                                         _graph_image_name=f"{tos}_A",
+                                                         _label=self.client_dict_A[tos]['labels'],
+                                                         _color_name=self.client_dict_A[tos]['colors'],
+                                                         _color_edge=['black'],
+                                                         # traditional station side -A
+                                                         _graph_title=f"Individual {tos} client side traffic measurement - side a (downstream)",
+                                                         _title_size=10,
+                                                         _figsize=(x_fig_size, y_fig_size),
+                                                         _show_bar_value=True,
+                                                         _enable_csv=True,
+                                                         _text_font=8,
+                                                         _legend_loc="best",
+                                                         _legend_box=(1.0, 1.0)
+                                                         )
+                graph_png = graph.build_bar_graph_horizontal()
+                self.report.set_graph_image(graph_png)
+                self.report.move_graph_image()
+                self.report.build_graph()
+                self.report.set_csv_filename(graph_png)
+                self.report.move_csv_file()
+                # For real devices appending the required data for pass fail criteria
+                if self.real:
+                    up, down, off_up, off_down = [], [], [], []
+                    for i in self.client_dict_A[tos]['ul_A']:
+                        up.append(int(i) / 1000000)
+                    for i in self.client_dict_A[tos]['dl_A']:
+                        down.append(int(i) / 1000000)
+                    for i in self.client_dict_A[tos]['offered_upload_rate_A']:
+                        off_up.append(int(i) / 1000000)
+                    for i in self.client_dict_A[tos]['offered_download_rate_A']:
+                        off_down.append(int(i) / 1000000)
+                    # if either 'expected_passfail_value' or 'device_csv_name' is provided for pass/fail evaluation
+                    if self.expected_passfail_value or self.device_csv_name:
+                        test_input_list, pass_fail_list = self.get_pass_fail_list(tos, up, down)
 
-                        df_up = pd.DataFrame([upstream])
-                        self.report.set_table_title("Upstream (Ethernet TX) Data")
-                        self.report.build_table_title()
-                        self.report.set_table_dataframe(df_up)
-                        self.report.build_table()
-
-                    if stations:
-                        df_stations = pd.DataFrame(stations)
-
-                        dataset_list = [df_stations["rx_rate_mbps"].tolist()]
-                        labels = ["RX (Mbps)"]
-                        yaxis_categories = df_stations["station"].tolist()
-
-                        graph = lf_graph.lf_bar_graph_horizontal(
-                            _data_set=dataset_list,
-                            _xaxis_name="RX Throughput (Mbps)",
-                            _yaxis_name="Stations",
-                            _yaxis_categories=yaxis_categories,
-                            _graph_image_name=f"robot_coord_{coord}_rot_{rot}_station_rx",
-                            _label=labels,
-                            _color_name=["teal"],
-                            _color_edge=["black"],
-                            _graph_title=f"Receiver Station RX Throughput — Coord {coord}, Rot {rot}",
-                            _title_size=10,
-                            _figsize=(16, max(4.5, len(yaxis_categories) * 0.5)),
-                            _show_bar_value=True,
-                            _enable_csv=True,
-                            _text_font=6,
-                            _legend_loc="best",
-                            _legend_box=(1.0, 1.0)
-                        )
-                        graph_png = graph.build_bar_graph_horizontal()
-                        self.report.set_graph_image(graph_png)
-                        self.report.move_graph_image()
-                        self.report.build_graph()
-                        self.report.set_csv_filename(graph_png)
-                        self.report.move_csv_file()
-
-                        avg_rx = df_stations["rx_rate_mbps"].mean()
-                        avg_drop = df_stations["drop_percent"].mean()
-                        self.report.set_custom_html(
-                            f"<p style='font-size:12px;'>Average RX Throughput: <b>{avg_rx:.2f} Mbps</b><br>"
-                            f"Average Drop Rate: <b>{avg_drop:.2f}%</b><br>"
-                            f"Total Stations: <b>{len(df_stations)}</b></p>"
-                        )
-                        self.report.build_custom()
-
-                        self.report.set_table_title("Receiver Station Data")
-                        self.report.build_table_title()
-                        self.report.set_table_dataframe(df_stations)
-                        self.report.build_table()
-
-                    if summary:
-                        df_summary = pd.DataFrame([summary])
-                        self.report.set_table_title("Coordinate Summary")
-                        self.report.build_table_title()
-                        self.report.set_table_dataframe(df_summary)
-                        self.report.build_table()
-
-                    self.report.set_custom_html("<hr style='border:none;border-top:1px solid #ccc;margin:20px 0;'>")
-                    self.report.build_custom()
-
-                all_summary = []
-                for pos_key, res in self.multicast_robot_results.items():
-                    sm = res.get("summary")
-                    if sm:
-                        all_summary.append(sm)
-                # Generate aggregated rotation summary across all coordinates
-                if all_summary:
-                    df_all = pd.DataFrame(all_summary)
-                    try:
-                        rot_summary = (
-                            df_all.groupby("rotation")[["total_rx_rate_mbps", "total_tx_rate_mbps"]]
-                            .mean()
-                            .round(2)
-                            .reset_index()
-                            .sort_values(by="rotation")
-                        )
-                        dataset = [
-                            rot_summary["total_rx_rate_mbps"].tolist(),
-                            rot_summary["total_tx_rate_mbps"].tolist()
-                        ]
-                        labels = ["Avg RX (Mbps)", "Avg TX (Mbps)"]
-                        rotations = rot_summary["rotation"].astype(str).tolist()
-
-                        graph = lf_graph.lf_bar_graph_horizontal(
-                            _data_set=dataset,
-                            _xaxis_name="Average Throughput (Mbps)",
-                            _yaxis_name="Rotation (°)",
-                            _yaxis_categories=rotations,
-                            _graph_image_name="robot_avg_rotation_summary",
-                            _label=labels,
-                            _color_name=["steelblue", "orange"],
-                            _color_edge=["black"],
-                            _graph_title="Average RX/TX Throughput vs Rotation",
-                            _title_size=10,
-                            _figsize=(15, max(4, len(rotations) * 0.5)),
-                            _show_bar_value=True,
-                            _enable_csv=True,
-                            _text_font=6,
-                            _legend_loc="best",
-                            _legend_box=(1.0, 1.0)
-                        )
-                        graph_png = graph.build_bar_graph_horizontal()
-                        self.report.set_graph_image(graph_png)
-                        self.report.move_graph_image()
-                        self.report.build_graph()
-                        self.report.set_csv_filename(graph_png)
-                        self.report.move_csv_file()
-
-                        self.report.set_custom_html(
-                            "<p style='font-size:12px;'>The above chart shows average RX/TX throughput aggregated "
-                            "by rotation across all coordinates.</p>"
-                        )
-                        self.report.build_custom()
-                    except Exception as e:
-                        logger.warning(f"Could not aggregate rotation summary: {e}")
-        else:
-            for tos in tos_list:
-                # processing tos's which are included in test for real_clients ensuring no blocker for virtual
-                if (self.real or self.dowebgui) and tos not in self.tos:
-                    continue
-                if (self.client_dict_A[tos]["ul_A"] and self.client_dict_A[tos]["dl_A"]):
-                    dataset_list = [self._bps_values_to_mbps(self.client_dict_A[tos]["ul_A"]),
-                                    self._bps_values_to_mbps(self.client_dict_A[tos]["dl_A"])]
-                    # TODO possibly explain the wording for upload and download
-                    dataset_length = len(self.client_dict_A[tos]["ul_A"])
-                    x_fig_size = 20
-                    y_fig_size = len(self.client_dict_A[tos]["clients_A"]) * .4 + 5
-                    logger.debug("length of clients_A {clients} resource_alias_A {alias_A}".format(
-                        clients=len(self.client_dict_A[tos]["clients_A"]), alias_A=len(self.client_dict_A[tos]["resource_alias_A"])))
-                    logger.debug("clients_A {clients}".format(clients=self.client_dict_A[tos]["clients_A"]))
-                    logger.debug("resource_alias_A {alias_A}".format(alias_A=self.client_dict_A[tos]["resource_alias_A"]))
-
-                    min_mbps_a = self._bps_to_mbps(self.client_dict_A["min_bps_a"])
-                    min_mbps_b = self._bps_to_mbps(self.client_dict_A["min_bps_b"])
-                    if min_mbps_a != 0:
-                        self.report.set_obj_html(
-                            _obj_title=f"Individual throughput measured  upload tcp or udp Mbps: {min_mbps_a},  download tcp, udp, or mcast  Mbps: {min_mbps_b} station for traffic {tos} (WiFi).",
-                            _obj=f"The below graph represents individual throughput for {dataset_length} clients running {tos} "
-                            f"(WiFi) traffic.  Y- axis shows “Client names“ and X-axis shows “"
-                            f"Throughput in Mbps”.")
-                    else:
-                        self.report.set_obj_html(
-                            _obj_title=f"Individual throughput mcast download Mbps: {min_mbps_b} traffic {tos} (WiFi).",
-                            _obj=f"The below graph represents individual throughput for {dataset_length} clients running {tos} "
-                            f"(WiFi) traffic.  Y- axis shows “Client names“ and X-axis shows “"
-                            f"Throughput in Mbps”.")
-
-                    self.report.build_objective()
-
-                    graph = lf_graph.lf_bar_graph_horizontal(_data_set=dataset_list,
-                                                             _xaxis_name="Throughput in Mbps",
-                                                             _yaxis_name="Client names",
-                                                             # _yaxis_categories=self.client_dict_A[tos]["clients_A"],
-                                                             _yaxis_categories=self.client_dict_A[tos]["resource_alias_A"],
-                                                             _graph_image_name=f"{tos}_A",
-                                                             _label=self.client_dict_A[tos]['labels'],
-                                                             _color_name=self.client_dict_A[tos]['colors'],
-                                                             _color_edge=['black'],
-                                                             # traditional station side -A
-                                                             _graph_title=f"Individual {tos} client side traffic measurement - side a (downstream)",
-                                                             _title_size=10,
-                                                             _figsize=(x_fig_size, y_fig_size),
-                                                             _show_bar_value=True,
-                                                             _enable_csv=True,
-                                                             _text_font=8,
-                                                             _legend_loc="best",
-                                                             _legend_box=(1.0, 1.0)
-                                                             )
-                    graph_png = graph.build_bar_graph_horizontal()
-                    self.report.set_graph_image(graph_png)
-                    self.report.move_graph_image()
-                    self.report.build_graph()
-                    self.report.set_csv_filename(graph_png)
-                    self.report.move_csv_file()
-                    if self.dowebgui and self.get_live_view:
-                        self.add_live_view_images_to_report()
-                    # For real devices appending the required data for pass fail criteria
-                    if self.real:
-                        up, down, off_up, off_down = [], [], [], []
-                        for i in self.client_dict_A[tos]['ul_A']:
-                            up.append(int(i) / 1000000)
-                        for i in self.client_dict_A[tos]['dl_A']:
-                            down.append(int(i) / 1000000)
-                        for i in self.client_dict_A[tos]['offered_upload_rate_A']:
-                            off_up.append(int(i) / 1000000)
-                        for i in self.client_dict_A[tos]['offered_download_rate_A']:
-                            off_down.append(int(i) / 1000000)
-                        # if either 'expected_passfail_value' or 'device_csv_name' is provided for pass/fail evaluation
-                        if self.expected_passfail_value or self.device_csv_name:
-                            test_input_list, pass_fail_list = self.get_pass_fail_list(tos, up, down)
-
-                    if self.real:
-                        # When groups and profiles specifed for configuration
-                        if self.group_name:
-                            for key, val in group_device_map.items():
-                                # Generating Dataframe when Groups with their profiles and pass_fail case is specified
-                                if self.expected_passfail_value or self.device_csv_name:
-                                    dataframe = self.generate_dataframe(
-                                        val,
-                                        self.client_dict_A[tos]['resource_alias_A'],
-                                        self.client_dict_A[tos]['resource_eid_A'],
-                                        self.client_dict_A[tos]['resource_host_A'],
-                                        self.client_dict_A[tos]['resource_hw_ver_A'],
-                                        self.client_dict_A[tos]["clients_A"],
-                                        self.client_dict_A[tos]['port_A'],
-                                        self.client_dict_A[tos]['mode_A'],
-                                        self.client_dict_A[tos]['mac_A'],
-                                        self.client_dict_A[tos]['ssid_A'],
-                                        self.client_dict_A[tos]['channel_A'],
-                                        self.client_dict_A[tos]['traffic_type_A'],
-                                        self.client_dict_A[tos]['traffic_protocol_A'],
-                                        off_up,
-                                        off_down,
-                                        up,
-                                        down,
-                                        test_input_list,
-                                        self.client_dict_A[tos]['download_rx_drop_percent_A'],
-                                        pass_fail_list)
-                                # Generating Dataframe for groups when pass_fail case is not specified
-                                else:
-                                    dataframe = self.generate_dataframe(
-                                        val,
-                                        self.client_dict_A[tos]['resource_alias_A'],
-                                        self.client_dict_A[tos]['resource_eid_A'],
-                                        self.client_dict_A[tos]['resource_host_A'],
-                                        self.client_dict_A[tos]['resource_hw_ver_A'],
-                                        self.client_dict_A[tos]["clients_A"],
-                                        self.client_dict_A[tos]['port_A'],
-                                        self.client_dict_A[tos]['mode_A'],
-                                        self.client_dict_A[tos]['mac_A'],
-                                        self.client_dict_A[tos]['ssid_A'],
-                                        self.client_dict_A[tos]['channel_A'],
-                                        self.client_dict_A[tos]['traffic_type_A'],
-                                        self.client_dict_A[tos]['traffic_protocol_A'],
-                                        off_up,
-                                        off_down,
-                                        up,
-                                        down,
-                                        [],
-                                        self.client_dict_A[tos]['download_rx_drop_percent_A'],
-                                        [],)
-                                # When the client exists in either group.
-                                if dataframe:
-                                    self.report.set_obj_html("", "Group: {}".format(key))
-                                    self.report.build_objective()
-                                    dataframe1 = pd.DataFrame(dataframe)
-                                    self.report.set_table_dataframe(dataframe1)
-                                    self.report.build_table()
-                        else:
-                            tos_dataframe_A = {
-                                " Client Alias ": self.client_dict_A[tos]['resource_alias_A'],
-                                " Host eid ": self.client_dict_A[tos]['resource_eid_A'],
-                                " Host Name ": self.client_dict_A[tos]['resource_host_A'],
-                                " Device Type / Hw Ver ": self.client_dict_A[tos]['resource_hw_ver_A'],
-                                " Endp Name": self.client_dict_A[tos]["clients_A"],
-                                # TODO : port A being set to many times
-                                " Port Name ": self.client_dict_A[tos]['port_A'],
-                                " Mode ": self.client_dict_A[tos]['mode_A'],
-                                " Mac ": self.client_dict_A[tos]['mac_A'],
-                                " SSID ": self.client_dict_A[tos]['ssid_A'],
-                                " Channel ": self.client_dict_A[tos]['channel_A'],
-                                " Type of traffic ": self.client_dict_A[tos]['traffic_type_A'],
-                                " Traffic Protocol ": self.client_dict_A[tos]['traffic_protocol_A'],
-                                " Offered Upload Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_A[tos]['offered_upload_rate_A']),
-                                " Offered Download Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_A[tos]['offered_download_rate_A']),
-                                " Upload Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_A[tos]['ul_A']),
-                                " Download Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_A[tos]['dl_A']),
-                                " Drop Percentage (%)": self.client_dict_A[tos]['download_rx_drop_percent_A'],
-                            }
-                            # When pass_Fail criteria specified
+                if self.real:
+                    # When groups and profiles specifed for configuration
+                    if self.group_name:
+                        for key, val in group_device_map.items():
+                            # Generating Dataframe when Groups with their profiles and pass_fail case is specified
                             if self.expected_passfail_value or self.device_csv_name:
-                                tos_dataframe_A[" Expected Download Rate (Mbps)"] = [round(float(x), 2) for x in test_input_list]
-                                tos_dataframe_A[" Status "] = pass_fail_list
-
-                            dataframe3 = pd.DataFrame(tos_dataframe_A)
-                            self.report.set_table_dataframe(dataframe3)
-                            self.report.build_table()
-
-                    # For virtual clients
+                                dataframe = self.generate_dataframe(
+                                    val,
+                                    self.client_dict_A[tos]['resource_alias_A'],
+                                    self.client_dict_A[tos]['resource_eid_A'],
+                                    self.client_dict_A[tos]['resource_host_A'],
+                                    self.client_dict_A[tos]['resource_hw_ver_A'],
+                                    self.client_dict_A[tos]["clients_A"],
+                                    self.client_dict_A[tos]['port_A'],
+                                    self.client_dict_A[tos]['mode_A'],
+                                    self.client_dict_A[tos]['mac_A'],
+                                    self.client_dict_A[tos]['ssid_A'],
+                                    self.client_dict_A[tos]['channel_A'],
+                                    self.client_dict_A[tos]['traffic_type_A'],
+                                    self.client_dict_A[tos]['traffic_protocol_A'],
+                                    off_up,
+                                    off_down,
+                                    up,
+                                    down,
+                                    test_input_list,
+                                    self.client_dict_A[tos]['download_rx_drop_percent_A'],
+                                    pass_fail_list)
+                            # Generating Dataframe for groups when pass_fail case is not specified
+                            else:
+                                dataframe = self.generate_dataframe(
+                                    val,
+                                    self.client_dict_A[tos]['resource_alias_A'],
+                                    self.client_dict_A[tos]['resource_eid_A'],
+                                    self.client_dict_A[tos]['resource_host_A'],
+                                    self.client_dict_A[tos]['resource_hw_ver_A'],
+                                    self.client_dict_A[tos]["clients_A"],
+                                    self.client_dict_A[tos]['port_A'],
+                                    self.client_dict_A[tos]['mode_A'],
+                                    self.client_dict_A[tos]['mac_A'],
+                                    self.client_dict_A[tos]['ssid_A'],
+                                    self.client_dict_A[tos]['channel_A'],
+                                    self.client_dict_A[tos]['traffic_type_A'],
+                                    self.client_dict_A[tos]['traffic_protocol_A'],
+                                    off_up,
+                                    off_down,
+                                    up,
+                                    down,
+                                    [],
+                                    self.client_dict_A[tos]['download_rx_drop_percent_A'],
+                                    [],)
+                            # When the client exists in either group.
+                            if dataframe:
+                                self.report.set_obj_html("", "Group: {}".format(key))
+                                self.report.build_objective()
+                                dataframe1 = pd.DataFrame(dataframe)
+                                self.report.set_table_dataframe(dataframe1)
+                                self.report.build_table()
                     else:
                         tos_dataframe_A = {
                             " Client Alias ": self.client_dict_A[tos]['resource_alias_A'],
@@ -7461,6 +8014,7 @@ class L3VariableTime(Realm):
                             " Host Name ": self.client_dict_A[tos]['resource_host_A'],
                             " Device Type / Hw Ver ": self.client_dict_A[tos]['resource_hw_ver_A'],
                             " Endp Name": self.client_dict_A[tos]["clients_A"],
+                            # TODO : port A being set to many times
                             " Port Name ": self.client_dict_A[tos]['port_A'],
                             " Mode ": self.client_dict_A[tos]['mode_A'],
                             " Mac ": self.client_dict_A[tos]['mac_A'],
@@ -7474,111 +8028,136 @@ class L3VariableTime(Realm):
                             " Download Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_A[tos]['dl_A']),
                             " Drop Percentage (%)": self.client_dict_A[tos]['download_rx_drop_percent_A'],
                         }
+                        # When pass_Fail criteria specified
+                        if self.expected_passfail_value or self.device_csv_name:
+                            tos_dataframe_A[" Expected Download Rate (Mbps)"] = [round(float(x), 2) for x in test_input_list]
+                            tos_dataframe_A[" Status "] = pass_fail_list
+
                         dataframe3 = pd.DataFrame(tos_dataframe_A)
                         self.report.set_table_dataframe(dataframe3)
                         self.report.build_table()
 
-            # TODO both client_dict_A and client_dict_B contains the same information
-            for tos in tos_list:
-                if (self.client_dict_B[tos]["ul_B"] and self.client_dict_B[tos]["dl_B"]):
-                    min_mbps_a = self._bps_to_mbps(self.client_dict_B["min_bps_a"])
-                    min_mbps_b = self._bps_to_mbps(self.client_dict_B["min_bps_b"])
-
-                    dataset_list = [self._bps_values_to_mbps(self.client_dict_B[tos]["ul_B"]),
-                                    self._bps_values_to_mbps(self.client_dict_B[tos]["dl_B"])]
-                    dataset_length = len(self.client_dict_B[tos]["ul_B"])
-
-                    x_fig_size = 20
-                    y_fig_size = len(self.client_dict_B[tos]["clients_B"]) * .4 + 5
-
-                    self.report.set_obj_html(
-                        _obj_title=f"Individual throughput upstream endp,  offered upload Mbps: {min_mbps_a} offered download Mbps: {min_mbps_b} /station for traffic {tos} (WiFi).",
-                        _obj=f"The below graph represents individual throughput for {dataset_length} clients running {tos} "
-                        f"(WiFi) traffic.  Y- axis shows “Client names“ and X-axis shows “"
-                        f"Throughput in Mbps”.")
-                    self.report.build_objective()
-
-                    graph = lf_graph.lf_bar_graph_horizontal(_data_set=dataset_list,
-                                                             _xaxis_name="Throughput in Mbps",
-                                                             _yaxis_name="Client names",
-                                                             # _yaxis_categories=self.client_dict_B[tos]["clients_B"],
-                                                             _yaxis_categories=self.client_dict_B[tos]["resource_alias_B"],
-                                                             _graph_image_name=f"{tos}_B",
-                                                             _label=self.client_dict_B[tos]['labels'],
-                                                             _color_name=self.client_dict_B[tos]['colors'],
-                                                             _color_edge=['black'],
-                                                             _graph_title=f"Individual {tos} upstream side traffic measurement - side b (WIFI) traffic",
-                                                             _title_size=10,
-                                                             _figsize=(x_fig_size, y_fig_size),
-                                                             _show_bar_value=True,
-                                                             _enable_csv=True,
-                                                             _text_font=8,
-                                                             _legend_loc="best",
-                                                             _legend_box=(1.0, 1.0)
-                                                             )
-                    graph_png = graph.build_bar_graph_horizontal()
-                    self.report.set_graph_image(graph_png)
-                    self.report.move_graph_image()
-                    self.report.build_graph()
-                    self.report.set_csv_filename(graph_png)
-                    self.report.move_csv_file()
-
-                    tos_dataframe_B = {
-                        " Client Alias ": self.client_dict_B[tos]['resource_alias_B'],
-                        " Host eid ": self.client_dict_B[tos]['resource_eid_B'],
-                        " Host Name ": self.client_dict_B[tos]['resource_host_B'],
-                        " Device Type / HW Ver ": self.client_dict_B[tos]['resource_hw_ver_B'],
-                        " Endp Name": self.client_dict_B[tos]["clients_B"],
-                        # TODO get correct size
-                        " Port Name ": self.client_dict_B[tos]['port_B'],
-                        " Mode ": self.client_dict_B[tos]['mode_B'],
-                        " Mac ": self.client_dict_B[tos]['mac_B'],
-                        " SSID ": self.client_dict_B[tos]['ssid_B'],
-                        " Channel ": self.client_dict_B[tos]['channel_B'],
-                        " Type of traffic ": self.client_dict_B[tos]['traffic_type_B'],
-                        " Traffic Protocol ": self.client_dict_B[tos]['traffic_protocol_B'],
-                        " Offered Upload Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_B[tos]['offered_upload_rate_B']),
-                        " Offered Download Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_B[tos]['offered_download_rate_B']),
-                        " Upload Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_B[tos]['ul_B']),
-                        " Download Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_B[tos]['dl_B']),
-                        " Drop Percentage (%)": self.client_dict_B[tos]['download_rx_drop_percent_B']
+                # For virtual clients
+                else:
+                    tos_dataframe_A = {
+                        " Client Alias ": self.client_dict_A[tos]['resource_alias_A'],
+                        " Host eid ": self.client_dict_A[tos]['resource_eid_A'],
+                        " Host Name ": self.client_dict_A[tos]['resource_host_A'],
+                        " Device Type / Hw Ver ": self.client_dict_A[tos]['resource_hw_ver_A'],
+                        " Endp Name": self.client_dict_A[tos]["clients_A"],
+                        " Port Name ": self.client_dict_A[tos]['port_A'],
+                        " Mode ": self.client_dict_A[tos]['mode_A'],
+                        " Mac ": self.client_dict_A[tos]['mac_A'],
+                        " SSID ": self.client_dict_A[tos]['ssid_A'],
+                        " Channel ": self.client_dict_A[tos]['channel_A'],
+                        " Type of traffic ": self.client_dict_A[tos]['traffic_type_A'],
+                        " Traffic Protocol ": self.client_dict_A[tos]['traffic_protocol_A'],
+                        " Offered Upload Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_A[tos]['offered_upload_rate_A']),
+                        " Offered Download Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_A[tos]['offered_download_rate_A']),
+                        " Upload Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_A[tos]['ul_A']),
+                        " Download Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_A[tos]['dl_A']),
+                        " Drop Percentage (%)": self.client_dict_A[tos]['download_rx_drop_percent_A'],
                     }
-
-                    dataframe3 = pd.DataFrame(tos_dataframe_B)
+                    dataframe3 = pd.DataFrame(tos_dataframe_A)
                     self.report.set_table_dataframe(dataframe3)
                     self.report.build_table()
 
-            # L3 total traffic # TODO csv_results_file present yet not readable
-            # self.report.set_table_title("Total Layer 3 Cross-Connect Traffic across all Stations")
-            # self.report.build_table_title()
-            # self.report.set_table_dataframe_from_csv(self.csv_results_file)
-            # self.report.build_table()
+        # TODO both client_dict_A and client_dict_B contains the same information
+        for tos in tos_list:
+            if (self.client_dict_B[tos]["ul_B"] and self.client_dict_B[tos]["dl_B"]):
+                min_mbps_a = self._bps_to_mbps(self.client_dict_B["min_bps_a"])
+                min_mbps_b = self._bps_to_mbps(self.client_dict_B["min_bps_b"])
 
-            # empty dictionarys evaluate to false , placing tables in output
-            # If running a robot-based test with band steering enabled,
-            # collect additional band steering performance statistics
-            if self.robo_test and self.do_bandsteering:
-                self.get_bandsteering_stats()
+                dataset_list = [self._bps_values_to_mbps(self.client_dict_B[tos]["ul_B"]),
+                                self._bps_values_to_mbps(self.client_dict_B[tos]["dl_B"])]
+                dataset_length = len(self.client_dict_B[tos]["ul_B"])
 
-            if bool(self.dl_port_csv_files):
-                for key, value in self.dl_port_csv_files.items():
-                    df = pd.read_csv(value.name)
-                    if self.csv_data_to_report:
-                        # read the csv file
-                        self.report.set_table_title("Layer 3 Cx Traffic  {key}".format(key=key))
-                        self.report.build_table_title()
-                        self.report.set_table_dataframe(df)
-                        self.report.build_table()
+                x_fig_size = 20
+                y_fig_size = len(self.client_dict_B[tos]["clients_B"]) * .4 + 5
 
-                    # read in column heading and last line
-                    last_row = df.tail(1)
-                    self.report.set_table_title(
-                        "Layer 3 Cx Traffic Last Reporting Interval {key}".format(key=key))
+                self.report.set_obj_html(
+                    _obj_title=f"Individual throughput upstream endp,  offered upload Mbps: {min_mbps_a} offered download Mbps: {min_mbps_b} /station for traffic {tos} (WiFi).",
+                    _obj=f"The below graph represents individual throughput for {dataset_length} clients running {tos} "
+                    f"(WiFi) traffic.  Y- axis shows “Client names“ and X-axis shows “"
+                    f"Throughput in Mbps”.")
+                self.report.build_objective()
+
+                graph = lf_graph.lf_bar_graph_horizontal(_data_set=dataset_list,
+                                                         _xaxis_name="Throughput in Mbps",
+                                                         _yaxis_name="Client names",
+                                                         # _yaxis_categories=self.client_dict_B[tos]["clients_B"],
+                                                         _yaxis_categories=self.client_dict_B[tos]["resource_alias_B"],
+                                                         _graph_image_name=f"{tos}_B",
+                                                         _label=self.client_dict_B[tos]['labels'],
+                                                         _color_name=self.client_dict_B[tos]['colors'],
+                                                         _color_edge=['black'],
+                                                         _graph_title=f"Individual {tos} upstream side traffic measurement - side b (WIFI) traffic",
+                                                         _title_size=10,
+                                                         _figsize=(x_fig_size, y_fig_size),
+                                                         _show_bar_value=True,
+                                                         _enable_csv=True,
+                                                         _text_font=8,
+                                                         _legend_loc="best",
+                                                         _legend_box=(1.0, 1.0)
+                                                         )
+                graph_png = graph.build_bar_graph_horizontal()
+                self.report.set_graph_image(graph_png)
+                self.report.move_graph_image()
+                self.report.build_graph()
+                self.report.set_csv_filename(graph_png)
+                self.report.move_csv_file()
+
+                tos_dataframe_B = {
+                    " Client Alias ": self.client_dict_B[tos]['resource_alias_B'],
+                    " Host eid ": self.client_dict_B[tos]['resource_eid_B'],
+                    " Host Name ": self.client_dict_B[tos]['resource_host_B'],
+                    " Device Type / HW Ver ": self.client_dict_B[tos]['resource_hw_ver_B'],
+                    " Endp Name": self.client_dict_B[tos]["clients_B"],
+                    # TODO get correct size
+                    " Port Name ": self.client_dict_B[tos]['port_B'],
+                    " Mode ": self.client_dict_B[tos]['mode_B'],
+                    " Mac ": self.client_dict_B[tos]['mac_B'],
+                    " SSID ": self.client_dict_B[tos]['ssid_B'],
+                    " Channel ": self.client_dict_B[tos]['channel_B'],
+                    " Type of traffic ": self.client_dict_B[tos]['traffic_type_B'],
+                    " Traffic Protocol ": self.client_dict_B[tos]['traffic_protocol_B'],
+                    " Offered Upload Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_B[tos]['offered_upload_rate_B']),
+                    " Offered Download Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_B[tos]['offered_download_rate_B']),
+                    " Upload Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_B[tos]['ul_B']),
+                    " Download Rate Per Client (Mbps)": self._bps_values_to_mbps(self.client_dict_B[tos]['dl_B']),
+                    " Drop Percentage (%)": self.client_dict_B[tos]['download_rx_drop_percent_B']
+                }
+
+                dataframe3 = pd.DataFrame(tos_dataframe_B)
+                self.report.set_table_dataframe(dataframe3)
+                self.report.build_table()
+
+        # L3 total traffic # TODO csv_results_file present yet not readable
+        # self.report.set_table_title("Total Layer 3 Cross-Connect Traffic across all Stations")
+        # self.report.build_table_title()
+        # self.report.set_table_dataframe_from_csv(self.csv_results_file)
+        # self.report.build_table()
+
+        # empty dictionarys evaluate to false , placing tables in output
+        if bool(self.dl_port_csv_files):
+            for key, value in self.dl_port_csv_files.items():
+                df = pd.read_csv(value.name)
+                if self.csv_data_to_report:
+                    # read the csv file
+                    self.report.set_table_title("Layer 3 Cx Traffic  {key}".format(key=key))
                     self.report.build_table_title()
-                    self.report.set_table_dataframe(last_row)
+                    self.report.set_table_dataframe(df)
                     self.report.build_table()
-            if iot_summary:
-                self.build_iot_report_section(self.report, iot_summary)
+
+                # read in column heading and last line
+                last_row = df.tail(1)
+                self.report.set_table_title(
+                    "Layer 3 Cx Traffic Last Reporting Interval {key}".format(key=key))
+                self.report.build_table_title()
+                self.report.set_table_dataframe(last_row)
+                self.report.build_table()
+        if iot_summary:
+            self.build_iot_report_section(self.report, iot_summary)
 
     def write_report(self):
         """Write out HTML and PDF report as configured."""
@@ -8271,33 +8850,26 @@ def configure_reporting(local_lf_report_dir: str,
                         dut_model_num: str,
                         dut_serial_num: str,
                         test_id: str,
+                        is_multicast_mode: bool = False,
                         **kwargs):
     """Configure reporting, including report object and KPI CSV."""
-    # Configure report
-    #
-    # Reporting needs to be in same directory when running w/ test framework (lf_check.py)
+    report_class = lf_report_v2.lf_report if is_multicast_mode else lf_report.lf_report
+    report_options = {
+        "_results_dir_name": results_dir_name,
+        "_output_html": f"{results_dir_name}.html",
+        "_output_pdf": f"{results_dir_name}.pdf",
+    }
     if local_lf_report_dir != "":
-        report = lf_report.lf_report(
-            _path=local_lf_report_dir,
-            _results_dir_name=results_dir_name,
-            _output_html=f"{results_dir_name}.html",
-            _output_pdf=f"{results_dir_name}.pdf")
-    else:
-        report = lf_report.lf_report(
-            _results_dir_name=results_dir_name,
-            _output_html=f"{results_dir_name}.html",
-            _output_pdf=f"{results_dir_name}.pdf")
+        report_options["_path"] = local_lf_report_dir
+    report = report_class(**report_options)
 
-    # Configure report title banner
-    #
-    # Done outside of test class, as other test scripts currently use the
-    # test class and will configure a different title
-    report.set_title("Test Layer 3 Cross-Connect Traffic: test_l3.py ")
-    report.build_banner_left()
-    report.start_content_div2()
+    if not is_multicast_mode:
+        report.set_title("Test Layer 3 Cross-Connect Traffic: test_l3.py ")
+        report.build_banner_left()
+        report.start_content_div2()
 
     # Configure KPI CSV. Output located in same directory as report
-    kpi_path = report.get_report_path()
+    kpi_path = report.path_date_time
     logger.info("Report and kpi_path :{kpi_path}".format(kpi_path=kpi_path))
 
     kpi_csv = lf_kpi_csv.lf_kpi_csv(
@@ -8314,7 +8886,7 @@ def configure_reporting(local_lf_report_dir: str,
         current_time = time.strftime("%Y-%m-%d-%H-%M-%S", time.localtime())
         csv_outfile = "{}_{}-test_l3.csv".format(
             csv_outfile, current_time)
-        csv_outfile = report.file_add_path(csv_outfile)
+        csv_outfile = os.path.join(report.path_date_time, csv_outfile)
         logger.info("csv output file : {}".format(csv_outfile))
 
     return report, kpi_csv, csv_outfile
@@ -8577,6 +9149,13 @@ def validate_args(args):
 
     if len(selected_groups) != len(selected_profiles):
         logger.error("Number of groups should match number of profiles")
+        exit(1)
+
+    endp_types = [etype.strip() for etype in (args.endp_type or "").split(',') if etype.strip()]
+    if (args.robot_test or args.do_bandsteering) and \
+            (not endp_types or not all(etype in ["mc_udp", "mc_udp6"] for etype in endp_types)):
+        logger.error("--robot_test / --do_bandsteering are supported only for multicast traffic "
+                     "(--endp_type mc_udp or mc_udp6)")
         exit(1)
 
 
@@ -8992,6 +9571,24 @@ wifi_settings==wifi_settings,wifi_mode==0,enable_flags==8021x_radius&&80211r_pms
         # Example : Command Line Interface to run Multicast robo test for bandsteering
         python3 test_l3.py  --lfmgr 192.168.207.78 --test_duration 1m --polling_interval 1s --upstream_port eth1 --endp_type mc_udp --rates_are_totals --side_b_min_bps=10000000 --test_tag test_l3 --cleanup_cx --tos BE --real
         --robot_test --coordinate 10,29 --robot_ip 192.168.200.179 --do_bandsteering --cycles 3 --bssids 94:A6:7E:74:26:33,94:A6:7E:74:26:22
+
+        # Example : Command Line Interface to run Multicast test on real devices with Wi-Fi analysis and background ping
+             ./test_l3.py
+             --lfmgr 192.168.207.78
+             --test_duration 1m
+             --polling_interval 5s
+             --upstream_port eth1
+             --endp_type mc_udp
+             --side_b_min_bps=3000000
+             --test_tag test_l3
+             --cleanup_cx
+             --tos BE
+             --real
+             --device_list 1.10,1.12
+             --wifi_analysis
+             --enable_bg_ping
+             --bg_ping_target 192.168.1.1
+             --bg_ping_interval 1
 
 SCRIPT_CLASSIFICATION:  Creation & Runs Traffic
 
@@ -11112,7 +11709,7 @@ Examples:
 
     # Configure reporting
     logger.info("Configuring report")
-    report, kpi_csv, csv_outfile = configure_reporting(**vars(args))
+    report, kpi_csv, csv_outfile = configure_reporting(is_multicast_mode=is_multicast_mode, **vars(args))
 
     logger.debug("Configure test object")
     ip_var_test = L3VariableTime(
@@ -11256,7 +11853,7 @@ Examples:
         # Run test
         logger.info("Starting test")
         # Check if this is a robot-based test AND involves multicast traffic types
-        if (args.robot_test and any(etype in args.endp_type for etype in ["mc_udp", "mc_udp6"])):
+        if args.robot_test and is_multicast_mode:
             # If band steering is enabled
             if ip_var_test.do_bandsteering:
                 ip_var_test.perform_bandsteering()
@@ -11307,13 +11904,21 @@ Examples:
             if os.path.exists(p):
                 with open(p) as f:
                     iot_summary = json.load(f)
-        # Generate and write out test report
+        # Generate and write out test report. Multicast mode gets the modernized report; throughput
+        # and unicast modes keep using the existing generic report.
         logger.info("Generating test report")
-        if args.real:
+        if is_multicast_mode and args.robot_test and not ip_var_test.do_bandsteering:
+            # Robot per-point run: one results section per coordinate / rotation
+            ip_var_test.generate_multicast_report_robo(iot_summary=iot_summary)
+        elif is_multicast_mode:
+            # Normal and band steering multicast runs
+            ip_var_test.generate_multicast_report(iot_summary=iot_summary)
+        elif args.real:
             ip_var_test.generate_report(config_devices, group_device_map, iot_summary=iot_summary)
+            ip_var_test.write_report()
         else:
             ip_var_test.generate_report(iot_summary=iot_summary)
-        ip_var_test.write_report()
+            ip_var_test.write_report()
 
     finally:
         # Also runs when the test fails part way: stop the Wi-Fi monitoring and the background
