@@ -41,6 +41,7 @@ pip_packages: list = [
     'python-dotenv',
     'pure-python-adb',
     'uiautomator2',
+    'pymobiledevice3==11.67.2',
 ]
 
 
