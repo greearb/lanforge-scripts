@@ -118,6 +118,7 @@ import os
 import pandas as pd
 import importlib
 import logging
+import math
 import re
 import base64
 import csv
@@ -792,24 +793,57 @@ class Ping(Realm):
         return min(vals), sum(vals) / len(vals), max(vals)
 
     def prepare_graph_values(self):
-        """Keeps the per sequence results and the sent and dropped packets of every device, for the connectivity timeline and the RTT vs time plots."""
-        self.graph_values = {station: {'rtts': data.get('rtts', {}), 'sent': data.get('sent', ''), 'dropped': data.get('dropped', '')}
+        """Keeps the per sequence results and the sent and dropped packets of every device, for the connectivity timeline and the RTT csv files."""
+        self.graph_values = {station: {'rtts': data.get('rtts', {}), 'sent': data.get('sent', ''), 'dropped': data.get('dropped', ''), 'os': data.get('os', '')}
                              for station, data in self.result_json.items()}
 
-    def add_connectivity_timeline_to_report(self, report, chart_id, title):
-        """Adds the "Wireless Client Connectivity Status vs Time" graph: green while a client's pings were answered, red for lost pings."""
-        self.prepare_graph_values()
+    def ping_interval_seconds(self, device_data):
+        """Seconds between two pings of a client. Windows ping has no interval option, it always sends one ping per second."""
+        if device_data.get('os') == 'Windows':
+            return 1.0
         try:
             interval = float(self.interval)
         except (TypeError, ValueError):
-            interval = 1.0
-        interval = interval if interval > 0 else 1.0
-        sequences = sorted(set(seq for data in self.graph_values.values() for seq in data['rtts']))
+            return 1.0
+        return interval if interval > 0 else 1.0
+
+    @staticmethod
+    def first_sequence(device_data):
+        """The icmp_seq of the first ping of a client: macOS counts from 0, the other clients from 1."""
+        return 0 if device_data.get('os') == 'Mac' else 1
+
+    def ping_offset_seconds(self, device_data, sequence):
+        """Seconds from the start of the test at which a client sent the ping with this sequence number."""
+        return (int(sequence) - self.first_sequence(device_data)) * self.ping_interval_seconds(device_data)
+
+    def test_duration_seconds(self):
+        """Seconds the pings ran for (at one point, for a robot test), never more than the configured duration. None if unknown."""
+        durations = []
+        # a continuous robot run has no configured duration
+        if not self.is_continuous_run and self.pingduration:
+            durations.append(self.pingduration * 60)
+        if isinstance(self.start_time, datetime) and isinstance(self.stop_time, datetime) and self.stop_time > self.start_time:
+            durations.append((self.stop_time - self.start_time).total_seconds())
+        return round(min(durations)) if durations else None
+
+    def add_connectivity_timeline_to_report(self, report, chart_id):
+        """Adds the "Wireless Client Connectivity Status vs Time" graph: green while a client's pings were answered, red for lost pings."""
+        self.prepare_graph_values()
+        # time up to which each client has a ping result
+        result_ends = [self.ping_offset_seconds(data, max(data['rtts'])) + self.ping_interval_seconds(data)
+                       for data in self.graph_values.values() if data['rtts']]
+        if not result_ends:
+            return
+        duration = self.test_duration_seconds() or max(result_ends)
+        # the last pings of a full run can end a few seconds short of the duration; a longer gap (test cut short) is left blank
+        covered = duration if duration - max(result_ends) <= 10 else max(result_ends)
         segments = []
         for client_index, data in enumerate(self.graph_values.values()):
             rtts = data['rtts']
+            interval = self.ping_interval_seconds(data)
+            first = self.first_sequence(data)
             spans = []
-            for seq in sequences:
+            for seq in range(first, first + int(math.ceil(covered / interval))):
                 if seq in rtts:
                     up = rtts[seq] != 0
                 elif data['sent'] == data['dropped']:
@@ -818,18 +852,19 @@ class Ping(Realm):
                     # a ping with no result of its own is counted as answered when the client answered other pings
                     up = len(rtts) != 0
                 status = 'up' if up else 'drop'
-                start, end = (seq - 1) * interval, seq * interval
-                if spans and spans[-1][0] == status and spans[-1][2] == start:
+                start = self.ping_offset_seconds(data, seq)
+                end = min(start + interval, covered)
+                if spans and spans[-1][0] == status:
                     spans[-1][2] = end
                 else:
                     spans.append([status, start, end])
             segments.extend({'clientIndex': client_index, 'start': round(start, 3), 'end': round(end, 3), 'status': status} for status, start, end in spans)
-        if not segments:
-            return
         payload = {'clients': self.device_names, 'stations': list(self.graph_values), 'segments': segments,
-                   'duration': round(max(sequences) * interval, 3), 'emptyMessage': "No time-series ping samples were collected"}
+                   'duration': round(duration, 3), 'emptyMessage': "No time-series ping samples were collected"}
+        report.set_custom_html('<div style="page-break-before: always;"></div>')
+        report.build_custom()
         report.set_obj_html(
-            _obj_title=title,
+            _obj_title="Client Connectivity Results Throughout the Test Duration",
             _obj=("The graph illustrates the connectivity status of all wireless clients during the test based on connectivity monitoring during the test execution. "
                   "Green segments represent successful responses, while red segments indicate packet loss or connectivity drops observed during the test."))
         report.build_objective()
@@ -844,23 +879,11 @@ class Ping(Realm):
             """.format(chart_id=chart_id, payload=json.dumps(payload)))
         report.build_custom()
 
-    def build_area_graphs(self, report_obj=None, suffix=''):
-        """Adds the RTT vs time plot of every device to the report and saves the data of each plot as <device>.csv in the report folder.
-        suffix is added to the chart ids, so that the plots of several sections of one report do not share an id."""
+    def save_rtt_csvs(self, report_obj):
+        """Saves the RTT of every ping of each device as <device>.csv in the report folder."""
         json_data = self.graph_values
 
-        # the plots show the time of the day the pings were sent at
-        try:
-            clock_offset = self.start_time.hour * 3600 + self.start_time.minute * 60 + self.start_time.second
-        except AttributeError:
-            clock_offset = 0
-        try:
-            interval_seconds = float(self.interval)
-        except (TypeError, ValueError):
-            interval_seconds = 1.0
-        interval_seconds = interval_seconds if interval_seconds > 0 else 1.0
-
-        for index, (device_name, device_data) in enumerate(json_data.items()):
+        for device_name, device_data in json_data.items():
             try:
                 rtts = []
                 sequence_numbers = []
@@ -872,11 +895,10 @@ class Ping(Realm):
 
                 # building timestamps
                 start_time = self.start_time
-                interval = timedelta(seconds=int(self.interval))
 
                 timestamps = []
                 for seq_num in sequence_numbers:
-                    timestamp = ((int(seq_num) - 1) * interval + start_time).strftime("%d/%m/%Y %H:%M:%S")
+                    timestamp = (start_time + timedelta(seconds=self.ping_offset_seconds(device_data, seq_num))).strftime("%d/%m/%Y %H:%M:%S")
                     timestamps.append(timestamp)
 
                 # generating csv
@@ -895,23 +917,8 @@ class Ping(Realm):
                     for row in range(len(timestamps)):
                         writer.writerow([timestamps[row], rtts[row], self.result_json[device_name]['ping_stats']['sent'][row], self.result_json[device_name]
                                         ['ping_stats']['received'][row], self.result_json[device_name]['ping_stats']['dropped'][row]])
-
-                chart_id = re.sub(r'\W', '_', 'rtt_vs_time_{}{}'.format(index, suffix))
-                payload = {'series': [{'name': 'RTT (ms)', 'color': '#2f80ed', 'data': [[round((seq - 1) * interval_seconds, 3), rtt] for seq, rtt in zip(sequence_numbers, rtts)]}],
-                           'xAxisType': 'value', 'clockOffsetSeconds': clock_offset}
-                report_obj.set_custom_html("""
-                    <div class='chart-card'>
-                      <h3>{title}</h3>
-                      <div id='{chart_id}' class='chart'></div>
-                      <script>
-                        window.__lfModernReport.renderLineChart('{chart_id}', {payload}, 'RTT (ms)', 'Time');
-                      </script>
-                    </div>
-                    """.format(title=self.report_names[index] if index < len(self.report_names) else device_name,
-                               chart_id=chart_id, payload=json.dumps(payload)))
-                report_obj.build_custom()
             except Exception as e:
-                logger.error("Failed to build RTT vs time plot/report for device {}: {}".format(device_name, e))
+                logger.error("Failed to save the RTT csv of device {}: {}".format(device_name, e))
                 continue
 
     def check_stop_status(self):
@@ -1253,13 +1260,17 @@ class Ping(Realm):
         no_of_devices = '{} (V:{}, A:{}, W:{}, L:{}, M:{})'.format(len(self.sta_list), len(self.sta_list) - len(self.real_sta_list), self.android, self.windows, self.linux, self.mac)
         # Test setup information for devices in device list
         if config_devices == '':
-            test_setup_info = {
-                'SSID': [self.ssid if self.ssid else 'TEST CONFIGURED'][0],
-                'Security': [self.security if self.security else 'TEST CONFIGURED'][0],
+            # the SSIDs the clients were connected to
+            connected_ssids = sorted({str(ssid) for ssid in getattr(self, 'device_ssid', []) if ssid not in (None, '', 'NA')})
+            test_setup_info = {'SSID': ', '.join(connected_ssids) or self.ssid or 'N/A'}
+            # the security is only known when an SSID was given to the test
+            if self.ssid:
+                test_setup_info['Security'] = self.security
+            test_setup_info.update({
                 'Website / IP': self.target,
                 'No of Devices': no_of_devices,
                 'Duration': self.duration
-            }
+            })
         # Test setup information for devices in groups
         else:
             test_setup_info = {
@@ -1311,7 +1322,7 @@ class Ping(Realm):
 
     def build_ping_section(self, report, group_device_map, verdict_title, suffix='', bandsteering=False, live_view=False):
         """Adds the results of the devices of self.result_json to the report: verdict, key findings, connectivity timeline,
-        per client graphs, result tables and the RTT vs time plots. suffix makes the ids of its graphs different from those of other sections."""
+        per client graphs, Wi-Fi analysis and result tables. suffix makes the ids of its graphs different from those of other sections."""
         suffix = re.sub(r'\W', '_', suffix)
         ports = list(self.result_json)
         os_type = [device_data.get('os', 'Unknown') for device_data in self.result_json.values()]
@@ -1330,22 +1341,19 @@ class Ping(Realm):
                 {'label': 'Overall Ping Score', 'value': '{:.2f} / 100'.format(overall_score)},
                 {'label': 'Overall Rating', 'value': "<span style='color:{}; font-weight:800;'>{}</span>".format(overall_color, overall_rating)},
             ])
-        lf_interop_ping.Ping.add_key_findings_to_report(report, self.packets_sent, self.packets_received, self.device_avg, scores, overall_score, overall_rating)
+        lf_interop_ping.Ping.add_key_findings_to_report(report, self.packets_sent, self.packets_received, self.device_avg, scores)
 
-        report.set_custom_html('<div style="page-break-before: always;"></div>')
-        report.build_custom()
-        self.add_connectivity_timeline_to_report(
-            report, 'ping-connectivity-timeline{}'.format(suffix),
-            'Individual Ping Plotter Graph' if self.is_continuous_run else 'Individual Ping Plotter Graph for {} duration'.format(self.duration))
-
-        lf_interop_ping.Ping.add_client_graphs_to_report(report, self.report_names, self.packets_sent, self.packets_received, self.device_avg, scores, suffix)
+        lf_interop_ping.Ping.add_client_graphs_to_report(report, self.report_names, self.packets_sent, self.packets_received, self.device_avg, scores, suffix, tidy=True)
+        lf_interop_ping.Ping.build_wifi_analysis_section(report, self.wifi_analysis_stats, self.wifi_analysis_log,
+                                                         {port: data['name'] for port, data in self.result_json.items() if isinstance(data, dict) and 'name' in data})
+        self.add_connectivity_timeline_to_report(report, 'ping-connectivity-timeline{}'.format(suffix))
 
         report.set_custom_html('<div style="page-break-before: always;"></div>')
         report.build_custom()
         report.set_obj_html(
             _obj_title='Overall Tabular Results for all Wi-Fi Clients',
             _obj='The below table provides detailed per-client ping results -- IP and MAC address, BSSID, channel, packets sent and received, '
-                 'packet loss, RTT, delivery and latency scores, ping score, and rating -- for all Wi-Fi clients.')
+                 'packet loss, average RTT, delivery and latency scores, ping score, and rating -- for all Wi-Fi clients.')
         report.build_objective()
         dataframe = pd.DataFrame({
             'Port': ports,
@@ -1361,9 +1369,7 @@ class Ping(Realm):
             'Packets Received': self.packets_received,
             'Packets Dropped': self.packets_dropped,
             'Packet Loss %': ['{:.2f}'.format(loss) for loss in scores['loss']],
-            'Min RTT (ms)': self.device_min,
             'Average RTT (ms)': self.device_avg,
-            'Max RTT (ms)': self.device_max,
             'Delivery Score': ['{:.2f}'.format(delivery) for delivery in scores['delivery']],
             'Latency Score': ['{:.2f}'.format(latency) for latency in scores['latency']],
             'Ping Score': ['{:.2f}'.format(ping_score) for ping_score in scores['ping']],
@@ -1413,15 +1419,7 @@ class Ping(Realm):
                                    "resulting in 100% packet loss. Hence, the RTT is reported as NA.</p>")
             report.build_custom()
 
-        # realtime ping graphs
-        report.set_custom_html('<div style="page-break-before: always;"></div>')
-        report.build_custom()
-        report.set_obj_html(
-            _obj_title='Individual RTT vs Time Plots',
-            _obj='The graphs below show the RTT of every ping sent by each Wi-Fi client against the time of the day it was sent at. '
-                 'A RTT of 0 ms is a ping that got no reply.')
-        report.build_objective()
-        self.build_area_graphs(report_obj=report, suffix=suffix)
+        self.save_rtt_csvs(report)
 
         # check if there are remarks for any device. If there are remarks, build table else don't
         if self.remarks != []:
@@ -1447,17 +1445,19 @@ class Ping(Realm):
                                'table.data-table { font-size: 9px; } table.data-table th, table.data-table td { padding: 3px 4px; } }</style>')
         report.build_custom()
         report.set_obj_html(_obj_title='Test Overview',
-                            _obj='''The Candela Ping Plotter test assesses the network connectivity of the specified clients by measuring the Round
-                            Trip Time (RTT) of the ping sent by each of them for the whole test. It also detects issues like packet loss, delays, and
-                            response time variations, ensuring effective device communication and identifying
-                            connectivity problems.
+                            _obj='''The Candela Ping test assesses network connectivity for real wireless clients, such as Android, Linux, Windows, and
+                            macOS, by sending ICMP echo requests from each client to a target host and measuring the round-trip time (RTT) of every
+                            reply. The test detects packet loss, delays, and response-time variations across clients, ensuring effective device
+                            communication and helping identify connectivity problems. The expected behavior is for every associated client to
+                            receive replies consistently, with low packet loss and stable RTT for the duration of the test. A healthy network
+                            should show all clients responding, with RTT clustered in a narrow band and no clients losing connectivity.
                             ''')
         report.build_objective()
 
     def build_report_footer(self, report, report_path_date_time, config_devices, robot_report=False):
-        """Adds the Wi-Fi analysis, the test configuration and the device summary to the report and writes it."""
-        lf_interop_ping.Ping.build_wifi_analysis_section(report, self.wifi_analysis_stats, self.wifi_analysis_log,
-                                                         {port: data['name'] for port, data in self.result_json.items() if isinstance(data, dict) and 'name' in data})
+        """Adds the test configuration and the device summary to the report and writes it."""
+        report.set_custom_html('<div style="page-break-before: always;"></div>')
+        report.build_custom()
         report.build_info_card(
             title='Test Configuration',
             items=[{'label': label, 'value': str(value)} for label, value in self.build_test_setup_info(config_devices, robot_report).items()])
@@ -2245,10 +2245,9 @@ class Ping(Realm):
 
         Iterates over every completed coordinate and angle combination, pulling per-position
         ping results from self.coordinate_json, and builds a structured report containing:
-        - Per-coordinate/angle verdict, key findings and connectivity timeline
-        - Per-client RTT, packet loss and packets sent vs received graphs
+        - Per-coordinate/angle verdict and key findings
+        - Per-client RTT, packet loss and packets sent vs received graphs, and the connectivity timeline
         - Individual client summary tables with optional pass/fail status
-        - Per-client RTT vs time plots
         - A notes table for devices that generated remarks
         - The test configuration and a device summary
 
