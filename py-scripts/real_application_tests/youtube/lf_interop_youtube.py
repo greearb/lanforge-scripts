@@ -4993,6 +4993,10 @@ NOTES:
 
                 while (datetime.now() < end_time or not youtube.check_gen_cx()
                        or youtube.ios_automations_running()) and not youtube.stop_signal:
+                    if (youtube.ios and not youtube.mixed and not youtube.generic_endps_profile.created_endp
+                            and not youtube.ios_automations_running()):
+                        logging.info("All iOS tests have ended and no other devices are selected. Ending the test.")
+                        break
                     if youtube.mixed and datetime.now() >= end_time:
                         youtube.stop_virtual_cxs()
                     youtube.monitor_endpoint_status_changes()

@@ -300,6 +300,10 @@ class YouTubeIosTest:
                     return True
                 logger.warning("Stats for Nerds is not visible. Text on the screen: %s", captions[:40])
             except Exception as error:
+                if "is not installed" in str(error):
+                    logger.error("The YouTube app (%s) is not installed on this device. Install it, open it once "
+                                 "and run the test again.", YOUTUBE_BUNDLE_ID)
+                    return False
                 logger.error("Unable to start the video: %s", error)
             if self.should_stop():
                 return False
