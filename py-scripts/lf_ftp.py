@@ -2799,61 +2799,6 @@ class FtpTest(LFCliBase):
         except Exception as e:
             logger.warning("Wifi connectivity analysis could not be added to the report: %s", e)
 
-    def add_background_ping_timeline_to_report(self, report):
-        """Adds the "Wireless Client Connectivity Status vs Time" graph built from the background ping:
-        green for replies, red for lost pings. Does nothing if the background ping did not run."""
-        background_ping = getattr(self, 'background_ping', None)
-        if not background_ping or not background_ping.bg_stats or background_ping.bg_start_time is None \
-                or background_ping.bg_stop_time is None:
-            return
-        try:
-            test_seconds = background_ping.bg_stop_time - background_ping.bg_start_time
-            interval = float(background_ping.interval)
-            clients, stations, segments = [], [], []
-            for device in background_ping.real_sta_list:
-                sequences = background_ping.bg_packet_results.get(device) or {}
-                spans = []
-                covered_until = 0.0
-                for sequence in sorted(sequences):
-                    start, end = (sequence - 1) * interval, min(test_seconds, sequence * interval)
-                    if end <= start:
-                        continue
-                    if start > covered_until:
-                        spans.append(['up', covered_until, start])
-                    spans.append(['drop' if sequences[sequence] == 0 else 'up', start, end])
-                    covered_until = max(covered_until, end)
-                merged = []
-                for span in spans:
-                    if merged and merged[-1][0] == span[0]:
-                        merged[-1][2] = span[2]
-                    else:
-                        merged.append(span)
-                segments.extend({'clientIndex': len(clients), 'start': round(start, 3), 'end': round(end, 3), 'status': status} for status, start, end in merged)
-                clients.append(background_ping.bg_stats[device]['name'])
-                stations.append(device)
-            # no samples -> no segments, so the timeline shows its emptyMessage instead of made-up "up" bars
-            payload = {'clients': clients, 'stations': stations, 'segments': segments, 'duration': round(test_seconds, 3),
-                       'emptyMessage': "No time-series ping samples were collected"}
-            report.set_custom_html('<div style="page-break-before: always;"></div>')
-            report.build_custom()
-            report.set_obj_html(
-                _obj_title="Client Connectivity Results Throughout the Test Duration",
-                _obj=("The graph illustrates the connectivity status of all wireless clients during the test based on connectivity monitoring during the test execution. "
-                      "Green segments represent successful responses, while red segments indicate packet loss or connectivity drops observed during the test."))
-            report.build_objective()
-            report.set_custom_html("""
-                <div class='chart-card'>
-                  <h3>Wireless Client Connectivity Status vs Time</h3>
-                  <div id='background-ping-connectivity-timeline' class='chart'></div>
-                  <script>
-                    window.__lfModernReport.renderConnectivityTimeline('background-ping-connectivity-timeline', {payload});
-                  </script>
-                </div>
-                """.format(payload=json.dumps(payload)))
-            report.build_custom()
-        except Exception as error:
-            logger.warning("Background ping timeline could not be added to the report: %s", error)
-
     def add_background_ping_stats_to_report(self, report, client_names, rssi_vals):
         """Adds the table with the ping statistics (one row per Wi-Fi client) collected by the background ping.
         A client the background ping has no row for shows "-" instead of made-up numbers."""
@@ -3326,7 +3271,6 @@ class FtpTest(LFCliBase):
                 issues_df.to_csv(os.path.join(report_path_date_time, "clients_issue.csv"), index=False)
             self.add_wifi_analysis_to_report(self.report)
             if self.background_ping:
-                self.add_background_ping_timeline_to_report(self.report)
                 self.background_ping.add_background_ping_to_report(self.report)
             self.build_test_configuration_card(test_setup_info, duration, no_of_stations, total_devices, all_devices_names, device_type)
             self.report.build_footer()
@@ -3613,10 +3557,7 @@ class FtpTest(LFCliBase):
             self.add_wifi_analysis_to_report(self.report)
 
             if self.background_ping and self.background_ping.bg_stats:
-                # page break, objective and the connectivity timeline (drawn from the background ping samples),
-                # then the ping statistics table
-                self.add_background_ping_timeline_to_report(self.report)
-                self.add_background_ping_stats_to_report(self.report, client_names, rssi_vals)
+                self.background_ping.add_background_ping_to_report(self.report)
 
             # --- Page 4: Test Configuration ---
             self.build_test_configuration_card(test_setup_info, duration, no_of_stations, total_devices, all_devices_names, device_type)
