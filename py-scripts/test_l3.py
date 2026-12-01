@@ -742,6 +742,7 @@ lf_report = importlib.import_module("py-scripts.lf_report")
 lf_graph = importlib.import_module("py-scripts.lf_graph")
 lf_kpi_csv = importlib.import_module("py-scripts.lf_kpi_csv")
 lf_logger_config = importlib.import_module("py-scripts.lf_logger_config")
+lf_wifi_msgs = importlib.import_module("py-scripts.lf_wifi_msgs")
 LFUtils = importlib.import_module("py-json.LANforge.LFUtils")
 realm = importlib.import_module("py-json.realm")
 LFCliBase = realm.LFCliBase
@@ -6867,6 +6868,47 @@ class L3VariableTime(Realm):
             self.report.set_table_dataframe(table_df)
             self.report.build_table()
 
+    def start_wifi_analysis(self, host, port, device_list):
+        """Starts live Wi-Fi message monitoring (ClientAnalysis) for the devices under test.
+        If no device can be resolved, it logs a warning and skips the analysis instead of
+        stopping the test.
+        """
+        self.wifi_analysis = None
+        self.wifi_analysis_stats = {}
+        self.wifi_analysis_log = None
+        self.wifi_analysis_monitoring = False
+        if not device_list:
+            return
+        try:
+            # ClientAnalysis needs resource IDs like '1.10'
+            resource_ids = list(dict.fromkeys(".".join(name.split(".")[:2]) for name in device_list))
+            self.wifi_analysis = lf_wifi_msgs.ClientAnalysis(host=host, port=port, device_list=resource_ids,
+                                                             debug=self.debug)
+            # start_monitoring() exits if no device is found
+            if not self.wifi_analysis.setup_device_entries():
+                logger.warning("None of the wifi connectivity analysis devices resolved to a device LANforge knows about")
+                self.wifi_analysis = None
+                return
+            self.wifi_analysis.start_monitoring()
+            self.wifi_analysis_monitoring = True
+        except (Exception, SystemExit) as error:
+            logger.warning("Wifi connectivity analysis could not be started: %s", error)
+            self.wifi_analysis = None
+
+    def stop_wifi_analysis(self):
+        """Stops the live Wi-Fi monitoring and stores the per-device stats in
+        self.wifi_analysis_stats. Does nothing if monitoring was not started.
+        """
+        if not getattr(self, 'wifi_analysis_monitoring', False):
+            return
+        self.wifi_analysis_monitoring = False
+        if self.wifi_analysis._monitor_file_name:
+            self.wifi_analysis_log = os.path.join("Wifi_Messages", self.wifi_analysis._monitor_file_name)
+        try:
+            self.wifi_analysis_stats = self.wifi_analysis.stop_monitoring()
+        except (Exception, SystemExit) as error:
+            logger.warning("Wifi connectivity analysis results could not be collected: %s", error)
+
     def generate_report(self, config_devices=None, group_device_map=None, iot_summary=None):
         if iot_summary:
             self.report.set_obj_html(
@@ -9558,6 +9600,11 @@ INCLUDE_IN_README: False
     test_l3_parser.add_argument("--config", action="store_true", help="Specify for configuring the devices")
     test_l3_parser.add_argument("--wait_time", type=int, help='Specify the maximum time to wait for Configuration', default=60)
     test_l3_parser.add_argument("--real", action="store_true", help='For testing on real devies')
+    test_l3_parser.add_argument('--wifi_analysis',
+                                action='store_true',
+                                help='Analyze real-client wifi-msgs (connects/disconnects/scans/association rejections) '
+                                     'for the duration of the test and include the results in the modernized '
+                                     'multicast report')
     test_l3_parser.add_argument('--get_live_view', help="If true will heatmap will be generated from testhouse automation WebGui ", action='store_true')
     test_l3_parser.add_argument('--total_floors', help="Total floors from testhouse automation WebGui ", default="0")
     test_l3_parser.add_argument('--robot_test', help='To trigger robot test', action='store_true')
@@ -10997,6 +11044,11 @@ Examples:
             "ul_pdus %s and dl_pdus %s arrays are of different lengths will fill shorter list with size AUTO \n" %
             (len(ul_pdus), len(dl_pdus)))
 
+    # True only when every requested endp_type is multicast; a mixed run like "lf_udp,mc_udp"
+    # still needs the regular generate_report() for its unicast traffic.
+    endp_type_list = args.endp_type.split(',') if args.endp_type else []
+    is_multicast_mode = bool(endp_type_list) and all(etype in ["mc_udp", "mc_udp6"] for etype in endp_type_list)
+
     # Configure reporting
     logger.info("Configuring report")
     report, kpi_csv, csv_outfile = configure_reporting(**vars(args))
@@ -11135,60 +11187,73 @@ Examples:
         logger.critical(ip_var_test.get_fail_message())
         exit(1)
 
-    # Run test
-    logger.info("Starting test")
-    # Check if this is a robot-based test AND involves multicast traffic types
-    if (args.robot_test and any(etype in args.endp_type for etype in ["mc_udp", "mc_udp6"])):
-        # If band steering is enabled
-        if ip_var_test.do_bandsteering:
-            ip_var_test.perform_bandsteering()
+    if is_multicast_mode and args.wifi_analysis:
+        ip_var_test.start_wifi_analysis(host=args.lfmgr, port=args.lfmgr_port,
+                                        device_list=ip_var_test.station_names_list)
+
+    try:
+        # Run test
+        logger.info("Starting test")
+        # Check if this is a robot-based test AND involves multicast traffic types
+        if (args.robot_test and any(etype in args.endp_type for etype in ["mc_udp", "mc_udp6"])):
+            # If band steering is enabled
+            if ip_var_test.do_bandsteering:
+                ip_var_test.perform_bandsteering()
+            else:
+                # Otherwise, run standard multicast robot test
+                logger.info("Multicast robot test detected")
+                ip_var_test.perform_robo()
         else:
-            # Otherwise, run standard multicast robot test
-            logger.info("Multicast robot test detected")
-            ip_var_test.perform_robo()
-    else:
-        ip_var_test.start(False)
+            ip_var_test.start(False)
 
-    if args.wait > 0:
-        logger.info(f"Pausing {args.wait} seconds for manual inspection before test conclusion and "
-                    "possible traffic stop/post-test cleanup")
-        time.sleep(args.wait)
+        if args.wait > 0:
+            logger.info(f"Pausing {args.wait} seconds for manual inspection before test conclusion and "
+                        "possible traffic stop/post-test cleanup")
+            time.sleep(args.wait)
 
-    # Admin down the stations
-    if args.no_stop_traffic:
-        logger.info("Test complete, '--no_stop_traffic' specified, leaving the last iteration running")
-    else:
-        if args.quiesce_cx:
-            logger.info("Test complete, quiescing traffic")
-            ip_var_test.quiesce_cx()
-            time.sleep(3)
+        # Admin down the stations
+        if args.no_stop_traffic:
+            logger.info("Test complete, '--no_stop_traffic' specified, leaving the last iteration running")
         else:
-            logger.info("Test complete, stopping traffic")
-            ip_var_test.stop()
+            if args.quiesce_cx:
+                logger.info("Test complete, quiescing traffic")
+                ip_var_test.quiesce_cx()
+                time.sleep(3)
+            else:
+                logger.info("Test complete, stopping traffic")
+                ip_var_test.stop()
 
-    # Set DUT information for reporting
-    ip_var_test.set_dut_info(
-        dut_model_num=args.dut_model_num,
-        dut_hw_version=args.dut_hw_version,
-        dut_sw_version=args.dut_sw_version,
-        dut_serial_num=args.dut_serial_num)
-    ip_var_test.set_report_obj(report=report)
-    if args.dowebgui:
-        ip_var_test.webgui_finalize()
-    iot_summary = None
-    if args.iot_test and args.iot_testname:
-        base = os.path.join("results", args.iot_testname)
-        p = os.path.join(base, "iot_summary.json")
-        if os.path.exists(p):
-            with open(p) as f:
-                iot_summary = json.load(f)
-    # Generate and write out test report
-    logger.info("Generating test report")
-    if args.real:
-        ip_var_test.generate_report(config_devices, group_device_map, iot_summary=iot_summary)
-    else:
-        ip_var_test.generate_report(iot_summary=iot_summary)
-    ip_var_test.write_report()
+        # Collect Wi-Fi analysis after traffic has stopped.
+        if is_multicast_mode and args.wifi_analysis:
+            ip_var_test.stop_wifi_analysis()
+
+        # Set DUT information for reporting
+        ip_var_test.set_dut_info(
+            dut_model_num=args.dut_model_num,
+            dut_hw_version=args.dut_hw_version,
+            dut_sw_version=args.dut_sw_version,
+            dut_serial_num=args.dut_serial_num)
+        ip_var_test.set_report_obj(report=report)
+        if args.dowebgui:
+            ip_var_test.webgui_finalize()
+        iot_summary = None
+        if args.iot_test and args.iot_testname:
+            base = os.path.join("results", args.iot_testname)
+            p = os.path.join(base, "iot_summary.json")
+            if os.path.exists(p):
+                with open(p) as f:
+                    iot_summary = json.load(f)
+        # Generate and write out test report
+        logger.info("Generating test report")
+        if args.real:
+            ip_var_test.generate_report(config_devices, group_device_map, iot_summary=iot_summary)
+        else:
+            ip_var_test.generate_report(iot_summary=iot_summary)
+        ip_var_test.write_report()
+
+    finally:
+        # Also runs when the test fails part way: stop the Wi-Fi monitoring (does nothing if already stopped).
+        ip_var_test.stop_wifi_analysis()
 
     # TODO move to after reporting
     if not ip_var_test.passes():
