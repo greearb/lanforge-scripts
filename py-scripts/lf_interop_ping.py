@@ -860,8 +860,9 @@ class Ping(Realm):
             logger.warning("Wifi connectivity analysis results could not be collected: {}".format(error))
 
     @staticmethod
-    def add_client_graph(report, data_set, series_labels, categories, xaxis_name, title, image_name, colors):
-        """Adds an interactive graph with one group of bars per client, and saves its data as a csv in the report folder."""
+    def add_client_graph(report, data_set, series_labels, categories, xaxis_name, title, image_name, colors, tidy=False):
+        """Adds an interactive graph with one group of bars per client, and saves its data as a csv in the report folder.
+        tidy keeps the y-axis name clear of the client names in the PDF and drops the legend of a graph with a single series."""
         graph = lf_bar_graph_horizontal(_data_set=data_set,
                                         _xaxis_name=xaxis_name,
                                         _yaxis_name="Wireless Clients",
@@ -871,6 +872,8 @@ class Ping(Realm):
                                         _label=series_labels,
                                         _color=colors,
                                         _show_bar_value=True,
+                                        _show_legend=not tidy or len(series_labels) > 1,
+                                        _fit_axis_name=tidy,
                                         _enable_csv=True)
         report.set_graph_image(graph.build_bar_graph_horizontal())
         report.set_csv_filename(image_name)
@@ -1030,7 +1033,7 @@ class Ping(Realm):
         return scores
 
     @classmethod
-    def add_key_findings_to_report(cls, report, packets_sent, packets_received, device_avg, scores, overall_score, overall_rating):
+    def add_key_findings_to_report(cls, report, packets_sent, packets_received, device_avg, scores):
         """Adds a short plain-English summary of the test results to the report."""
         total = len(packets_sent)
         responding = [i for i in range(total) if packets_received[i] > 0]
@@ -1064,16 +1067,16 @@ class Ping(Realm):
                 else:
                     findings.append('Latency {} for most clients, with an average RTT of {:.1f} ms across responding clients; {} client(s) exceeded {} ms.'.format(
                         'remained stable' if slow * 2 <= len(rtts) else 'was high', sum(rtts) / len(rtts), slow, cls.LATENCY_FULL_SCORE_MS))
-            findings.append('Overall, the network achieved a ping score of {:.2f} out of 100, giving an overall rating of {}.'.format(overall_score, overall_rating))
         items = ''.join("<li style='font-size:14px; line-height:1.5;'>{}</li>".format(point) for point in findings)
         report.set_custom_html("<div class='info-card'><div class='info-card-header'>Key Findings</div>"
                                "<ul style='margin:0; padding-left:20px;'>{}</ul></div>".format(items))
         report.build_custom()
 
     @classmethod
-    def add_client_graphs_to_report(cls, report, names, packets_sent, packets_received, device_avg, scores, suffix=''):
+    def add_client_graphs_to_report(cls, report, names, packets_sent, packets_received, device_avg, scores, suffix='', tidy=False):
         """Adds the per client average RTT, packet loss and packets sent vs received graphs.
-        suffix is added to the graph ids, so that the graphs of several sections of one report do not share an id."""
+        suffix is added to the graph ids, so that the graphs of several sections of one report do not share an id.
+        tidy rounds the RTT bars to 2 decimals and tidies the graphs, see add_client_graph()."""
         responding = sorted((device_avg[i], names[i]) for i in range(len(names))
                             if device_avg[i] != 'NA' and packets_received[i] > 0)
         if responding:
@@ -1089,8 +1092,8 @@ class Ping(Realm):
                          ' The {} client(s) that received no replies are not plotted.'.format(no_reply) if no_reply else '',
                          sum(rtts) / len(rtts), statistics.median(rtts), min(rtts), max(rtts)))
             report.build_objective()
-            cls.add_client_graph(report, [rtts], ['Average RTT (ms)'], [name for _, name in responding], 'Average RTT (ms)',
-                                 'Per Client Average RTT', 'per_client_rtt' + suffix, ['#2f80ed'])
+            cls.add_client_graph(report, [[round(rtt, 2) for rtt in rtts] if tidy else rtts], ['Average RTT (ms)'], [name for _, name in responding], 'Average RTT (ms)',
+                                 'Per Client Average RTT', 'per_client_rtt' + suffix, ['#2f80ed'], tidy)
 
         lossy = sorted((scores['loss'][i], names[i]) for i in range(len(names)) if scores['loss'][i] > 0)
         report.set_custom_html('<div style="page-break-before: always;"></div>')
@@ -1103,7 +1106,7 @@ class Ping(Realm):
                      'All other clients recorded 0% packet loss.')
             report.build_objective()
             cls.add_client_graph(report, [[loss for loss, _ in lossy]], ['Packet Loss %'], [name for _, name in lossy], 'Packet Loss (%)',
-                                 'Per Client Packet Loss', 'per_client_loss' + suffix, ['#8e44ad'])
+                                 'Per Client Packet Loss', 'per_client_loss' + suffix, ['#8e44ad'], tidy)
         elif names:
             report.set_obj_html(_obj_title="Per Client Packet Loss", _obj='All clients recorded 0% packet loss.')
             report.build_objective()
@@ -1117,7 +1120,7 @@ class Ping(Realm):
                      'the packet count, while the Y-axis lists the individual wireless client identifiers. A gap between the two bars indicates lost packets.')
             report.build_objective()
             cls.add_client_graph(report, [packets_sent, packets_received], ['Packets Sent', 'Packets Received'], names, 'Packets',
-                                 'Per Client Packets Sent vs Received', 'per_client_packets' + suffix, ['#2f80ed', '#1d9a8a'])
+                                 'Per Client Packets Sent vs Received', 'per_client_packets' + suffix, ['#2f80ed', '#1d9a8a'], tidy)
 
     def get_group_indices(self, groupdevlist: List[str]) -> List[int]:
         """Positions, in the report's device lists, of the devices that belong to a group."""
@@ -1247,7 +1250,7 @@ class Ping(Realm):
                 {'label': 'Overall Ping Score', 'value': '{:.2f} / 100'.format(overall_score)},
                 {'label': 'Overall Rating', 'value': "<span style='color:{}; font-weight:800;'>{}</span>".format(overall_color, overall_rating)},
             ])
-        self.add_key_findings_to_report(report, self.packets_sent, self.packets_received, self.device_avg, scores, overall_score, overall_rating)
+        self.add_key_findings_to_report(report, self.packets_sent, self.packets_received, self.device_avg, scores)
         self.add_client_graphs_to_report(report, self.report_names, self.packets_sent, self.packets_received, self.device_avg, scores)
 
         report.set_custom_html('<div style="page-break-before: always;"></div>')
