@@ -299,7 +299,9 @@ class lf_bar_graph_horizontal:
                  _remove_border=None,
                  _alignment=None,
                  _stacked=False,
-                 _description=""
+                 _description="",
+                 _show_legend=True,
+                 _fit_axis_name=False
                  ):
         """Stores the horizontal bar chart data and options.
 
@@ -318,6 +320,8 @@ class lf_bar_graph_horizontal:
             _enable_csv (bool): also save the data as a CSV file.
             _stacked (bool): stack the bars instead of placing them side by side.
             _description (str): text shown under the chart title.
+            _show_legend (bool): show the legend below the chart.
+            _fit_axis_name (bool): keep the y-axis name clear of the category names in the PDF.
 
             Most other options (_bar_height, _color_edge, _font_weight, _figsize,
             _show_bar_value, _yaxis_step, _yticks_font, _yaxis_value_location,
@@ -368,6 +372,8 @@ class lf_bar_graph_horizontal:
         self.yticks_rotation = _yticks_rotation
         self.stacked = _stacked
         self.description = _description
+        self.show_legend = _show_legend
+        self.fit_axis_name = _fit_axis_name
 
     def build_bar_graph_horizontal(self):
         """Returns the interactive horizontal bar chart as HTML for set_graph_image().
@@ -397,6 +403,10 @@ class lf_bar_graph_horizontal:
         payload = {"categories": categories, "series": series}
         if self.stacked:
             payload["stacked"] = True
+        if not self.show_legend:
+            payload["showLegend"] = False
+        if self.fit_axis_name:
+            payload["fitAxisName"] = True
 
         extra_args = ", {x}, {y}".format(x=json.dumps(self.xaxis_name), y=json.dumps(self.yaxis_name))
         markup = """
