@@ -168,6 +168,7 @@
     var el = document.getElementById(id);
     if (!el || !payload || !payload.series) { renderFallback(id); return; }
     el.style.height = Math.max(300, (payload.categories || []).length * 52 + 120) + "px";
+    if (payload.fitAxisName) { el.setAttribute("data-fit-axis-name", "true"); }
     var chart = initChart(el);
     var option = baseOption(yName, xName);
     option.grid = { left: 70, right: 28, top: 48, bottom: 84, containLabel: true };
@@ -195,6 +196,10 @@
         label: { show: true, color: payload.stacked ? "#ffffff" : "#2c3e50", position: payload.stacked ? "inside" : "right" }
       };
     });
+    if (payload.showLegend === false) {
+      option.legend.show = false;
+      option.grid.bottom = 56;
+    }
     chart.setOption(option);
     window.addEventListener("resize", function () { chart.resize(); });
   };
