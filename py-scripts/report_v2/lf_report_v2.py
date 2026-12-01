@@ -271,6 +271,16 @@ def export_pdf(source, destination, page_size='A4', orientation='Portrait', page
                         if (option.yAxis) option.yAxis.forEach(axis => {
                             if (axis.type === 'category') axis.axisLabel = Object.assign({}, axis.axisLabel,
                                 {formatter: null, overflow: 'break', width: 190});
+                            // Charts that ask for it give the axis name its own room, left of the full labels.
+                            if (axis.type === 'category' && axis.name && element.hasAttribute('data-fit-axis-name')) {
+                                const context = document.createElement('canvas').getContext('2d');
+                                context.font = '600 12px "Segoe UI", Roboto, Arial, Helvetica, sans-serif';
+                                const widest = Math.max(0, ...(axis.data || []).map(label => context.measureText(String(label)).width));
+                                const labelWidth = Math.min(190, Math.ceil(widest) + 4);
+                                axis.axisLabel.width = labelWidth;
+                                axis.nameGap = labelWidth + 22;
+                                option.grid.forEach(grid => { grid.left = labelWidth + 44; grid.containLabel = false; });
+                            }
                         });
                         // Split category charts into readable page-sized panels.
                         const categoryAxis = option.yAxis && option.yAxis.find(axis => axis.type === 'category');
