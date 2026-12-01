@@ -1938,6 +1938,20 @@ class ThroughputQOS(Realm):
                                         vo_val=vo_val, vi_val=vi_val, be_val=be_val, bk_val=bk_val,
                                         rssi_values=rssi_list)
 
+        if self.do_bandsteering and self.bssids:
+            band_order = ["2.4 GHz", "5 GHz", "6 GHz"]
+            ap_bssids, node_bands = [], []
+            for index, bssid in enumerate(self.bssids):
+                ap_bssids.append(bssid)
+                node_bands.append(band_order[index] if index < len(band_order) else "Unknown")
+            report.set_table_title("Band Steering BSSIDs")
+            report.build_table_title()
+            report.set_table_dataframe(pd.DataFrame({
+                'BSSID': ap_bssids,
+                'Band': node_bands,
+            }))
+            report.build_table()
+
         # --- Test Results - QoS Throughput Distribution ---
         report.set_obj_html(
             _obj_title="Test Results",
@@ -2242,6 +2256,7 @@ class ThroughputQOS(Realm):
             report.move_csv_file()
             report.build_graph()
         if self.do_bandsteering:
+            self.add_bandsteering_summary_to_report(report, self.band_steering_df)
             self.get_bandsteering_stats(report=report, data=self.band_steering_df)
         self.generate_individual_graph(res, report, connections_download_avg, connections_upload_avg, avg_drop_a, avg_drop_b)
         if not real and not self.robot_test:  # robot runs add it at the end, after Test Configuration
@@ -3484,12 +3499,58 @@ class ThroughputQOS(Realm):
         report.write_pdf()
         logger.info("Monitoring Duration: {}".format(self.format_monitoring_duration()))
 
+    def add_bandsteering_summary_to_report(self, report, data):
+        """Adds the "Overall Band Steer Events Occurred Per Client" pie chart to the report,
+        showing how many band-steer events each client had during the test.
+
+        Args:
+            report (lf_report): report to add the chart to.
+            data (list): self.band_steering_df - a list of per-tick row dicts with
+                per-device "<device> BSSID" columns.
+
+        Example:
+            self.add_bandsteering_summary_to_report(report, self.band_steering_df)
+        """
+        df = pd.DataFrame(data)
+        bssid_cols = [c for c in df.columns if "BSSID" in c]
+
+        event_counts = {}
+        for col in bssid_cols:
+            device_name = col.replace("BSSID", "").strip()
+            bssid_series = df[col].astype(object)
+            previous_bssid = bssid_series.shift()
+            steered = bssid_series != previous_bssid
+            if self.bssids:
+                wanted = {bssid.strip().lower() for bssid in self.bssids}
+                normalised = bssid_series.map(lambda bssid: str(bssid).strip().lower())
+                steered &= normalised.shift().isin(wanted) & normalised.isin(wanted)
+            else:
+                steered &= previous_bssid.notna() & (previous_bssid != '-') & (bssid_series != '-')
+            event_counts[device_name] = int(steered.sum())
+
+        report.set_obj_html(
+            _obj_title="Overall Band Steer Events Occurred Per Client",
+            _obj="The chart below shows how many times each client was steered between the tracked "
+                 "BSSIDs during the test.")
+        report.build_objective()
+        # robot_test/do_bandsteering never runs through the legacy lf_mixed_traffic/lf_multi_traffic
+        # report path, so this can use the report_v2 pie chart directly rather than graph_classes().
+        pie = lf_graph_v2.lf_pie_graph(
+            _data_set=list(event_counts.values()),
+            _label=list(event_counts.keys()),
+            _graph_title="Overall Band Steer Events Occurred Per Client",
+            _graph_image_name="bandsteer_events_summary",
+            _label_formatter="{c}",
+        )
+        report.set_graph_image(pie.build_pie_graph())
+        report.build_graph()
+
     def get_bandsteering_stats(self, report=None, data=None):
         """
         Generate Band Steering statistics and reports for each device.
 
         This function processes per-device connection data to:
-        - Detect BSSID transitions (band steering events)
+        - Detect BSSID transitions (band steering events) between two tracked BSSIDs
         - Count occurrences of each configured BSSID
         - Generate a bar graph showing BSSID change counts
         - Create a detailed table of band steering events (if any)
@@ -3510,7 +3571,8 @@ class ThroughputQOS(Realm):
             - to_coordinate
 
         Behavior:
-            - Considers only BSSID changes within the configured list (self.bssids)
+            - A steer moves between two tracked BSSIDs, so both the previous and current row
+              must be one of the configured BSSIDs (self.bssids), compared case-insensitively
             - Ignores consecutive duplicate BSSID entries
             - Skips table generation if no valid band steering events are found
             - Always generates a graph (even if counts are zero)
@@ -3535,46 +3597,48 @@ class ThroughputQOS(Realm):
         channel_cols = [c for c in df.columns if "Channel" in c]
 
         for col in bssid_cols:
-            # Create a mask to detect valid BSSID transitions:
-            # - BSSID changes compared to previous row
-            # - BSSID belongs to configured list
-            allowed_bssids = set(self.bssids)
-
-            mask = (
-                (df[col] != df[col].shift()) &
-                (df[col].isin(allowed_bssids))
-            )
-
-            skip_table = not mask.any()
-
-            if skip_table:
-                # Initialize all BSSID counts to zero if no events found
-                bssid_counts = {bssid: 0 for bssid in self.bssids}
-            else:
-                bssid_list = df.loc[mask, col].tolist()
-                timestamp_list = df.loc[mask, "TIMESTAMP"].tolist()
-                from_coordinate_list = df.loc[mask, "From Coordinate"].tolist()
-                to_coordinate_list = df.loc[mask, "To Coordinate"].tolist()
-
-                bssid_counts = Counter(bssid_list)
-            # Ensure all configured BSSIDs are present in final count (default = 0
-            final_bssid_counts = {
-                bssid: bssid_counts.get(bssid, 0)
-                for bssid in self.bssids
-            }
-
-            x_axis = list(final_bssid_counts.keys())
-            y_axis = [[float(v)] for v in final_bssid_counts.values()]
-
             device_name = col.replace("BSSID", "").strip()
             channel_col = next(
                 (c for c in channel_cols if device_name in c), None
             )
 
-            channel_list = (
-                df.loc[mask, channel_col].tolist()
-                if channel_col and not skip_table else []
-            )
+            # A steer moves between two tracked BSSIDs, so both the previous and current row must be one of them.
+            bssid_series = df[col].astype(object)
+            previous_bssid = bssid_series.shift()
+            previous_channel = df[channel_col].astype(object).shift() if channel_col else None
+            steered = bssid_series != previous_bssid
+            if self.bssids:
+                # LANforge reports the AP in whatever case the driver gives it, so compare normalised.
+                wanted = {bssid.strip().lower() for bssid in self.bssids}
+                normalised = bssid_series.map(lambda bssid: str(bssid).strip().lower())
+                steered &= normalised.shift().isin(wanted) & normalised.isin(wanted)
+            else:
+                steered &= previous_bssid.notna() & (previous_bssid != '-') & (bssid_series != '-')
+
+            skip_table = not steered.any()
+
+            if skip_table:
+                # Initialize all BSSID counts to zero if no events found
+                final_bssid_counts = {bssid: 0 for bssid in self.bssids}
+            else:
+                filtered_df = df.loc[steered]
+                from_bssid_list = previous_bssid[steered].tolist()
+                bssid_list = filtered_df[col].tolist()
+                from_channel_list = previous_channel[steered].tolist() if channel_col else []
+                channel_list = filtered_df[channel_col].tolist() if channel_col else []
+                timestamp_list = filtered_df["TIMESTAMP"].tolist()
+                from_coordinate_list = filtered_df["From Coordinate"].tolist()
+                to_coordinate_list = filtered_df["To Coordinate"].tolist()
+
+                steered_counts = Counter(str(bssid).strip().lower() for bssid in bssid_list)
+                # Ensure all configured BSSIDs are present in final count (default = 0)
+                final_bssid_counts = {
+                    bssid: steered_counts.get(bssid.strip().lower(), 0)
+                    for bssid in self.bssids
+                }
+
+            x_axis = list(final_bssid_counts.keys())
+            y_axis = [[float(v)] for v in final_bssid_counts.values()]
 
             report.set_obj_html(
                 _obj_title=f"BSSID Change Count Of The Client {device_name}",
@@ -3623,9 +3687,11 @@ class ThroughputQOS(Realm):
             report.build_objective()
 
             table_df = pd.DataFrame({
-                "BSSID": bssid_list,
-                "Channel": channel_list,
                 "Timestamp": timestamp_list,
+                "From BSSID": from_bssid_list,
+                "To BSSID": bssid_list,
+                "From Channel": from_channel_list,
+                "To Channel": channel_list,
                 "From Coordinate": from_coordinate_list,
                 "To Coordinate": to_coordinate_list
             })
