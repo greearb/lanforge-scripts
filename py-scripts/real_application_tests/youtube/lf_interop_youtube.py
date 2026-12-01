@@ -112,6 +112,9 @@
     3. If --resources are not given after passing the CLI, a list of available devices (laptops) will be displayed on the terminal.
     4. Enter the resource numbers separated by commas (,) in the resource argument.
     5. For --url, you can specify the YouTube URL (e.g., https://youtu.be/BHACKCNDMW8?si=psTEUzrc77p38aU1).
+    6. iOS devices are tested using Cesium. Run this script on the LANforge the iOS devices are plugged into.
+       The LANforge app must be connected when the test starts. iOS devices are skipped in robot runs,
+       and --res is not applied to them.
 
 """
 import argparse
@@ -190,6 +193,12 @@ ANDROID_TEST_SCRIPT = os.path.join(
     YOUTUBE_SCRIPT_DIR,
     "youtube_android_test.py",
 )
+IOS_TEST_SCRIPT = os.path.join(
+    YOUTUBE_SCRIPT_DIR,
+    "youtube_ios_cesium_test.py",
+)
+IOS_PYTHON = "/usr/bin/python3"
+CESIUM_SDK_DIR = "/home/lanforge/ios_dev/cesium-ios/cesium_sdk"
 
 
 class WebUIStopRequested(Exception):
@@ -250,6 +259,9 @@ class Youtube(Realm):
                  use_existing_sta_list=False,
                  passwd=None,
                  virtual_network=None,
+                 enable_ios=False,
+                 ios_python=IOS_PYTHON,
+                 cesium_sdk_dir=CESIUM_SDK_DIR,
                  ):
         """
         Initialize the YouTube streaming test parameters.
@@ -267,6 +279,10 @@ class Youtube(Realm):
             windows_dir (str): YouTube application directory on Windows clients.
             linux_dir (str): YouTube application directory on Linux clients.
             mac_dir (str): YouTube application directory on macOS clients.
+            enable_ios (bool): Include iOS devices. The caller must also call start_ios_automations(),
+                wait for ios_automations_running() and call stop_ios_automations().
+            ios_python (str): Python with pymobiledevice3, used to run youtube_ios_cesium_test.py.
+            cesium_sdk_dir (str): Directory that contains the cesium_ios Python package.
         """
         super().__init__(lfclient_host=host,
                          lfclient_port=port)
@@ -348,6 +364,14 @@ class Youtube(Realm):
         self.lanforge_port_list = set()
         self.lanforge_os_type = list()
         self.android = 0
+        self.ios = 0
+        self.enable_ios = enable_ios
+        self.ios_python = ios_python
+        self.cesium_sdk_dir = cesium_sdk_dir
+        self.ios_udid_map = {}  # app resource (1.46) -> UDID
+        self.ios_adb_map = {}  # UDID -> (shelf, resource) the device is plugged into
+        self.ios_processes = {}  # UDID -> subprocess
+        self.ios_deadline = None
         self.android_log_received = Event()
         self.playback_stats_lock = Lock()
         self.playback_stats_start_time = None
@@ -752,14 +776,22 @@ class Youtube(Realm):
         self.get_android_device_data()
         self.process_device_data()
 
-        self.pre_cleanup_stale_youtube_endpoints(self.real_sta_list)
-        if self.generic_endps_profile.create(ports=self.real_sta_list, sleep_time=.5, real_client_os_types=self.real_sta_os_types,):
+        # iOS devices do not use generic endpoints, start_ios_automations() starts their test
+        generic_sta_list = [sta for sta, os_type in zip(self.real_sta_list, self.real_sta_os_types) if os_type != 'ios']
+        generic_os_types = [os_type for os_type in self.real_sta_os_types if os_type != 'ios']
+
+        self.pre_cleanup_stale_youtube_endpoints(generic_sta_list)
+        if self.generic_endps_profile.create(ports=generic_sta_list, sleep_time=.5, real_client_os_types=generic_os_types,):
             logging.info('Real client generic endpoint creation completed.')
         else:
             logging.error('Real client generic endpoint creation failed.')
             exit(0)
 
+        endp_idx = -1
         for i in range(0, len(self.real_sta_os_types)):
+            if self.real_sta_os_types[i] == 'ios':
+                continue
+            endp_idx += 1
             if self.real_sta_os_types[i] == 'windows':
                 cmd = (
                     fr'"{self.windows_dir}\youtube_stream.bat" '
@@ -772,7 +804,7 @@ class Youtube(Realm):
                         self.resolution,
                     )
                 )
-                self.generic_endps_profile.set_cmd(self.generic_endps_profile.created_endp[i], cmd)
+                self.generic_endps_profile.set_cmd(self.generic_endps_profile.created_endp[endp_idx], cmd)
             elif self.real_sta_os_types[i] == 'linux':
                 linux_command = " ".join(shlex.quote(str(argument)) for argument in [
                     os.path.join(self.linux_dir, "ctyt.bash"),
@@ -784,7 +816,7 @@ class Youtube(Realm):
                     self.resolution,
                 ])
                 cmd = f"su -l lanforge -c {shlex.quote(linux_command)}"
-                self.generic_endps_profile.set_cmd(self.generic_endps_profile.created_endp[i], cmd)
+                self.generic_endps_profile.set_cmd(self.generic_endps_profile.created_endp[endp_idx], cmd)
 
             elif self.real_sta_os_types[i] == 'macos':
                 cmd = " ".join(shlex.quote(str(argument)) for argument in [
@@ -801,7 +833,7 @@ class Youtube(Realm):
                     "--res",
                     self.resolution,
                 ])
-                self.generic_endps_profile.set_cmd(self.generic_endps_profile.created_endp[i], cmd)
+                self.generic_endps_profile.set_cmd(self.generic_endps_profile.created_endp[endp_idx], cmd)
 
         self.pre_cleanup_stale_youtube_endpoints(self.lanforge_port_list)
         if self.generic_endps_profile.create(ports=self.lanforge_port_list, sleep_time=.5, real_client_os_types=self.lanforge_os_type,):
@@ -1093,6 +1125,18 @@ class Youtube(Realm):
                 "resolution": 15 * multiplier,
                 "protocol": 5 * multiplier
             }
+        elif os_type.lower() == "ios":
+            # The requested resolution is not applied on iOS, and total frames may not be shown.
+            # Leave out what was not measured and share its weight between the other metrics.
+            weights = dict(laptop_weights, resolution=0)
+            stability_percent = None
+            resolution_score = 0
+            if total_frames <= 0:
+                weights["drop"] = 0
+                drop_percent = None
+                drop_score = 0
+            multiplier = 100 / sum(weights.values())
+            weights = {metric: weight * multiplier for metric, weight in weights.items()}
         else:
             weights = laptop_weights
 
@@ -1113,8 +1157,8 @@ class Youtube(Realm):
         return {
             "avg_speed": round(avg_speed, 2),
             "avg_buffer": round(avg_buffer, 2),
-            "drop_percent": round(drop_percent, 2),
-            "stability_percent": round(stability_percent, 2),
+            "drop_percent": round(drop_percent, 2) if drop_percent is not None else None,
+            "stability_percent": round(stability_percent, 2) if stability_percent is not None else None,
             "fluctuation": round(fluctuation if os_type.lower() != "android" else 0, 2),
 
             "speed_score": round(speed_score, 2),
@@ -1145,8 +1189,12 @@ class Youtube(Realm):
 
         serial_idx = 0  # separate counter just for Android devices
 
-        for _, sta_info in self.real_sta_data_dict.items():
+        for sta_name, sta_info in self.real_sta_data_dict.items():
             os_type = sta_info.get('ostype', '')
+            # RealDevice reports iOS devices as macOS
+            ios_udid = self.ios_udid_map.get('.'.join(sta_name.split('.')[:2]))
+            if ios_udid:
+                os_type = 'ios'
             self.real_sta_os_types.append(os_type)
 
             if os_type.lower() == "android":
@@ -1155,6 +1203,8 @@ class Youtube(Realm):
                     serial_idx += 1  # advance only for Androids
                 else:
                     self.real_sta_hostname.append("NA")
+            elif ios_udid:
+                self.real_sta_hostname.append(ios_udid)
             else:
                 self.real_sta_hostname.append(sta_info.get('hostname', 'NA'))
 
@@ -1176,6 +1226,8 @@ class Youtube(Realm):
                 self.mac = self.mac + 1
             elif self.real_sta_os_types[i] == 'android':
                 self.android = self.android + 1
+            elif self.real_sta_os_types[i] == 'ios':
+                self.ios = self.ios + 1
 
     def update_webui(self):
         """
@@ -1199,12 +1251,76 @@ class Youtube(Realm):
                 "no_of_devices": (
                     f"Total({len(names)}) : Real({len(self.real_sta_list)}),"
                     f" Virtual({len(self.sta_list)})" if self.has_virtual_clients else
-                    f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac})'
+                    f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android}),iOS({self.ios})'
                 ),
                 "device_list": (self.hostname_os_combination or []) + [f"{name} (virtual)" for name in virtual_names]
 
             }
             self.updating_webui_runningjson(obj)
+
+    def start_ios_automations(self):
+        """Start youtube_ios_cesium_test.py as a subprocess for each selected iOS device."""
+        udids = dict.fromkeys(
+            hostname for hostname, os_type in zip(self.real_sta_hostname, self.real_sta_os_types) if os_type == 'ios')
+        if not udids:
+            return
+        if self.resolution and self.resolution.lower() != 'auto':
+            logger.warning("--res %s is not applied to iOS devices. YouTube chooses their resolution.", self.resolution)
+
+        # Opening the video and Stats for Nerds happens before the duration starts. Allow 5 extra minutes for it.
+        self.ios_deadline = time.monotonic() + int(self.duration) * 60 + 300
+        for udid in udids:
+            cmd = [
+                self.ios_python, IOS_TEST_SCRIPT,
+                '--udid', udid,
+                '--url', self.url,
+                '--duration', str(self.duration),
+                '--host', '127.0.0.1',  # this script's Flask server, the subprocess runs on the same machine
+                '--device_name', udid,
+                '--cesium_sdk_dir', self.cesium_sdk_dir,
+            ]
+            try:
+                self.ios_processes[udid] = subprocess.Popen(cmd)
+                logger.info("Started iOS YouTube test for %s, PID: %d", udid, self.ios_processes[udid].pid)
+            except OSError as error:
+                logger.error("Unable to start the iOS YouTube test for %s: %s", udid, error)
+
+    def ios_automations_running(self):
+        """Check whether any iOS test is still running within its time limit."""
+        running = [udid for udid, process in self.ios_processes.items() if process.poll() is None]
+        if running and time.monotonic() >= self.ios_deadline:
+            logger.warning("iOS YouTube test did not finish in time on: %s", ", ".join(running))
+            return False
+        return bool(running)
+
+    def stop_ios_automations(self, timeout=30):
+        """Stop the iOS tests that are still running, then reopen the LANforge app on each device."""
+        for process in self.ios_processes.values():
+            if process.poll() is None:
+                process.terminate()  # the test closes YouTube and uploads its log before it exits
+
+        deadline = time.monotonic() + timeout
+        for udid, process in self.ios_processes.items():
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                logger.warning("iOS YouTube test on %s did not stop, YouTube may still be open. Killing it.", udid)
+                process.kill()
+                process.wait()
+            if process.returncode != 0:
+                logger.error("iOS YouTube test failed on %s (exit code %s)", udid, process.returncode)
+
+            try:
+                shelf, resource = self.ios_adb_map[udid]
+                self.json_post("cli-json/adb_bt", {
+                    "shelf": shelf,
+                    "resource": resource,
+                    "adb_id": udid,
+                    "keystrokes": "__enter_testroom",
+                })
+            except Exception:
+                logger.exception("Unable to reopen the LANforge app on %s", udid)
+        self.ios_processes = {}
 
     def start_generic(self):
         """
@@ -1278,6 +1394,7 @@ class Youtube(Realm):
         if self.has_virtual_clients:
             self.stop_virtual_cxs()
         try:
+            self.stop_ios_automations()
             if args.do_webUI:
                 self.stop_webui_test()
             if not self.virtual:
@@ -2057,13 +2174,19 @@ class Youtube(Realm):
             for column in ("BufferHealth", "ConnectionSpeedKbps", "NetworkActivityKB", "bandwidth (kbps)"):
                 if column in data:
                     data[column] = pd.to_numeric(data[column], errors="coerce")
-            if "TotalFrames" not in data or self.sum_reset_counter(data["TotalFrames"]) <= 0:
+            # iOS may not show total frames, so any buffer or speed value counts as streaming data
+            has_ios_stats = os_type.lower() == "ios" and any(
+                column in data and data[column].notna().any() for column in ("BufferHealth", "ConnectionSpeedKbps"))
+            if not has_ios_stats and (
+                    "TotalFrames" not in data or self.sum_reset_counter(data["TotalFrames"]) <= 0):
                 logger.warning("Skipping %s report metrics: no rendered frames were recorded", hostname)
                 metrics[hostname] = None
                 continue
             required = ["BufferHealth", "DroppedFrames", "TotalFrames", "CurrentRes"]
             required += (["bandwidth (kbps)"] if os_type.lower() == "android"
                          else ["ConnectionSpeedKbps", "NetworkActivityKB", "OptimalRes"])
+            if os_type.lower() == "ios":
+                required = ["BufferHealth", "ConnectionSpeedKbps", "NetworkActivityKB"]
             missing = [column for column in required
                        if column not in data or data[column].isna().all()]
             score_input = data.copy()
@@ -2267,7 +2390,8 @@ class Youtube(Realm):
         return [ratings, buffer_text, connectivity, signal, overall]
 
     def _build_dropped_frames_percentage_graph(self, report, metrics):
-        names = [name for name in self.real_sta_hostname if metrics.get(name)]
+        names = [name for name in self.real_sta_hostname
+                 if metrics.get(name) and metrics[name]["drop_percent"] is not None]
         if not names:
             return
         values = [metrics[name]["drop_percent"] for name in names]
@@ -2698,6 +2822,20 @@ class Youtube(Realm):
         except Exception as error:
             logger.warning("Background ping timeline could not be added to the report: %s", error)
 
+    @staticmethod
+    def _add_ios_notes_to_report(report):
+        report.set_custom_html(
+            "<h3>Note:</h3><ol>"
+            "<li>YouTube may not show <strong>Total Frames</strong> on iOS. If it does not, dropped frames are "
+            "shown as Unavailable and are not scored.</li>"
+            "<li>iOS does not show <strong>Buffer Health</strong>, so its <strong>Readahead</strong> value is used "
+            "instead.</li>"
+            "<li>The requested resolution is not applied on iOS, so resolution is not scored. The weight of metrics "
+            "that are not scored is shared between the others, so iOS scores are not directly comparable with "
+            "scores for other platforms.</li></ol>")
+        report.build_custom()
+        report.set_custom_html("")
+
     def _build_configuration_card(self, report, configuration):
         items = []
         for label, value in configuration.items():
@@ -2798,7 +2936,7 @@ class Youtube(Realm):
                 'Duration (in Minutes)': self.duration,
                 'Resolution': self.resolution,
                 'Configured Devices': self.hostname_os_combination,
-                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})',
+                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android}),iOS({self.ios})',
                 "Video URL": self.url,
                 "SSID": self.ssid,
                 "Security": self.security,
@@ -2816,7 +2954,7 @@ class Youtube(Realm):
                 'Resolution': self.resolution,
                 "Configuration": gp_map,
                 'Configured Devices': self.hostname_os_combination,
-                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})',
+                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android}),iOS({self.ios})',
                 "Video URL": self.url,
 
             }
@@ -2827,7 +2965,7 @@ class Youtube(Realm):
                 'Duration (in Minutes)': self.duration,
                 'Resolution': self.resolution,
                 'Configured Devices': self.hostname_os_combination,
-                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})',
+                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android}),iOS({self.ios})',
                 "Video URL": self.url,
 
             }
@@ -2918,7 +3056,8 @@ class Youtube(Realm):
             table_rows.append({
                 "Device Name": hostname, "MAC": mac, "SSID": ssid, "RSSI (dBm)": rssi,
                 "Avg Buffer Health (s)": item["avg_buffer"],
-                "Dropped Frames (%)": item["drop_percent"], "Avg Network Activity (KB)": network,
+                "Dropped Frames (%)": item["drop_percent"] if item["drop_percent"] is not None else "Unavailable",
+                "Avg Network Activity (KB)": network,
                 "Score": item["score"] if item["score"] is not None else "Unavailable", "Rating": item["rating"],
             })
             observations = self._client_observations(hostname, item, rssi)
@@ -2959,6 +3098,9 @@ class Youtube(Realm):
             self.report.set_custom_html("<div class='table-wrap'>" + observations_html + "</div>")
             self.report.build_custom()
             self.report.set_custom_html("")
+
+        if self.ios:
+            self._add_ios_notes_to_report(self.report)
 
         # Match the report specification: connectivity analysis precedes the
         # per-client buffer-health timelines.
@@ -3153,6 +3295,8 @@ class Youtube(Realm):
         if csv_file not in self.devices_list:
             self.devices_list.append(csv_file)
         created_endp = self.generic_endps_profile.created_endp
+        if self.ios and not created_endp:
+            return True  # only iOS devices are selected, they do not use endpoints
         start_time = time.time()
         while True:
             if self.stop_signal:
@@ -3379,7 +3523,9 @@ class Youtube(Realm):
 
     def filter_ios_devices(self, device_list):
         """
-        Filters out iOS devices from the given device list based on hardware and software identifiers.
+        Filters out iOS devices that cannot be tested, and records the UDID of those that can.
+
+        iOS devices are kept only if enable_ios is set and they are connected to LANforge over USB.
 
         This method accepts a list or comma-separated string of device identifiers and removes
         devices identified as iOS (Apple) based on their hardware version, app ID, and kernel info
@@ -3398,7 +3544,7 @@ class Youtube(Realm):
             device_list (Union[list[str], str]): A list or comma-separated string of devices to be filtered.
 
         Returns:
-            Union[list[int], str]: A list of valid (non-iOS) device IDs as integers,
+            Union[list[str], str]: The devices that can be tested, as a list,
                                 or a comma-separated string if the input was a string.
 
         Logs:
@@ -3437,9 +3583,16 @@ class Youtube(Realm):
                 kernel = device_data.get('kernel', '')
 
                 if 'Apple' in hw_version and app_id != '' and (app_id != '0' or kernel == ''):
-                    logger.info("%s is an iOS device. Currently, we do not support iOS devices.", device)
-                else:
-                    filtered_list.append(device)
+                    if not self.enable_ios:
+                        logger.info("%s is an iOS device. iOS devices are not supported in this test.", device)
+                        continue
+                    udid = self.get_ios_udid(f"{shelf}.{resource}")
+                    if not udid:
+                        logger.error("%s is an iOS device, but it is not connected to LANforge over USB. Skipping it.", device)
+                        continue
+                    self.ios_udid_map[f"{shelf}.{resource}"] = udid
+                    logger.info("%s is an iOS device (UDID: %s)", device, udid)
+                filtered_list.append(device)
 
             except Exception as e:
                 logger.exception(f"Error processing device {device}: {e}")
@@ -3450,6 +3603,29 @@ class Youtube(Realm):
 
         self.device_list = filtered_list
         return filtered_list
+
+    def get_ios_udid(self, app_resource):
+        """
+        Find the UDID of an iOS device from the resource of its LANforge app.
+
+        Args:
+            app_resource (str): Resource of the LANforge app on the device, for example 1.46.
+
+        Returns:
+            str or None: The UDID, or None if the device is not connected to LANforge over USB.
+        """
+        devices = (self.json_get('/adb') or {}).get('devices', [])
+        if isinstance(devices, dict):
+            devices = [{devices.get('name', ''): devices}]
+        for device in devices:
+            for name, device_data in device.items():
+                if (device_data.get('device-type') == 'iOS'
+                        and device_data.get('resource-id') == app_resource
+                        and str(device_data.get('phantom')).lower() == 'false'):
+                    shelf, resource, udid = name.split('.', 2)
+                    self.ios_adb_map[udid] = (int(shelf), int(resource))
+                    return udid
+        return None
 
     def get_android_device_data(self):
         """
@@ -3482,7 +3658,7 @@ class Youtube(Realm):
             if isinstance(interop_mobile_data, dict):
                 for user in self.user_list:
                     if user != '':
-                        if interop_mobile_data.get('user-name') == user:
+                        if interop_mobile_data.get('user-name') == user and interop_mobile_data.get('device-type') != 'iOS':
 
                             serial = interop_mobile_data.get('name', '')
                             resource = serial.split('.')[1]
@@ -3496,7 +3672,7 @@ class Youtube(Realm):
                     if user != '':
                         for mobile_device in interop_mobile_data:
                             for serial, device_data in mobile_device.items():
-                                if device_data.get('user-name') == user:
+                                if device_data.get('user-name') == user and device_data.get('device-type') != 'iOS':
                                     resource = serial.split('.')[1]
                                     serial_no = serial.split('.')[2]
                                     self.serial_list.append(serial_no)
@@ -3959,7 +4135,7 @@ class Youtube(Realm):
                 'Duration (in Minutes)': self.duration if not self.is_continuous_run else "NA",
                 'Resolution': self.resolution,
                 'Configured Devices': self.hostname_os_combination,
-                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})',
+                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android}),iOS({self.ios})',
                 "Video URL": self.url,
                 "SSID": self.ssid,
                 "Security": self.security,
@@ -3976,7 +4152,7 @@ class Youtube(Realm):
                 'Resolution': self.resolution,
                 "Configuration": gp_map,
                 'Configured Devices': self.hostname_os_combination,
-                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})',
+                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android}),iOS({self.ios})',
                 "Video URL": self.url,
 
             }
@@ -3986,7 +4162,7 @@ class Youtube(Realm):
                 'Duration (in Minutes)': self.duration if not self.is_continuous_run else "NA",
                 'Resolution': self.resolution,
                 'Configured Devices': self.hostname_os_combination,
-                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})',
+                'No of Devices :': f' Total({len(self.real_sta_os_types)}) : W({self.windows}),L({self.linux}),M({self.mac}),A({self.android}),iOS({self.ios})',
                 "Video URL": self.url,
 
             }
@@ -4384,6 +4560,10 @@ NOTES:
                               help='YouTube application directory on Linux clients')
         optional.add_argument('--mac_dir', default=MACOS_REAL_APP_DIR,
                               help='YouTube application directory on macOS clients')
+        optional.add_argument('--ios_python', default=IOS_PYTHON,
+                              help='Python with pymobiledevice3, used to run the iOS test')
+        optional.add_argument('--cesium_sdk_dir', default=CESIUM_SDK_DIR,
+                              help='Directory that contains the cesium_ios Python package')
         parser.add_argument('--log_level', default=None, help='Set logging level: debug | info | warning | error | critical')
         parser.add_argument('--res', default='Auto', help="to set resolution to  144p,240p,720p")
         parser.add_argument("--lf_logger_config_json", help="--lf_logger_config_json <json file> , json configuration of logger")
@@ -4643,6 +4823,9 @@ NOTES:
                 windows_dir=args.windows_dir,
                 linux_dir=args.linux_dir,
                 mac_dir=args.mac_dir,
+                enable_ios=not args.do_robo,
+                ios_python=args.ios_python,
+                cesium_sdk_dir=args.cesium_sdk_dir,
                 **youtube_options)
             youtube.handle_flask_server()
             args.upstream_port = youtube.change_port_to_ip(args.upstream_port)
@@ -4803,11 +4986,13 @@ NOTES:
                     youtube.perform_robo_test()
             else:
                 youtube.start_generic()
+                youtube.start_ios_automations()
                 end_time = datetime.now() + timedelta(minutes=args.duration)
                 if youtube.mixed:
                     youtube.start_virtual_cxs()
 
-                while (datetime.now() < end_time or not youtube.check_gen_cx()) and not youtube.stop_signal:
+                while (datetime.now() < end_time or not youtube.check_gen_cx()
+                       or youtube.ios_automations_running()) and not youtube.stop_signal:
                     if youtube.mixed and datetime.now() >= end_time:
                         youtube.stop_virtual_cxs()
                     youtube.monitor_endpoint_status_changes()
