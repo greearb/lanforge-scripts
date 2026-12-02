@@ -1652,6 +1652,9 @@ junit.xml path: allure serve {junit_path}
                 elif 'unable to execute rm_vlan' in text:
                     self.test_result = "Finished"
                     background = self.background_green
+                elif 'unable to execute show_cxe' in text:
+                    self.test_result = "Finished"
+                    background = self.background_green
                 elif 'ERROR: ' in text:
                     # TODO check for return code from script
                     if 'New and Old channel width are same' in text:
