@@ -23,6 +23,10 @@
     5. --res is set from the player menu (Quality > Advanced) on iPhone. It needs tesseract, and YouTube in
        English. If an option is not found, the video plays in the resolution YouTube chooses. It is not set on iPad.
     6. Skip and the resolution options are only tapped where their text is found on the screen.
+       The player buttons are found from the player: showing the controls darkens the player, so two
+       screenshots give its top edge on any screen size or layout.
+    7. Stats for nerds must be turned on in YouTube (Settings > General), or it is not in the player menu.
+    8. Cesium cannot open YouTube while a YouTube update is waiting in the App Store. Update YouTube first.
 """
 
 import argparse
@@ -47,6 +51,10 @@ MIN_WORD_CONFIDENCE = 40
 MAX_MISSES = 8          # reads in a row without stats before the video is reopened
 MAX_RESTARTS = 2
 SCAN_TIMEOUT = 5        # seconds for one read of the screen
+SETTINGS_TRIES = 3      # tries to open the player settings
+# Player buttons, in points from the right edge and from the top or bottom of the player
+SETTINGS_FROM_RIGHT, SETTINGS_BELOW_TOP = 25, 33
+FULLSCREEN_FROM_RIGHT, FULLSCREEN_ABOVE_BOTTOM = 25, 28
 
 logger = logging.getLogger("youtube_ios")
 
@@ -56,6 +64,14 @@ STAT_PATTERN = re.compile(
 SKIP_AD_PATTERN = re.compile(r"^\s*skip(?:\s+ads?)?\s*(?:,.*)?$", re.IGNORECASE)
 # Matches "Sponsored, 2 of 2, 12 seconds remaining", but not sponsored items below the video
 AD_PATTERN = re.compile(r"^\s*(?:sponsored|ad)\b.*\bremaining\b", re.IGNORECASE)
+STATS_ITEM_PATTERN = re.compile(r"^\s*stats for nerds\b", re.IGNORECASE)
+# Other items of the menu that has Stats for nerds, used to know that this menu is open
+STATS_MENU_PATTERN = re.compile(r"^\s*(?:help and feedback|loop video|sleep timer|stable volume|ambient mode)\b",
+                                re.IGNORECASE)
+
+
+class SetupError(Exception):
+    """A device setting stops the test. Opening the video again does not help."""
 
 
 def is_ad_playing(captions):
@@ -96,6 +112,55 @@ def find_word(words, pattern, min_x=0, min_y=0, exclude_row=None):
                if re.fullmatch(pattern, word, re.IGNORECASE) and x >= min_x and y >= min_y
                and not any(abs(y - row) < 0.015 for row in excluded)]
     return matches[0] if len(matches) == 1 else None
+
+
+def find_nearest_word(words, pattern, x, y, min_y=0):
+    """Find the word nearest to (x, y), for a menu item that can also be shown elsewhere on the screen."""
+    matches = [(wx, wy) for word, wx, wy in words if re.fullmatch(pattern, word, re.IGNORECASE) and wy >= min_y]
+    return min(matches, key=lambda m: (m[0] - x) ** 2 + (m[1] - y) ** 2) if matches else None
+
+
+def gray_rows(image):
+    """Mean brightness of each row of a small grey copy of a screenshot."""
+    small = image.convert("L").resize((120, max(1, round(120 * image.height / image.width))))
+    pixels = small.load()
+    return [sum(pixels[x, y] for x in range(small.width)) / small.width for y in range(small.height)], small
+
+
+def first_moving_band(before, after):
+    """Middle of the first band of rows that changed between two screenshots, as a fraction of the height."""
+    from PIL import ImageChops
+    diff = ImageChops.difference(gray_rows(before)[1], gray_rows(after)[1]).point(lambda v: 255 if v > 25 else 0)
+    pixels = diff.load()
+    rows = [sum(1 for x in range(diff.width) if pixels[x, y]) / diff.width > 0.10 for y in range(diff.height)]
+    top = next((y for y, changed in enumerate(rows) if changed), None)
+    if top is None:
+        return None
+    bottom = top
+    while bottom + 1 < len(rows) and rows[bottom + 1]:
+        bottom += 1
+    return (top + bottom + 1) / 2 / len(rows)
+
+
+def darkened_top(before, after):
+    """
+    Top of the longest run of rows that got darker, as a fraction of the height.
+    Showing the player controls darkens the whole player and nothing else.
+    """
+    rows_before, _ = gray_rows(before)
+    rows_after, _ = gray_rows(after)
+    dark = [b > 12 and a < b * 0.85 for b, a in zip(rows_before, rows_after)]
+    best, y = None, 0
+    while y < len(dark):
+        if dark[y]:
+            top, gap = y, 0
+            while y < len(dark) and gap <= 2:
+                gap = 0 if dark[y] else gap + 1
+                y += 1
+            if best is None or y - top > best[1] - best[0]:
+                best = (top, y)
+        y += 1
+    return best[0] / len(dark) if best else None
 
 
 def extract_video_id(url):
@@ -226,6 +291,8 @@ class YouTubeIosTest:
         self.is_tablet = device.is_tablet
         self.resolution = resolution
         self.stop_event = threading.Event()
+        self.player_top = None      # top of the player, as a fraction of the screen height
+        self.screen_size = None     # screenshot size in pixels
 
     def should_stop(self):
         """Check for a signal, or a stop request from lf_interop_youtube.py."""
@@ -308,17 +375,81 @@ class YouTubeIosTest:
             logger.info("'%s' was not found on the screen (%s), using its usual position", text, error)
             self.device.tap(fx, fy)
 
+    def screenshot(self):
+        from PIL import Image
+        image = Image.open(io.BytesIO(self.device.screenshot()))
+        self.screen_size = image.size
+        return image
+
+    def player_position(self, from_right, from_top):
+        """Screen position of a point in the player, given in points from its right edge and top."""
+        width, height = self.screen_size
+        scale = 2 if self.is_tablet else 3  # screenshot pixels per point
+        return 1 - from_right * scale / width, self.player_top + from_top * scale / height
+
+    def show_controls(self):
+        """
+        Show the player controls and find the top of the player.
+
+        Returns:
+            bool: True if the controls are shown and the top of the player is known.
+        """
+        if any("Hides player controls" in caption for caption in self.reader.read()):
+            time.sleep(4)  # wait for the controls to hide, tapping now would hide them
+        before = self.screenshot()
+        time.sleep(0.6)
+        after = self.screenshot()
+        middle = first_moving_band(before, after)  # the playing video
+        if middle is None:
+            logger.info("The video is not moving, the player was not found")
+            return False
+        self.device.tap(0.50, middle)
+        shown = self.screenshot()
+        top = darkened_top(after, shown)
+        if top is None:
+            logger.info("The player controls did not appear")
+            return False
+        self.player_top = top
+        return True
+
     def enter_fullscreen(self):
-        self.device.tap(0.50, 0.20)  # show the player controls
-        time.sleep(0.4)
-        if self.is_tablet:
-            self.device.tap(0.966, 0.377)
+        if self.player_top is not None and self.show_controls():
+            width, height = self.screen_size
+            player_height = width * 9 / 16 / (2 if self.is_tablet else 3)  # in points, the player is 16:9
+            self.device.tap(*self.player_position(FULLSCREEN_FROM_RIGHT, player_height - FULLSCREEN_ABOVE_BOTTOM))
         else:
-            self.device.tap(0.94, 0.255)
+            self.device.tap(0.50, 0.20)  # show the player controls
+            time.sleep(0.4)
+            self.device.tap(*((0.966, 0.377) if self.is_tablet else (0.94, 0.255)))
         time.sleep(1.5)
 
     def open_player_settings(self):
-        """The tap positions are from Cesium's YouTube test (youtube_automation_driverless.py)."""
+        """
+        Open the player settings and check that the menu is open.
+
+        Returns:
+            list or None: The words on the screen, or None if the menu did not open.
+        """
+        for attempt in range(1, SETTINGS_TRIES + 1):
+            if self.show_controls():
+                self.device.tap(*self.player_position(SETTINGS_FROM_RIGHT, SETTINGS_BELOW_TOP))
+                time.sleep(1.2)
+                words = self.read_words()
+                if find_word(words, r"quality") or find_word(words, r"captions"):
+                    return words
+            logger.info("The player settings did not open (%d/%d)", attempt, SETTINGS_TRIES)
+            if self.should_stop():
+                return None
+        # Last try: the positions from Cesium's YouTube test (youtube_automation_driverless.py)
+        self.player_top = None
+        self.tap_settings_at_usual_position()
+        words = self.read_words()
+        if find_word(words, r"quality") or find_word(words, r"captions"):
+            return words
+        logger.warning("The player settings could not be opened")
+        return None
+
+    def tap_settings_at_usual_position(self):
         if self.is_tablet:
             self.device.tap(0.50, 0.50)  # show the player controls
             time.sleep(0.5)
@@ -329,18 +460,29 @@ class YouTubeIosTest:
             self.device.tap(0.93, 0.10)
         time.sleep(1.2)
 
+    def tap_stats_for_nerds(self, fx, fy):
+        """Tap Stats for nerds. Raises SetupError if its menu is open but it is not in the menu."""
+        captions = self.reader.read()
+        if (not any(STATS_ITEM_PATTERN.match(caption) for caption in captions)
+                and any(STATS_MENU_PATTERN.match(caption) for caption in captions)):
+            raise SetupError("Stats for nerds is not in the YouTube player menu. Turn it on in YouTube "
+                             "(Settings > General > Stats for nerds) and run the test again.")
+        self.tap_text("Stats for nerds", fx, fy)
+
     def open_stats_for_nerds(self):
-        self.open_player_settings()
-        if self.is_tablet:
-            self.tap_text("More", 0.580, 0.247)
-            time.sleep(1.2)
-            self.tap_text("Stats for nerds", 0.576, 0.296)
-            time.sleep(1)
-            self.device.tap(0.50, 0.50)  # resume the video
-        else:
-            self.device.tap(0.20, 0.92)  # More
-            time.sleep(1.2)
-            self.tap_text("Stats for nerds", 0.30, 0.92)
+        words = self.open_player_settings()
+        if words is None:
+            return
+        # "More" is in the settings menu, the one nearest to the settings button
+        settings_x, settings_y = (self.player_position(SETTINGS_FROM_RIGHT, SETTINGS_BELOW_TOP)
+                                  if self.player_top is not None else (0.9, 0.1))
+        position = find_nearest_word(words, r"more", settings_x, settings_y, min_y=settings_y)
+        if position is None:
+            position = (0.580, 0.247) if self.is_tablet else (0.20, 0.92)
+            logger.info("'More' was not found on the screen, using its usual position")
+        self.device.tap(*position)
+        time.sleep(1.2)
+        self.tap_stats_for_nerds(*((0.576, 0.296) if self.is_tablet else (0.30, 0.92)))
         time.sleep(1)
 
     def set_resolution(self):
@@ -350,17 +492,20 @@ class YouTubeIosTest:
         Returns:
             bool: False if an option is not clearly found. A menu can still be open.
         """
-        self.open_player_settings()
+        words = self.open_player_settings()
+        if words is None:
+            return False
         for name, pattern, min_y in (("Quality", r"quality", 0.4), ("Advanced", r"advanced", 0.4),
                                      (self.resolution, rf"{self.resolution}\d*", 0.25)):
             # "1080p Premium" needs a YouTube Premium account
-            words = self.read_words()
-            position = find_word(words, pattern, min_y=min_y, exclude_row=r"premium")
+            if name != "Quality":
+                words = self.read_words()
+            position = find_word(words, pattern, min_y=min_y, exclude_row=r"premium|current")
             if position is None and name == self.resolution:
                 self.device.swipe(0.50, 0.85, 0.50, 0.65)  # lower resolutions can be further down the list
                 time.sleep(1)
                 words = self.read_words()
-                position = find_word(words, pattern, min_y=min_y, exclude_row=r"premium")
+                position = find_word(words, pattern, min_y=min_y, exclude_row=r"premium|current")
             if position is None:
                 logger.warning("'%s' was not clearly found in the menu. Words on the screen: %s",
                                name, [word for word, _, y in words if y >= min_y][:40])
@@ -395,19 +540,23 @@ class YouTubeIosTest:
                     self.resolution = None
                     continue
 
-                # On iPad the settings button is found in full screen. On iPhone, full screen
-                # rotates the display, so Stats for Nerds is opened first.
-                if self.is_tablet:
-                    self.enter_fullscreen()
+                # Stats for Nerds is opened before full screen, where the player is found the same way on all devices
                 self.open_stats_for_nerds()
                 captions = self.reader.read()
                 if parse_stats(captions):
-                    if not self.is_tablet:
-                        self.enter_fullscreen()
+                    self.enter_fullscreen()
                     logger.info("Stats for Nerds is visible")
                     return True
                 logger.warning("Stats for Nerds is not visible. Text on the screen: %s", captions[:40])
+            except SetupError as error:
+                logger.error("%s", error)
+                return False
             except Exception as error:
+                if "never answered" in str(error):
+                    logger.error("Cesium could not open YouTube (%s). This happens when a YouTube update is waiting "
+                                 "in the App Store. Update YouTube in the App Store on this device and run the test "
+                                 "again.", error)
+                    return False
                 if "is not installed" in str(error):
                     logger.error("The YouTube app (%s) is not installed on this device. Install it, open it once "
                                  "and run the test again.", YOUTUBE_BUNDLE_ID)
