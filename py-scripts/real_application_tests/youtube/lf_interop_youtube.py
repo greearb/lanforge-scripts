@@ -198,8 +198,6 @@ IOS_TEST_SCRIPT = os.path.join(
     YOUTUBE_SCRIPT_DIR,
     "youtube_ios_cesium_test.py",
 )
-IOS_PYTHON = "/usr/bin/python3"
-CESIUM_SDK_DIR = "/home/lanforge/ios_dev/cesium-ios/cesium_sdk"
 
 
 class WebUIStopRequested(Exception):
@@ -261,8 +259,7 @@ class Youtube(Realm):
                  passwd=None,
                  virtual_network=None,
                  enable_ios=False,
-                 ios_python=IOS_PYTHON,
-                 cesium_sdk_dir=CESIUM_SDK_DIR,
+                 ios_python=None,
                  ):
         """
         Initialize the YouTube streaming test parameters.
@@ -282,8 +279,9 @@ class Youtube(Realm):
             mac_dir (str): YouTube application directory on macOS clients.
             enable_ios (bool): Include iOS devices. The caller must also call start_ios_automations(),
                 wait for ios_automations_running() and call stop_ios_automations().
-            ios_python (str): Python with pymobiledevice3, used to run youtube_ios_cesium_test.py.
-            cesium_sdk_dir (str): Directory that contains the cesium_ios Python package.
+            ios_python (str): Python with pymobiledevice3 and the Cesium SDK (cesium_ios), used to run
+                youtube_ios_cesium_test.py. Default: the Python running this script. On LANforge, Cesium's
+                "setup.sh --lanforge" installs the SDK into LANforge's Python.
         """
         super().__init__(lfclient_host=host,
                          lfclient_port=port)
@@ -367,8 +365,7 @@ class Youtube(Realm):
         self.android = 0
         self.ios = 0
         self.enable_ios = enable_ios
-        self.ios_python = ios_python
-        self.cesium_sdk_dir = cesium_sdk_dir
+        self.ios_python = ios_python or sys.executable
         self.ios_udid_map = {}  # app resource (1.46) -> UDID
         self.ios_adb_map = {}  # UDID -> (shelf, resource) the device is plugged into
         self.ios_user_names = {}  # UDID -> user name, only used to show the device in the report
@@ -1340,6 +1337,17 @@ class Youtube(Realm):
         # Ads, setting the resolution and opening Stats for Nerds happen before the duration starts.
         # Allow 10 extra minutes for them.
         self.ios_deadline = time.monotonic() + int(self.duration) * 60 + 600
+        try:
+            check = subprocess.run([self.ios_python, '-c', 'import cesium_ios, pymobiledevice3'],
+                                   capture_output=True, text=True, timeout=60)
+            error = (check.stderr.strip().splitlines() or [""])[-1] if check.returncode != 0 else None
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            error = str(exc)
+        if error is not None:
+            logger.warning("The Cesium SDK (cesium_ios) or pymobiledevice3 is not installed for %s, so the iOS YouTube "
+                           "test will fail on: %s. Run update_dependencies.py, then install Cesium with "
+                           "'sudo ./setup.sh --lanforge', or choose another Python with --ios_python. Error: %s",
+                           self.ios_python, ", ".join(udids), error)
         for udid in udids:
             cmd = [
                 self.ios_python, IOS_TEST_SCRIPT,
@@ -1349,7 +1357,6 @@ class Youtube(Realm):
                 '--host', '127.0.0.1',  # this script's Flask server, the subprocess runs on the same machine
                 '--device_name', udid,
                 '--res', self.resolution or 'Auto',
-                '--cesium_sdk_dir', self.cesium_sdk_dir,
             ]
             try:
                 self.ios_processes[udid] = subprocess.Popen(cmd)
@@ -4676,10 +4683,9 @@ NOTES:
                               help='YouTube application directory on Linux clients')
         optional.add_argument('--mac_dir', default=MACOS_REAL_APP_DIR,
                               help='YouTube application directory on macOS clients')
-        optional.add_argument('--ios_python', default=IOS_PYTHON,
-                              help='Python with pymobiledevice3, used to run the iOS test')
-        optional.add_argument('--cesium_sdk_dir', default=CESIUM_SDK_DIR,
-                              help='Directory that contains the cesium_ios Python package')
+        optional.add_argument('--ios_python', default=None,
+                              help='Python with pymobiledevice3 and the Cesium SDK, used to run the iOS test. '
+                                   'Default: the Python running this script')
         parser.add_argument('--log_level', default=None, help='Set logging level: debug | info | warning | error | critical')
         parser.add_argument('--res', default='Auto', help="to set resolution to  144p,240p,720p")
         parser.add_argument("--lf_logger_config_json", help="--lf_logger_config_json <json file> , json configuration of logger")
@@ -4941,7 +4947,6 @@ NOTES:
                 mac_dir=args.mac_dir,
                 enable_ios=not args.do_robo,
                 ios_python=args.ios_python,
-                cesium_sdk_dir=args.cesium_sdk_dir,
                 **youtube_options)
             youtube.handle_flask_server()
             args.upstream_port = youtube.change_port_to_ip(args.upstream_port)
