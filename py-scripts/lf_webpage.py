@@ -93,6 +93,20 @@ python3 lf_webpage.py --mgr 192.168.207.78 --upstream_port eth1 --duration 1m --
 --robot_ip 192.168.204.144 --coordinate root,node1,node2 --robot_test --do_roaming --cycles 2 --per_client_graphs
 --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"},"node2":{"2g":"94:A6:7E:74:26:31"}}'
 
+EXAMPLE-18:
+Command Line Interface to run download scenario with roaming using robo, embedding robot markers on a floor-plan image via --robo_coordinates_json from webui
+python3 -u lf_webpage.py --fiveg_passwd "sharedsecret" --file_size 5MB --mgr 192.168.207.75 --duration 1M --client_type Real --bands 5G
+--upstream_port 1.eth1 --sixg_radio wiphy1 --result_dir /home/lanforge/local/interop-webGUI/results/http_tes23 --dowebgui True
+--web_ui_device_list 1.65 --test_name http_tes23 --robot_test --coordinate 1,2,3 --robot_ip 192.168.204.74 --do_roaming --cycles 1
+--bssids '{"root":{"2g":"8C:90:2D:26:15:66","5g":"8C:90:2D:26:15:67"},"node1":{"2g":"8C:90:2D:26:16:26","5g":"8C:90:2D:26:16:27"}}'
+--duration_to_skip 60 --per_client_graphs
+--robo_coordinates_json '{"floors": {"f1": {"real_devices": {}, "robo_coordinates": {
+"1": {"x": 1156.73, "y": 277.04, "os_type": null, "device_selected": "true"},
+"2": {"x": 1302.60, "y": 490.09, "os_type": null, "device_selected": "true"},
+"3": {"x": 813.66, "y": 417.96, "os_type": null, "device_selected": "true"}},
+"ap": {}, "lanforge": {}, "image_details": {"bg_img": "floor_plan_small_cs.png", "width": 1720, "height": 1030}}},
+"background_image_details": {"bg_img": "floor_plan_small_cs.png", "width": 1720, "height": 1030}}'
+
 SCRIPT_CLASSIFICATION : Test
 
 SCRIPT_CATEGORIES:   Performance,  Functional,  Report Generation
@@ -141,6 +155,7 @@ import asyncio
 from typing import List, Optional
 import csv
 from lf_base_robo import RobotClass
+from lf_floor_plan_markers import FloorPlanMarkers
 from lf_wifi_msgs import ClientAnalysis
 from report_v2.lf_report_v2 import lf_report
 from report_v2.lf_graph_v2 import lf_bar_graph, lf_bar_graph_horizontal, lf_line_graph, lf_pie_graph
@@ -175,8 +190,8 @@ class HttpDownload(Realm):
                  device_list=None, get_url_from_file=None, file_path=None, device_csv_name='', expected_passfail_value=None, file_name=None, group_name=None, profile_name=None, eap_method=None,
                  eap_identity=None, ieee80211=None, ieee80211u=None, ieee80211w=None, enable_pkc=None, bss_transition=None, power_save=None, disable_ofdma=None, roam_ft_ds=None, key_management=None,
                  pairwise=None, private_key=None, ca_cert=None, client_cert=None, pk_passwd=None, pac_file=None, config=False, wait_time=60, get_live_view=False, total_floors=0, robot_test=False,
-                 robot_ip=None, coordinate=None, rotation=None, duration=None, do_bandsteering=False, do_roaming=False, cycles=None, bssids=None, roaming_bssids=None,
-                 duration_to_skip=None, measurement_mode="per_point", per_client_graphs=False):
+                 robot_ip=None, coordinate=None, rotation=None, duration=None, do_bandsteering=False, do_roaming=False, cycles=None, bssids=None, roaming_bssids=None, duration_to_skip=None,
+                 measurement_mode="per_point", robo_coordinates_json=None, per_client_graphs=False):
         # super().__init__(lfclient_host=lfclient_host,
         #                  lfclient_port=lfclient_port)
         self.ssid_list = []
@@ -280,6 +295,7 @@ class HttpDownload(Realm):
         self.do_bandsteering = do_bandsteering
         self.do_roaming = do_roaming
         self.per_client_graphs = per_client_graphs
+        self.robo_coordinates = FloorPlanMarkers(robo_coordinates_json, selected_coordinates=self.coordinate_list if self.robot_test else None)
         # measurement mode: 'per_point' runs traffic at each point, 'continuous' keeps it running while the robot moves.
         # Band steering and roaming always move continuously; do_bandsteering/do_roaming only add their own tracking report.
         self.is_continuous_run = do_bandsteering or do_roaming or (robot_test and measurement_mode == "continuous")
@@ -953,6 +969,7 @@ class HttpDownload(Realm):
         if self.all_devices_stopped:
             return True
 
+        call_start_time = datetime.now()
         if self.is_continuous_run:
             # Band steering calls this function once per tick within one continuous session,
             # so only start the CX-status grace period once for the whole session.
@@ -1178,7 +1195,10 @@ class HttpDownload(Realm):
             df.to_csv("all_l4_data.csv", index=False)
         except Exception:
             logger.error("All l4 data not found")
-        self.actual_monitor_duration += (datetime.now() - self.monitor_start_time).total_seconds()
+        if self.is_continuous_run:
+            self.actual_monitor_duration = (datetime.now() - self.monitor_start_time).total_seconds()
+        else:
+            self.actual_monitor_duration += (datetime.now() - call_start_time).total_seconds()
         return test_stopped_by_user
 
     def get_all_l4_data(self):
@@ -1967,6 +1987,27 @@ class HttpDownload(Realm):
             report.set_table_dataframe(pd.DataFrame(table_df))
             report.build_table()
 
+    def add_robo_coordinates_images_to_report(self, report):
+        """Adds the rendered floor-plan images (marked with each robot's coordinates) to the
+        report, one per floor that has usable robo_coordinates.
+
+        Args:
+            report (lf_report): report to add the images to.
+
+        Example:
+            self.add_robo_coordinates_images_to_report(report)
+        """
+        output_dir = os.path.abspath(report.path_date_time) if hasattr(report, 'path_date_time') else os.path.abspath(self.result_dir)
+        rendered_images = self.robo_coordinates.render_floor_images(output_dir)
+
+        for floor_id, image_path in rendered_images:
+            with open(image_path, "rb") as image_file:
+                image_base64 = base64.b64encode(image_file.read()).decode("ascii")
+            report.set_custom_html(
+                f"<h3>Floor Plan (Floor {floor_id})</h3>"
+                f"<div class='chart-card'><img src='data:image/png;base64,{image_base64}' alt='' /></div>")
+            report.build_custom()
+
     # (minimum score %, rating, badge colour), highest first
     SCORE_RATING_BANDS = [
         (90, "Excellent", "#1a7a2e"),
@@ -2158,8 +2199,9 @@ class HttpDownload(Realm):
                 test_setup_info.pop(key, None)
         if "Test Name" in test_setup_info:
             test_setup_info = {"Test Name": test_setup_info.pop("Test Name"), **test_setup_info}
-        # real clients get their test configuration at the end of the report instead
-        if self.client_type != "Real" or self.robot_test:
+        # real clients get their test configuration at the end of the report instead - except the per-point
+        # (non-continuous) robot flow below, which has no end-of-report card of its own and relies on this one
+        if self.client_type != "Real" or (self.robot_test and not self.is_continuous_run):
             report.build_info_card(title="Test Setup Information",
                                    items=[{"label": label, "value": str(value)} for label, value in test_setup_info.items()])
 
@@ -2189,139 +2231,6 @@ class HttpDownload(Realm):
             report.write_pdf(_orientation="Landscape")
             logger.info("Monitoring Duration: %s", self.format_monitoring_duration())
             return
-        if self.do_roaming and self.roaming_bssids:
-            report.set_table_title("Roaming APs / BSSIDs")
-            report.build_table_title()
-            nodes, node_bands, ap_bssids = [], [], []
-            for node, band_map in self.roaming_bssids.items():
-                for band, bssid in band_map.items():
-                    nodes.append(node)
-                    node_bands.append(band.upper())
-                    ap_bssids.append(bssid)
-            report.set_table_dataframe(pd.DataFrame({
-                'AP / Node': nodes,
-                'Band': node_bands,
-                'BSSID': ap_bssids,
-            }))
-            report.build_table()
-        if self.do_bandsteering:
-            self.add_bandsteering_summary_to_report(report)
-            self.get_bandsteering_stats(report)
-            if self.bssids:
-                band_order = ["2.4 GHz", "5 GHz", "6 GHz"]
-                ap_bssids, node_bands = [], []
-                for index, bssid in enumerate(self.bssids):
-                    ap_bssids.append(bssid)
-                    node_bands.append(band_order[index] if index < len(band_order) else "Unknown")
-                report.set_table_title("Band Steering BSSIDs")
-                report.build_table_title()
-                report.set_table_dataframe(pd.DataFrame({
-                    'BSSID': ap_bssids,
-                    'Band': node_bands,
-                }))
-                report.build_table()
-        if self.do_roaming:
-            self.get_roaming_stats(report)
-        if (self.do_roaming or self.do_bandsteering) and self.cycle_log:
-            report.set_table_title("{} Cycle Summary".format("Roaming" if self.do_roaming else "Band Steering"))
-            report.build_table_title()
-            report.set_custom_html("<p>Total Cycles Completed: {} of {}</p>".format(len(self.cycle_log), self.cycles))
-            report.build_custom()
-            cycle_numbers, start_times, end_times, time_taken = [], [], [], []
-            for cycle_num, start, end in self.cycle_log:
-                cycle_numbers.append(cycle_num)
-                start_times.append(start.strftime("%d/%m %I:%M:%S %p"))
-                end_times.append(end.strftime("%d/%m %I:%M:%S %p"))
-                total_seconds = int((end - start).total_seconds())
-                minutes, seconds = divmod(total_seconds, 60)
-                time_taken.append("{} min {:02d} sec".format(minutes, seconds))
-            report.set_table_dataframe(pd.DataFrame({
-                "Iteration": cycle_numbers,
-                "Start Time": start_times,
-                "End Time": end_times,
-                "Time Taken": time_taken,
-            }))
-            report.build_table()
-        if (self.do_roaming or self.do_bandsteering) and self.per_client_graphs:
-            band_categories = ["2.4 GHz", "5 GHz", "6 GHz"]
-            band_key_to_index = {'2': 0, '5': 1, '6': 2}
-            for dev_name, df in self.individual_device_data.items():
-                if df.empty:
-                    continue
-                client_timestamps = df['TIMESTAMP'].values.tolist()
-                client_channel = df['Channel'].values.tolist()
-                client_bssid = df['BSSID'].values.tolist()
-                client_rssi = pd.to_numeric(df['RSSI'], errors='coerce').tolist()
-
-                def band_index(bssid, channel, band_key_to_index=band_key_to_index):
-                    if self.do_roaming:
-                        band_key = self.bssid_to_band.get(str(bssid).strip().lower())
-                        digits = ''.join(ch for ch in (band_key or '') if ch.isdigit())
-                        if digits in band_key_to_index:
-                            return band_key_to_index[digits]
-                    try:
-                        return 0 if int(channel) <= 14 else 1
-                    except (TypeError, ValueError):
-                        return 0
-
-                client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
-
-                report.set_obj_html(
-                    _obj_title=f"Real Time Band - {dev_name}",
-                    _obj=f"The graph below illustrates the Wi-Fi band {dev_name} was connected to "
-                         f"throughout the test. The X-axis represents time, while the Y-axis "
-                         f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
-                report.build_objective()
-                graph_png = lf_line_graph(
-                    _data_set=[client_band],
-                    _xaxis_name="Time",
-                    _yaxis_name="Band",
-                    _xaxis_categories=client_timestamps,
-                    _yaxis_categories=band_categories,
-                    _label=["Band"],
-                    _graph_image_name=f"line_graph_band_{dev_name}",
-                ).build_line_graph()
-                report.set_graph_image(graph_png)
-                report.move_graph_image()
-                report.build_graph()
-
-                report.set_obj_html(
-                    _obj_title=f"Real Time WiFi Channel - {dev_name}",
-                    _obj=f"The graph below illustrates the Wi-Fi channel {dev_name} was connected to "
-                         f"throughout the test. The X-axis represents time, while the Y-axis "
-                         f"indicates the channel number.")
-                report.build_objective()
-                graph_png = lf_line_graph(
-                    _data_set=[client_channel],
-                    _xaxis_name="Time",
-                    _yaxis_name="WiFi Channel",
-                    _xaxis_categories=client_timestamps,
-                    _label=["Channel"],
-                    _graph_image_name=f"line_graph_channel_{dev_name}",
-                ).build_line_graph()
-                report.set_graph_image(graph_png)
-                report.move_graph_image()
-                report.build_graph()
-
-                report.set_obj_html(
-                    _obj_title=f"Real Time RSSI - {dev_name}",
-                    _obj=f"The graph below illustrates the received signal strength (RSSI) of "
-                         f"{dev_name} throughout the test, against a -75 dBm reference threshold. "
-                         f"The X-axis represents time, while the Y-axis indicates the signal "
-                         f"strength in dBm.")
-                report.build_objective()
-                graph_png = lf_line_graph(
-                    _data_set=[client_rssi, [-75] * len(client_rssi)],
-                    _xaxis_name="Time",
-                    _yaxis_name="RSSI (dBm)",
-                    _xaxis_categories=client_timestamps,
-                    _label=["RSSI", "-75 dBm threshold"],
-                    _dashed=[False, True],
-                    _graph_image_name=f"line_graph_rssi_{dev_name}",
-                ).build_line_graph()
-                report.set_graph_image(graph_png)
-                report.move_graph_image()
-                report.build_graph()
         if self.client_type == "Real":
             # Keep channel/mode/ssid/mac index-aligned with self.devices
             self.get_device_port_details()
@@ -2441,6 +2350,39 @@ class HttpDownload(Realm):
 
             report.set_custom_html('<div style="page-break-before: always;"></div>')
             report.build_custom()
+
+            if (self.do_bandsteering or self.do_roaming) and self.robo_coordinates.has_valid_coordinates():
+                self.add_robo_coordinates_images_to_report(report)
+            if self.do_roaming and self.roaming_bssids:
+                report.set_table_title("Roaming APs / BSSIDs")
+                report.build_table_title()
+                nodes, node_bands, ap_bssids = [], [], []
+                for node, band_map in self.roaming_bssids.items():
+                    for band, bssid in band_map.items():
+                        nodes.append(node)
+                        node_bands.append(band.upper())
+                        ap_bssids.append(bssid)
+                report.set_table_dataframe(pd.DataFrame({
+                    'AP / Node': nodes,
+                    'Band': node_bands,
+                    'BSSID': ap_bssids,
+                }))
+                report.build_table()
+
+            if self.do_bandsteering and self.bssids:
+                band_order = ["2.4 GHz", "5 GHz", "6 GHz"]
+                ap_bssids, node_bands = [], []
+                for index, bssid in enumerate(self.bssids):
+                    ap_bssids.append(bssid)
+                    node_bands.append(band_order[index] if index < len(band_order) else "Unknown")
+                report.set_table_title("Band Steering BSSIDs")
+                report.build_table_title()
+                report.set_table_dataframe(pd.DataFrame({
+                    'BSSID': ap_bssids,
+                    'Band': node_bands,
+                }))
+                report.build_table()
+
             report.set_obj_html(_obj_title="Test Results", _obj="")
             report.build_objective()
 
@@ -2496,20 +2438,121 @@ class HttpDownload(Realm):
             report.set_table_dataframe(pd.DataFrame(dataframe))
             report.rating_build_table("Rating", rating_colors)
 
-            # To add charging timestamps of robot in report for a continuous robot run
-            if self.is_continuous_run:
-                if len(self.robot_obj.charging_timestamps) != 0:
-                    report.set_obj_html(_obj_title="Charging Timestamps", _obj="")
+            if self.do_bandsteering:
+                self.add_bandsteering_summary_to_report(report)
+                self.get_bandsteering_stats(report)
+            if self.do_roaming:
+                self.get_roaming_stats(report)
+            if (self.do_roaming or self.do_bandsteering) and self.cycle_log:
+                report.set_table_title("{} Cycle Summary".format("Roaming" if self.do_roaming else "Band Steering"))
+                report.build_table_title()
+                report.set_custom_html("<p>Total Cycles Completed: {} of {}</p>".format(len(self.cycle_log), self.cycles))
+                report.build_custom()
+                cycle_numbers, start_times, end_times, time_taken = [], [], [], []
+                for cycle_num, start, end in self.cycle_log:
+                    cycle_numbers.append(cycle_num)
+                    start_times.append(start.strftime("%d/%m %I:%M:%S %p"))
+                    end_times.append(end.strftime("%d/%m %I:%M:%S %p"))
+                    total_seconds = int((end - start).total_seconds())
+                    minutes, seconds = divmod(total_seconds, 60)
+                    time_taken.append("{} min {:02d} sec".format(minutes, seconds))
+                report.set_table_dataframe(pd.DataFrame({
+                    "Iteration": cycle_numbers,
+                    "Start Time": start_times,
+                    "End Time": end_times,
+                    "Time Taken": time_taken,
+                }))
+                report.build_table()
+            # To add charging timestamps of robot in report for a continuous robot run - only when the robot actually charged
+            if self.is_continuous_run and len(self.robot_obj.charging_timestamps) != 0:
+                report.set_obj_html(_obj_title="Charging Timestamps", _obj="")
+                report.build_objective()
+                df = pd.DataFrame(self.robot_obj.charging_timestamps,
+                                  columns=["charge_dock_arrival_timestamp", "charging_completion_timestamp"])
+                df.insert(0, "S.No", range(1, len(df) + 1))
+                report.set_table_dataframe(df)
+                report.build_table()
+            if (self.do_roaming or self.do_bandsteering) and self.per_client_graphs:
+                band_categories = ["2.4 GHz", "5 GHz", "6 GHz"]
+                band_key_to_index = {'2': 0, '5': 1, '6': 2}
+                for dev_name, df in self.individual_device_data.items():
+                    if df.empty:
+                        continue
+                    client_timestamps = pd.to_datetime(df['TIMESTAMP']).dt.strftime("%d/%m %I:%M:%S %p").tolist()
+                    client_channel = df['Channel'].values.tolist()
+                    client_bssid = df['BSSID'].values.tolist()
+                    client_rssi = pd.to_numeric(df['RSSI'], errors='coerce').tolist()
+
+                    def band_index(bssid, channel, band_key_to_index=band_key_to_index):
+                        if self.do_roaming:
+                            band_key = self.bssid_to_band.get(str(bssid).strip().lower())
+                            digits = ''.join(ch for ch in (band_key or '') if ch.isdigit())
+                            if digits in band_key_to_index:
+                                return band_key_to_index[digits]
+                        try:
+                            return 0 if int(channel) <= 14 else 1
+                        except (TypeError, ValueError):
+                            return 0
+
+                    client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
+
+                    report.set_obj_html(
+                        _obj_title=f"Real Time Band - {dev_name}",
+                        _obj=f"The graph below illustrates the Wi-Fi band {dev_name} was connected to "
+                        f"throughout the test. The X-axis represents time, while the Y-axis "
+                        f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
                     report.build_objective()
-                    df = pd.DataFrame(self.robot_obj.charging_timestamps,
-                                      columns=["charge_dock_arrival_timestamp", "charging_completion_timestamp"])
-                    df.insert(0, "S.No", range(1, len(df) + 1))
-                    report.set_table_dataframe(df)
-                    report.build_table()
-                else:
-                    report.set_obj_html(_obj_title="Charging Timestamps",
-                                        _obj="Robot did not went to charge during this test")
+                    graph_png = lf_line_graph(
+                        _data_set=[client_band],
+                        _xaxis_name="Time",
+                        _yaxis_name="Band",
+                        _xaxis_categories=client_timestamps,
+                        _yaxis_categories=band_categories,
+                        _label=["Band"],
+                        _graph_image_name=f"line_graph_band_{dev_name}",
+                    ).build_line_graph()
+                    report.set_graph_image(graph_png)
+                    report.move_graph_image()
+                    report.build_graph()
+
+                    report.set_obj_html(
+                        _obj_title=f"Real Time WiFi Channel - {dev_name}",
+                        _obj=f"The graph below illustrates the Wi-Fi channel {dev_name} was connected to "
+                        f"throughout the test. The X-axis represents time, while the Y-axis "
+                        f"indicates the channel number.")
                     report.build_objective()
+                    graph_png = lf_line_graph(
+                        _data_set=[client_channel],
+                        _xaxis_name="Time",
+                        _yaxis_name="WiFi Channel",
+                        _xaxis_categories=client_timestamps,
+                        _label=["Channel"],
+                        _graph_image_name=f"line_graph_channel_{dev_name}",
+                    ).build_line_graph()
+                    report.set_graph_image(graph_png)
+                    report.move_graph_image()
+                    report.build_graph()
+
+                    report.set_obj_html(
+                        _obj_title=f"Real Time RSSI - {dev_name}",
+                        _obj=f"The graph below illustrates the received signal strength (RSSI) of "
+                        f"{dev_name} throughout the test, against a -75 dBm reference threshold. "
+                        f"The X-axis represents time, while the Y-axis indicates the signal "
+                        f"strength in dBm.")
+                    report.build_objective()
+                    graph_png = lf_line_graph(
+                        _data_set=[client_rssi, [-75] * len(client_rssi)],
+                        _xaxis_name="Time",
+                        _yaxis_name="RSSI (dBm)",
+                        _xaxis_categories=client_timestamps,
+                        _label=["RSSI", "-75 dBm threshold"],
+                        _dashed=[False, True],
+                        _graph_image_name=f"line_graph_rssi_{dev_name}",
+                    ).build_line_graph()
+                    report.set_graph_image(graph_png)
+                    report.move_graph_image()
+                    report.build_graph()
+
             if iot_summary:
                 self.build_iot_report_section(report, iot_summary)
 
@@ -2532,12 +2575,23 @@ class HttpDownload(Realm):
                 "DUT Model": test_setup_info.get("AP Name"),
                 "SSID": test_setup_info.get("SSID") or ", ".join(connected_ssids),
                 "Security": test_setup_info.get("Security"),
-                "No of Devices": test_setup_info.get("No of Devices", len(client_labels)),
             }
+            if self.robot_test:
+                # Robot details used to only show in a top-of-report card that continuous runs no longer build;
+                # keep them visible here instead.
+                config_items["Robot IP"] = test_setup_info.get("Robot IP")
+                config_items["Coordinates"] = test_setup_info.get("Coordinates")
+                if self.is_continuous_run:
+                    config_items["No of Cycles"] = test_setup_info.get("No of Cycles")
+                else:
+                    config_items["Rotation"] = test_setup_info.get("Rotation")
             config_items = {label: value for label, value in config_items.items() if value}
             config_items.update(file_info)
             config_items["Traffic Direction"] = "Download"
-            config_items["Traffic Duration (hh:mm:ss)"] = formatted_duration
+            # Continuous runs (bandsteering/roaming) don't run for a fixed duration - args.duration there is just a
+            # placeholder driving the per-tick monitor loop, not the real test length (see No of Cycles/Cycle Summary).
+            if not self.is_continuous_run:
+                config_items["Traffic Duration (hh:mm:ss)"] = formatted_duration
             report.build_info_card(
                 title="Test Configuration",
                 items=[{"label": label, "value": str(value)} for label, value in config_items.items()])
@@ -2780,27 +2834,22 @@ class HttpDownload(Realm):
             report.build_table()
         if iot_summary:
             self.build_iot_report_section(report, iot_summary)
-        # To add charging timestamps of robot in report for a continuous robot run
-        if self.is_continuous_run:
-            if len(self.robot_obj.charging_timestamps) != 0:
-                report.set_obj_html(_obj_title="Charging Timestamps",
-                                    _obj="")
-                report.build_objective()
-                df = pd.DataFrame(
-                    self.robot_obj.charging_timestamps,
-                    columns=[
-                        "charge_dock_arrival_timestamp",
-                        "charging_completion_timestamp"
-                    ]
-                )
-                # Add S.No column
-                df.insert(0, "S.No", range(1, len(df) + 1))
-                report.set_table_dataframe(df)
-                report.build_table()
-            else:
-                report.set_obj_html(_obj_title="Charging Timestamps",
-                                    _obj="Robot did not went to charge during this test")
-                report.build_objective()
+        # To add charging timestamps of robot in report for a continuous robot run - only when the robot actually charged
+        if self.is_continuous_run and len(self.robot_obj.charging_timestamps) != 0:
+            report.set_obj_html(_obj_title="Charging Timestamps",
+                                _obj="")
+            report.build_objective()
+            df = pd.DataFrame(
+                self.robot_obj.charging_timestamps,
+                columns=[
+                    "charge_dock_arrival_timestamp",
+                    "charging_completion_timestamp"
+                ]
+            )
+            # Add S.No column
+            df.insert(0, "S.No", range(1, len(df) + 1))
+            report.set_table_dataframe(df)
+            report.build_table()
         if self.device_issue_log:
             issues_df = pd.DataFrame(self.device_issue_log)
             issues_df.to_csv(os.path.join(report_path_date_time, "clients_issue.csv"), index=False)
@@ -3208,7 +3257,7 @@ class HttpDownload(Realm):
                 report.set_custom_html('<hr>')
                 report.build_custom()
 
-    def perform_robo(self):
+    def perform_robo(self, args):
         """
         Controls robot movement through a list of coordinates.
         At each coordinate, optionally performs rotations and runs the test.
@@ -3238,6 +3287,11 @@ class HttpDownload(Realm):
                 return
             self.robot_obj.do_bandsteering = True
             self.start()
+            if args.client_type == 'Real' and self.background_ping is None:
+                self.background_ping = lf_interop_ping.Ping(host=args.mgr, port=args.mgr_port, target=args.bg_ping_target or args.upstream_port,
+                                                            interval=args.bg_ping_interval, sta_list=[], real=True, virtual=False, duration=0)
+                if not self.background_ping.start_background_ping(self.port_list):
+                    self.background_ping = None
             curr_cycle = 1
             cycle_start_time = datetime.now()
             cycle_just_closed = False
@@ -3297,6 +3351,11 @@ class HttpDownload(Realm):
             # If robot reached the coordinate
             if robo_moved:
                 self.current_coordinate = self.coordinate_list[coordinate]
+                if args.client_type == 'Real' and self.background_ping is None:
+                    self.background_ping = lf_interop_ping.Ping(host=args.mgr, port=args.mgr_port, target=args.bg_ping_target or args.upstream_port,
+                                                                interval=args.bg_ping_interval, sta_list=[], real=True, virtual=False, duration=0)
+                    if not self.background_ping.start_background_ping(self.port_list):
+                        self.background_ping = None
                 # if no rotation mode
                 if not self.rotation_enabled:
                     # Start the test
@@ -3617,6 +3676,20 @@ def main():
     --robot_ip 192.168.204.144 --coordinate root,node1,node2 --robot_test --do_roaming --cycles 2 --per_client_graphs
     --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"},"node2":{"2g":"94:A6:7E:74:26:31"}}'
 
+    EXAMPLE-11:
+    Command Line Interface to run download scenario with roaming using robo, embedding robot markers on a floor-plan image via --robo_coordinates_json
+    python3 -u lf_webpage.py --fiveg_passwd "sharedsecret" --file_size 5MB --mgr 192.168.207.75 --duration 1M --client_type Real --bands 5G
+    --upstream_port 1.eth1 --sixg_radio wiphy1 --result_dir /home/lanforge/local/interop-webGUI/results/http_tes23 --dowebgui True
+    --web_ui_device_list 1.65 --test_name http_tes23 --robot_test --coordinate 1,2,3 --robot_ip 192.168.204.74 --do_roaming --cycles 1
+    --bssids '{"root":{"2g":"8C:90:2D:26:15:66","5g":"8C:90:2D:26:15:67"},"node1":{"2g":"8C:90:2D:26:16:26","5g":"8C:90:2D:26:16:27"}}'
+    --duration_to_skip 60 --per_client_graphs
+    --robo_coordinates_json '{"floors": {"f1": {"real_devices": {}, "robo_coordinates": {
+    "1": {"x": 1156.73, "y": 277.04, "os_type": null, "device_selected": "true"},
+    "2": {"x": 1302.60, "y": 490.09, "os_type": null, "device_selected": "true"},
+    "3": {"x": 813.66, "y": 417.96, "os_type": null, "device_selected": "true"}},
+    "ap": {}, "lanforge": {}, "image_details": {"bg_img": "floor_plan_small_cs.png", "width": 1720, "height": 1030}}},
+    "background_image_details": {"bg_img": "floor_plan_small_cs.png", "width": 1720, "height": 1030}}'
+
     Verified CLI:
     python3 lf_webpage.py --ap_name "Netgear1234" --mgr 192.168.200.38 --fiveg_ssid NETGEAR_5G --fiveg_security wpa2
     --fiveg_passwd Password@123 --fiveg_radio 1.1.wiphy1 --upstream_port 1.1.eth2 --duration 1m --bands 5G
@@ -3813,6 +3886,9 @@ def main():
     optional.add_argument('--bssids', type=str, default='', help='Comma separated list of BSSIDs to be used for the test. '
                                                                  'With --do_roaming, a JSON string of {node: {band: bssid}} instead - see --do_roaming help')
     optional.add_argument("--duration_to_skip", type=int, help='Specify the maximum time in seconds to skip a point if there is an obstacle', default=60)
+    optional.add_argument('--robo_coordinates_json', default=None,
+                          help='Path to a JSON file (or an inline JSON string) with floor/robot-coordinate data, used to draw robot '
+                               'markers on the floor-plan image in the report. Only used when --do_bandsteering or --do_roaming is also set.')
 
     help_summary = '''\
 lf_webpage.py will verify that N clients are connected on a specified band and can download
@@ -3863,6 +3939,8 @@ times the file is downloaded.
                              "when --do_roaming is set: %s", e)
                 exit(1)
         args.bssids = ""
+
+    robo_coordinates_json = FloorPlanMarkers.parse_json(args.robo_coordinates_json)
 
     # Continuous robot run lasts until the robot finishes its laps, so --duration is optional there (default 1m)
     if not args.duration and (args.do_bandsteering or args.do_roaming or (args.robot_test and args.measurement_mode == "continuous")):
@@ -3986,6 +4064,7 @@ times the file is downloaded.
                             roaming_bssids=roaming_bssids,
                             duration_to_skip=args.duration_to_skip,
                             measurement_mode=args.measurement_mode,
+                            robo_coordinates_json=robo_coordinates_json,
                             per_client_graphs=args.per_client_graphs
                             )
         if args.client_type == "Real":
@@ -4045,7 +4124,7 @@ times the file is downloaded.
             http.monitor_cx()
             logger.info(f'Test started on the devices : {http.port_list}')
             # the ping and the wifi analysis cover every band of the test, so they are only started once
-            if background_ping_requested:
+            if background_ping_requested and not args.robot_test:
                 background_ping_requested = False
                 background_ping = lf_interop_ping.Ping(host=args.mgr, port=args.mgr_port, target=args.bg_ping_target or args.upstream_port,
                                                        interval=args.bg_ping_interval, sta_list=[], real=True, virtual=False, duration=0)
@@ -4074,7 +4153,7 @@ times the file is downloaded.
 
         if args.robot_test:
             # To perform robot test
-            http.perform_robo()
+            http.perform_robo(args)
             # The robot could not reach any coordinate, so nothing was measured and there is no report to build
             if not hasattr(http, 'data'):
                 logger.error("No data was collected because the robot could not reach any coordinate; ending the test.")
@@ -4362,9 +4441,8 @@ times the file is downloaded.
         df1 = pd.DataFrame(http.data_for_webui)
         df1.to_csv('{}/http_datavalues.csv'.format(http.result_dir), index=False)
 
-    if background_ping:
-        background_ping.stop_background_ping()
-        http.background_ping = background_ping
+    if http.background_ping:
+        http.background_ping.stop_background_ping()
     if wifi_analysis_obj:
         if wifi_analysis_obj._monitor_file_name:
             http.wifi_analysis_log = os.path.join("Wifi_Messages", wifi_analysis_obj._monitor_file_name)
@@ -4383,8 +4461,8 @@ times the file is downloaded.
                          dut_sw_version=args.dut_sw_version, dut_model_num=args.dut_model_num,
                          dut_serial_num=args.dut_serial_num, test_id=args.test_id,
                          test_input_infor=test_input_infor, csv_outfile=args.csv_outfile, iot_summary=iot_summary)
-    if background_ping:
-        background_ping.cleanup()
+    if http.background_ping:
+        http.background_ping.cleanup()
     http.postcleanup()
     # FOR WEBGUI, filling csv at the end to get the last terminal logs
     if args.dowebgui:
