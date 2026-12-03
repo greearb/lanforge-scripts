@@ -2485,10 +2485,31 @@ class FtpTest(LFCliBase):
             config_items["AP Name"] = test_setup_info["AP Name"]
         elif self.ap_name and self.ap_name != "None":
             config_items["AP Name"] = self.ap_name
-        if "SSID" in test_setup_info and test_setup_info["SSID"]:
-            config_items["SSID"] = test_setup_info["SSID"]
-        elif self.ssid and self.ssid != "None":
-            config_items["SSID"] = self.ssid
+        # DUT SSID: the SSID(s) the clients were actually connected to, as reported by the port manager
+        # (self.ssid_list, filled from /ports/all/); falls back to the configured SSID if none was reported.
+        # Values may themselves be comma-separated (e.g. "Testing_wpa2," or ",Testing_wpa2"), so every value is
+        # split on commas and empty/placeholder parts are dropped: one SSID is shown without any comma.
+        # Placeholders include "<unknown ssid>" (reported for a port with no SSID, e.g. a wired or disconnected
+        # client); left in, the browser treats it as an HTML tag and only ", Testing_wpa2" is visible.
+
+        def extract_unique_ssids(values):
+            """Split comma-separated SSID values, strip whitespace, drop empty/placeholder entries, and return unique SSIDs."""
+            ssids = []
+            for value in values:
+                for part in str(value).split(","):
+                    part = part.strip()
+                    is_placeholder = part.lower() in ("-", "na", "none", "[blank]") or (part.startswith("<") and part.endswith(">"))
+                    if part and not is_placeholder and part not in ssids:
+                        ssids.append(part)
+            return ssids
+
+        dut_ssids = extract_unique_ssids(self.ssid_list or [])
+        if not dut_ssids:
+            dut_ssids = extract_unique_ssids([test_setup_info.get("SSID") or ""])
+        if not dut_ssids:
+            dut_ssids = extract_unique_ssids([self.ssid or ""])
+        if dut_ssids:
+            config_items["DUT SSID"] = ", ".join(dut_ssids)
         if "Security" in test_setup_info and test_setup_info["Security"]:
             config_items["Security"] = test_setup_info["Security"]
         elif self.security and self.security != "None":
@@ -2799,61 +2820,6 @@ class FtpTest(LFCliBase):
         except Exception as e:
             logger.warning("Wifi connectivity analysis could not be added to the report: %s", e)
 
-    def add_background_ping_stats_to_report(self, report, client_names, rssi_vals):
-        """Adds the table with the ping statistics (one row per Wi-Fi client) collected by the background ping.
-        A client the background ping has no row for shows "-" instead of made-up numbers."""
-        background_ping = getattr(self, 'background_ping', None)
-        if not background_ping or not background_ping.bg_stats:
-            return
-        try:
-            report.set_obj_html(
-                _obj_title="",
-                _obj="The table below summarizes the ping statistics collected for all wireless clients during the test.")
-            report.build_objective()
-
-            bg_stats = background_ping.bg_stats
-            pkts_sent_list = []
-            pkts_recv_list = []
-            pkts_loss_pct_list = []
-            avg_rtt_list = []
-
-            for idx, client in enumerate(client_names):
-                row = None
-                client_str = str(client)
-                port_str = self.input_devices_list[idx] if idx < len(self.input_devices_list) else ""
-                if port_str in bg_stats:
-                    row = bg_stats[port_str]
-                else:
-                    for v in bg_stats.values():
-                        if v.get('name') == client_str or v.get('device') == port_str or (client_str and client_str in str(v.get('name'))):
-                            row = v
-                            break
-                if row:
-                    pkts_sent_list.append(row.get('sent', '-'))
-                    pkts_recv_list.append(row.get('recv', '-'))
-                    pkts_loss_pct_list.append(row.get('loss_percent', '-'))
-                    avg_rtt_list.append(row.get('avg_rtt', '-'))
-                else:
-                    pkts_sent_list.append('-')
-                    pkts_recv_list.append('-')
-                    pkts_loss_pct_list.append('-')
-                    avg_rtt_list.append('-')
-
-            ping_df = pd.DataFrame({
-                "Wireless Client": client_names,
-                "MAC": self.mac_id_list,
-                "RSSI": rssi_vals,
-                "Channel": self.channel_list,
-                "Packets Sent": pkts_sent_list,
-                "Packets Received": pkts_recv_list,
-                "Packet Loss %": pkts_loss_pct_list,
-                "AVG RTT (ms)": avg_rtt_list
-            })
-            report.set_table_dataframe(ping_df)
-            report.build_table()
-        except Exception as error:
-            logger.warning("Background ping statistics could not be added to the report: %s", error)
-
     # Score band -> (label, color): Excellent 90-100, Good 80-89, Average 70-79, Poor <70.
     SCORE_RATING_BANDS = [(90, "Excellent", "#1e7e34"), (80, "Good", "#28a745"),
                           (70, "Average", "#f1c40f"), (0, "Poor", "#e74c3c")]
@@ -2883,10 +2849,11 @@ class FtpTest(LFCliBase):
             dl_s = round((dl_val / max_dl * 5.0), 2) if max_dl > 0 and dl_val > 0 else 0.0
             # Reliability Score (0-5, 10% weight)
             rel_s = max(0.0, min(5.0, round(5.0 - (err_val * 0.1), 1))) if dl_val > 0 else 5.0
-            # Time Stability Score (0-5, 20% weight) based on deviation from average time
+            # Average Download Time Stability (0-5, 20% weight): a client at or faster than the group
+            # average download time gets 5; a slower one gets (group average / client average) * 5.
+            # The group average is taken over the clients that completed at least one download.
             if dl_val > 0 and mean_time > 0:
-                dev = abs(t_val - mean_time) / mean_time
-                time_s = max(1.0, min(5.0, round(5.0 - (dev * 2.5), 1)))
+                time_s = 5.0 if t_val <= mean_time else round((mean_time / t_val) * 5.0, 2)
             else:
                 time_s = 0.0
 
@@ -2902,14 +2869,13 @@ class FtpTest(LFCliBase):
 
         return dl_scores, time_scores, rel_scores, final_pcts, ratings
 
-    def build_test_summary(self, platforms, url_data, overall_rating, direction="Download"):
+    def build_test_summary(self, platforms, url_data, direction="Download"):
         """Builds the QA-format "Test Summary" bullets for the FTP report. The wording follows the
         template agreed with the QA team; every number/phrase is derived from this test's own results.
 
         Args:
             platforms: platform name ("Android"/"Windows"/"Linux"/"Mac") per client, aligned with url_data.
             url_data: successful transfer count per client.
-            overall_rating: "Excellent"/"Good"/"Average"/"Poor" (same as the Overall Test Verdict card).
             direction: "Download" or "Upload".
 
         Returns:
@@ -2922,7 +2888,7 @@ class FtpTest(LFCliBase):
             return summary
 
         action = (direction or "Download").lower()
-        action_pl = action + "s"
+        action_plural = action + "s"
 
         def plural(n, word):
             return "{} {}{}".format(n, word, "" if n == 1 else "s")
@@ -2945,23 +2911,37 @@ class FtpTest(LFCliBase):
         completed = sum(1 for c in counts if c > 0)
         failed = total - completed
         if completed == total:
-            summary.append("All {} completed FTP {}.".format(plural(total, "client"), action_pl))
+            client_label = "The client" if total == 1 else "Both clients" if total == 2 else "All {} clients".format(total)
+            summary.append("{} completed FTP {}.".format(client_label, action_plural))
         elif completed == 0:
-            summary.append("None of the {} recorded any successful FTP {}.".format(
-                plural(total, "client"), action_pl))
+            if total == 1:
+                summary.append("The client did not record any successful FTP {}.".format(action_plural))
+            else:
+                client_label = "Neither client" if total == 2 else "None of the {} clients".format(total)
+                summary.append("{} recorded any successful FTP {}.".format(client_label, action_plural))
         else:
             summary.append("{} completed FTP {}, while {} recorded no successful {}.".format(
-                plural(completed, "client"), action_pl, plural(failed, "client"), action_pl))
+                plural(completed, "client"), action_plural, plural(failed, "client"), action_plural))
 
         # 3. Spread of results across clients (range is over clients that had successful transfers).
+        #    A "from X to Y" range is only shown when X and Y differ; a single successful client or
+        #    clients with identical counts are described in words instead of a range like "5 to 5".
         successful = [c for c in counts if c > 0]
-        if successful and total > 1:
+        if successful and total == 1:
+            summary.append("The single client recorded {}.".format(plural(successful[0], "successful " + action)))
+        elif len(successful) == 1:
+            summary.append("Successful FTP {} came from a single client, which recorded {}.".format(
+                action_plural, plural(successful[0], "successful " + action)))
+        elif successful:
             low, high = min(successful), max(successful)
             mean = sum(counts) / float(total)
             cv = (sum((c - mean) ** 2 for c in counts) / total) ** 0.5 / mean if mean else 0.0
             if low == high and failed == 0:
-                summary.append("FTP performance was uniform across clients, with each client recording {} successful {}.".format(
-                    low, action_pl))
+                summary.append("FTP performance was uniform across clients, with each of the {} recording {}.".format(
+                    plural(total, "client"), plural(low, "successful " + action)))
+            elif low == high:
+                summary.append("{} out of {} completed FTP {}, each recording {}.".format(
+                    len(successful), plural(total, "client"), action_plural, plural(low, "successful " + action)))
             else:
                 if cv >= 0.5:
                     variation = "varied significantly"
@@ -2970,31 +2950,83 @@ class FtpTest(LFCliBase):
                 else:
                     variation = "was fairly consistent"
                 summary.append("FTP performance {} across clients, with successful {} ranging from {} to {} per client.".format(
-                    variation, action_pl, low, high))
+                    variation, action_plural, low, high))
 
-        # 4. Top performers (and their platform).
-        ranked = sorted(range(total), key=lambda i: counts[i], reverse=True)
-        top = [i for i in ranked[:2] if counts[i] > 0]
+        # 4. OS-wise comparison, using each OS's best individual client (not the OS's combined total).
+        #    Several OSes -> the OS whose best client has the most successful transfers, and the next OS.
+        #    One OS       -> only that OS, with the highest count recorded by a single client.
+        #    Single client -> that client's OS and count (or that it recorded none).
+        os_best = {}
+        os_clients = {}
+        for i, c in enumerate(counts):
+            os_type = platforms[i] if i < len(platforms) and platforms[i] else "Unknown"
+            os_best[os_type] = max(os_best.get(os_type, 0), c)
+            os_clients[os_type] = os_clients.get(os_type, 0) + 1
+        # How many clients of each OS share that OS's best count (e.g. Windows 8, 8 -> 2).
+        os_best_n = {p: sum(1 for i, c in enumerate(counts)
+                            if c == os_best[p] and (platforms[i] if i < len(platforms) and platforms[i] else "Unknown") == p)
+                     for p in os_best}
+        number_words = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten"}
 
-        def platform_of(i):
-            return platforms[i] if i < len(platforms) else ""
+        def format_os_name(os_type):
+            """Return a human-readable OS name, mapping 'Unknown' to 'unknown-OS'."""
+            return "unknown-OS" if os_type == "Unknown" else os_type
 
-        if len(top) == 1:
-            plat = platform_of(top[0])
-            who = ("An Android client" if plat == "Android" else "A {} client".format(plat)) if plat else "One client"
-            summary.append("{} recorded the highest {} activity, with {} successful {}.".format(
-                who, action, counts[top[0]], action_pl))
-        elif len(top) == 2:
-            p1, p2 = platform_of(top[0]), platform_of(top[1])
-            if p1 and p1 == p2:
-                who = "Two {} clients".format(p1)
-            elif p1 and p2:
-                who = "{} {} client and {} {} client".format(
-                    "An" if p1 == "Android" else "A", p1, "an" if p2 == "Android" else "a", p2)
+        def format_os_client_label(os_type, capital=False):
+            """Format the client-count phrase for an OS (e.g. 'a Windows client', 'both Windows clients')."""
+            name, n_best, n_all = format_os_name(os_type), os_best_n[os_type], os_clients[os_type]
+            if n_all == 1:
+                label = "the {} client".format(name)
+            elif n_best == 1:
+                label = "{} {} client".format("an" if name[0].lower() in "aeiou" else "a", name)
+            elif n_best == n_all:
+                label = "both {} clients".format(name) if n_all == 2 else "all {} {} clients".format(n_all, name)
             else:
-                who = "Two clients"
-            summary.append("{} recorded the highest {} activity, with {} and {} successful {}.".format(
-                who, action, counts[top[0]], counts[top[1]], action_pl))
+                label = "{} {} clients".format(number_words.get(n_best, n_best), name)
+            return label[0].upper() + label[1:] if capital else label
+
+        def format_os_transfer_detail(os_type):
+            """Format the best transfer count for an OS, appending 'each' when multiple clients tied."""
+            return plural(os_best[os_type], action) + (" each" if os_best_n[os_type] > 1 else "")
+
+        if total == 1:
+            os_type = next(iter(os_best))
+            client_label = "the client" if os_type == "Unknown" else "the {} client".format(os_type)
+            if successful:
+                summary.append("As the only client in the test, {} recorded the highest number of successful {} "
+                               "({}).".format(client_label, action_plural, plural(os_best[os_type], action)))
+            else:
+                summary.append("No OS-wise comparison is available, as {} was the only client in the test and recorded "
+                               "no successful {}.".format(client_label, action_plural))
+        elif successful and len(os_best) == 1:
+            os_type = next(iter(os_best))
+            if os_type == "Unknown":
+                summary.append("The highest number of successful {} recorded by a single client was {}.".format(
+                    action_plural, os_best[os_type]))
+            else:
+                summary.append("All clients ran on {}, and the highest number of successful {} recorded by "
+                               "a single {} client was {}.".format(os_type, action_plural, os_type, os_best[os_type]))
+        elif successful and len(os_best) > 1:
+            ranked_os = sorted(os_best, key=lambda p: os_best[p], reverse=True)
+            ranked_os = [p for p in ranked_os if os_best[p] > 0]
+            first = ranked_os[0]
+            if len(ranked_os) == 1 and os_clients[first] == 1:
+                summary.append("Only {} recorded successful FTP {} ({}).".format(
+                    format_os_client_label(first), action_plural, format_os_transfer_detail(first)))
+            elif len(ranked_os) == 1:
+                summary.append("Only {} clients recorded successful FTP {}, and the highest number recorded by "
+                               "a single {} client was {}.".format(
+                                   format_os_name(first), action_plural, format_os_name(first), os_best[first]))
+            else:
+                second = ranked_os[1]
+                if os_best[first] == os_best[second]:
+                    summary.append("{} and {} recorded the same, highest number of successful {}: {} each.".format(
+                        format_os_client_label(first, capital=True), format_os_client_label(second), action_plural,
+                        plural(os_best[first], action)))
+                else:
+                    summary.append("{} recorded the highest number of successful {} ({}), followed by {} ({}).".format(
+                        format_os_client_label(first, capital=True), action_plural, format_os_transfer_detail(first),
+                        format_os_client_label(second), format_os_transfer_detail(second)))
 
         # 5. Connectivity stability (wifi analysis) and packet loss (background ping).
         conn_text = None
@@ -3038,25 +3070,15 @@ class FtpTest(LFCliBase):
         elif loss_text:
             summary.append("Clients experienced {} during the test.".format(loss_text))
 
-        # 6. Overall verdict, tied to the same rating shown in the Overall Test Verdict card.
-        descriptor = {
-            "Excellent": "consistent and strong",
-            "Good": "generally good",
-            "Average": "moderate",
-            "Poor": "inconsistent",
-        }.get(overall_rating, "")
-        summary.append("Overall, the test demonstrated {}FTP performance across clients, resulting in an overall {} rating "
-                       "based on the defined FTP scoring criteria.".format(
-                           descriptor + " " if descriptor else "", overall_rating))
-
+        # The overall rating is not repeated here: the Overall Test Verdict card already shows it.
         return summary
 
-    def add_test_summary_to_report(self, report, platforms, url_data, overall_rating, direction="Download"):
+    def add_test_summary_to_report(self, report, platforms, url_data, direction="Download"):
         """Appends the "Key Findings" card (see build_test_summary()) to the report as a bulleted list.
         Safe to call unconditionally.
         """
         try:
-            summary = self.build_test_summary(platforms, url_data, overall_rating, direction)
+            summary = self.build_test_summary(platforms, url_data, direction)
             if not summary:
                 return
             items = "".join("<li style='font-size:14px; color:var(--ink); line-height:1.5;'>{}</li>".format(point)
@@ -3347,7 +3369,6 @@ class FtpTest(LFCliBase):
                     self.report,
                     platforms=device_type,
                     url_data=self.url_data,
-                    overall_rating=overall_rating_label,
                     direction="Download")
 
             # Page 1: Test Results -> File Download Count per Wi-Fi Client
@@ -3501,19 +3522,27 @@ class FtpTest(LFCliBase):
                             self.report.set_table_dataframe(dataframe1)
                             self.report.build_table()
                 else:
+                    # OS of each row, taken from the same "<eid> <OS> <name>" entries as the Clients column
+                    # (device_type above is built from real_client_list and may not line up row for row).
+                    os_names = {"android": "Android", "Win": "Windows", "Lin": "Linux", "Mac": "Mac"}
+                    row_device_types = [next((os_names[k] for k in os_names if k in entry.split(" ")), "-")
+                                        for entry in client_list]
+                    # uc_avg is in milliseconds; the report shows seconds
+                    avg_download_sec = [round(float(ms) / 1000, 2) for ms in self.uc_avg]
                     dataframe = {
                         "Clients": client_names,
+                        "Device Type": row_device_types,
                         "MAC": self.mac_id_list,
                         "RSSI": rssi_vals,
                         "Channel": self.channel_list,
-                        "No of times File downloaded": self.url_data,
-                        "Time Taken to Download file (ms)": self.uc_avg,
+                        "File Downloads": self.url_data,
+                        "Average Download Time (sec)": avg_download_sec,
                         "Bytes-rd (Mega Bytes)": self.bytes_rd,
                         "RX RATE (Mbps)": self.rx_rate,
                         "Failed Urls": self.total_err,
-                        "Download Score (0–5)": dl_scores,
-                        "Time Stability Score (0–5)": time_scores,
-                        "Reliability Score (0–5)": rel_scores,
+                        "Download Completion Ratio": dl_scores,
+                        "Average Download Time Stability": time_scores,
+                        "Transfer Reliability (Failures)": rel_scores,
                         "Final Score (%)": final_pcts,
                         "Rating": ratings
                     }
