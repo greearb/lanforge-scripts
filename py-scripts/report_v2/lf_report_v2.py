@@ -664,7 +664,8 @@ class lf_report:
                 os.mkdir(self.path_date_time)
         except Exception as x:
             traceback.print_exception(Exception, x, x.__traceback__, chain=True)
-            self.path_date_time = os.path.join(self.current_path, self.date_time_directory)
+            # Fall back to py-scripts/ (like lf_report.py), not py-scripts/report_v2/.
+            self.path_date_time = os.path.join(os.path.dirname(self.current_path), self.date_time_directory)
             if not os.path.exists(self.path_date_time):
                 os.mkdir(self.path_date_time)
         logger.info("report path : {}".format(self.path_date_time))
