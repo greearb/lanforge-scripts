@@ -2060,7 +2060,14 @@ class HttpDownload(Realm):
                     ", ".join(failed)))
             else:
                 summary.append("All {} client{} completed HTTP downloads successfully.".format(total, "" if total == 1 else "s"))
-            if active:
+            if len(active) == 1:
+                succeeded = next(name for name, count in zip(client_names, downloads) if count > 0)
+                summary.append("{} was the only client with successful downloads, completing {} download{}.".format(
+                    succeeded, active[0], "" if active[0] == 1 else "s"))
+            elif active and min(active) == max(active):
+                summary.append("HTTP performance was consistent across clients, with each of the {} clients that downloaded successfully completing {} download{}.".format(
+                    len(active), active[0], "" if active[0] == 1 else "s"))
+            elif active:
                 summary.append("HTTP performance {} across clients, with successful downloads ranging from {} to {} per client.".format(
                     "varied significantly" if min(active) < 0.5 * max(active) else "was consistent", min(active), max(active)))
             if background_ping and background_ping.bg_stats:
@@ -2110,6 +2117,9 @@ class HttpDownload(Realm):
 
             report.set_table_title("Overall Tabular Results for all Wi-Fi Clients")
             report.build_table_title()
+            report.set_custom_html("<p align='left'>The table below lists the connection details and HTTP download results "
+                                   "recorded for each Wi-Fi client.</p>")
+            report.build_custom()
             if self.expected_passfail_value or self.device_csv_name:
                 test_input_list, pass_fail_list = self.get_pass_fail_list(downloads)
             dataframe = {
@@ -2160,11 +2170,13 @@ class HttpDownload(Realm):
             except (TypeError, ValueError):
                 formatted_duration = str(duration)
             file_info = {key: value for key, value in test_setup_info.items() if key.startswith("File")}
-            # Test Name comes first; AP Name, SSID and Security are only shown when they were given
+            # Test Name comes first; AP Name and Security are only shown when they were given.
+            # Without a given SSID, the SSIDs the clients were connected to are shown.
+            connected_ssids = sorted(set(self.ssid_list) - {"", "-"})
             config_items = {
                 "Test Name": test_setup_info.get("Test Name"),
                 "DUT Model": test_setup_info.get("AP Name"),
-                "SSID": test_setup_info.get("SSID"),
+                "SSID": test_setup_info.get("SSID") or ", ".join(connected_ssids),
                 "Security": test_setup_info.get("Security"),
                 "No of Devices": test_setup_info.get("No of Devices", len(client_labels)),
             }
@@ -3355,13 +3367,12 @@ def main():
                           dest='wifi_analysis',
                           action='store_true',
                           help='Analyze real-client wifi-msgs (connects/disconnects/scans/association rejections) for the '
-                               'duration of the test. Always enabled for real clients, accepted for consistency with the other interop tests')
+                               'duration of the test and include the results in the report')
     background_ping = parser.add_argument_group('Background ping')
     background_ping.add_argument('--enable_bg_ping', '--bg_ping',
                                  dest='enable_bg_ping',
                                  action='store_true',
-                                 help='Run a ping on the real clients in the background while the test runs and report its statistics at the end of the report. '
-                                      'Always enabled for real clients, accepted for consistency with the other interop tests')
+                                 help='Run a ping on the real clients in the background while the test runs and report its statistics at the end of the report')
     background_ping.add_argument('--bg_ping_target',
                                  type=str,
                                  default=None,
@@ -3497,8 +3508,9 @@ times the file is downloaded.
     avg_both = []
     port_list, device_list, macid_list = [], [], []
     background_ping = None
-    # real client reports always include the ping and wifi connectivity results
-    background_ping_requested = wifi_analysis_requested = args.client_type == 'Real'
+    # the ping and wifi connectivity results are only reported for real clients, when enabled from the cli
+    background_ping_requested = args.client_type == 'Real' and args.enable_bg_ping
+    wifi_analysis_requested = args.client_type == 'Real' and args.wifi_analysis
     wifi_analysis_obj = None
     for bands in args.bands:
         # For real devices while ensuring no blocker for Virtual devices
