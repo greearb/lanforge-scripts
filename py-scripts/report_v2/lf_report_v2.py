@@ -269,7 +269,8 @@ def export_pdf(source, destination, page_size='A4', orientation='Portrait', page
                         }
                         if (option.legend) option.legend.forEach(legend => { legend.selected = {}; });
                         if (option.yAxis) option.yAxis.forEach(axis => {
-                            if (axis.type === 'category') axis.axisLabel = Object.assign({}, axis.axisLabel,
+                            if (axis.type !== 'category') return;
+                            axis.axisLabel = Object.assign({}, axis.axisLabel,
                                 {formatter: null, overflow: 'break', width: 190});
                             // Charts that ask for it give the axis name its own room, left of the full labels.
                             if (axis.type === 'category' && axis.name && element.hasAttribute('data-fit-axis-name')) {
@@ -281,6 +282,24 @@ def export_pdf(source, destination, page_size='A4', orientation='Portrait', page
                                 axis.nameGap = labelWidth + 22;
                                 option.grid.forEach(grid => { grid.left = labelWidth + 44; grid.containLabel = false; });
                             }
+                            if (!axis.name || axis.nameLocation !== 'middle' || !axis.data ||
+                                element.hasAttribute('data-fit-axis-name')) return;
+                            // Full labels are printed in the PDF, so the axis title has to clear the widest one.
+                            const pen = document.createElement('canvas').getContext('2d');
+                            pen.font = (axis.axisLabel.fontWeight || 'normal') + ' ' + (axis.axisLabel.fontSize || 12) +
+                                'px ' + ((option.textStyle && option.textStyle.fontFamily) || 'sans-serif');
+                            // Long labels wrap, so measure the lines the chart library will actually draw.
+                            const widest = Math.max(0, ...axis.data.flatMap(value => {
+                                const label = new echarts.graphic.Text({style: {
+                                    text: String(value && value.value !== undefined ? value.value : value),
+                                    font: pen.font, width: axis.axisLabel.width, overflow: 'break'}});
+                                label.update();
+                                return label.childrenRef().map(line => pen.measureText(line.style.text || '').width);
+                            }));
+                            axis.nameGap = Math.ceil(widest) + 24;
+                            // Grids that don't size themselves around the labels need the room reserved.
+                            const grid = option.grid && option.grid[axis.gridIndex || 0];
+                            if (grid && !grid.containLabel) grid.left = Math.max(Number(grid.left) || 0, axis.nameGap + 24);
                         });
                         // Split category charts into readable page-sized panels.
                         const categoryAxis = option.yAxis && option.yAxis.find(axis => axis.type === 'category');
