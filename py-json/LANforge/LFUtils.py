@@ -1169,3 +1169,12 @@ def expand_endp_histogram(distribution_payload=None):
     return formatted_dict
 ###
 
+
+def wait_for_device_ssid(get_ssid, ssid, timeout_sec=60):
+    """Wait until get_ssid() returns ssid."""
+    for _ in range(timeout_sec):
+        if get_ssid() == ssid:
+            return True
+        sleep(1)
+    logger.error("device never connected to ssid")
+    sys.exit(1)
