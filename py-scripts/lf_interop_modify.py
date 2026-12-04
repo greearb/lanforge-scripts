@@ -22,6 +22,7 @@ if sys.version_info[0] != 3:
     print("This script requires Python3")
     exit()
 import os
+import time
 import importlib
 import argparse
 import pprint
@@ -40,6 +41,7 @@ Realm = realm.Realm
 
 lf_logger_config = importlib.import_module("py-scripts.lf_logger_config")
 logger = logging.getLogger(__name__)
+HEALTH_ROWS = 0
 
 LFUtils = importlib.import_module("py-json.LANforge.LFUtils")
 
@@ -323,6 +325,39 @@ class InteropCommands(Realm):
         print(return_dict)
         return return_dict
 
+    def wait_for_connection(self, ssid, timeout=30, attempts=[]):
+        # wait for the device to connect
+        for i in range(timeout / 5):
+            try:
+                state = self.get_device_state()
+                current_ssid = self.get_device_ssid()
+                attempts.append(state)
+                if (state == "COMPLETED" and current_ssid == ssid):
+                    print("device connected to %s after %d tries" % (ssid, i))
+                    return True
+            except:
+                pass
+            time.sleep(5)
+        # self.main_adb_post(cmd="shell svc wifi disable")
+        print("device did not connect")
+
+    def save_health_csv(self, ssid, path):
+        global HEALTH_ROWS
+        stats = self.get_wifi_health_monitor(ssid)
+        HEALTH_ROWS += 1
+        f = open(path, "a")
+        f.write("ssid,ConnectAttempt,ConnectFailure,AssocRej,AssocTimeout\n")
+        f.write("{},{},{},{},{}\n".format(ssid, stats["ConnectAttempt"], stats["ConnectFailure"],
+                                          stats["AssocRej"], stats["AssocTimeout"]))
+        failure_rate = int(stats["ConnectFailure"]) / int(stats["ConnectAttempt"])  # noqa
+        return failure_rate
+
+
+def duration_to_seconds(value):
+    if value.endswith("m"):
+        return int(value[:-1]) * 60
+    return int(value[:-1])
+
 
 # ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- #
 def main():
@@ -413,7 +448,7 @@ def main():
     parser.add_argument('--set_adb_user_name', action="store_true",
                         help='provided when want to configure adb_username')
 
-    parser.add_argument('--adb_username',  type=str, default='',
+    parser.add_argument('--adb_username', type=str, default='',
                         help='provide user name to adb devices')
 
     parser.add_argument('--list_ntwk', action="store_true",
@@ -427,6 +462,10 @@ def main():
 
     parser.add_argument('--help_summary', default=None, action="store_true",
                         help='Show summary of what this script does')
+    parser.add_argument('--wait_connect', action="store_true", help='wait for device')
+    parser.add_argument('--connect_timeout', type=str, default='30', help='timeout')
+    parser.add_argument('--health_csv', type=str, default='/home/lanforge/wifi_health.csv',
+                        help='health csv file')
 
     args = parser.parse_args()
 
@@ -478,6 +517,13 @@ Call commands/modifications to Interop Devices
                               forget_netwrk=args.forget_netwrk,
                               ntwk_id=args.ntwk_id)
     interop.run()
+
+    if args.wait_connect:
+        connected = interop.wait_for_connection(args.ssid, timeout=duration_to_seconds(args.connect_timeout))
+        if not connected:
+            exit(0)
+        rate = interop.save_health_csv(args.ssid, args.health_csv)
+        print("failure rate: " + str(rate * 100) + "%")
 
 
 if __name__ == "__main__":
