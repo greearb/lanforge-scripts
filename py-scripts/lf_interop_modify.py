@@ -462,7 +462,7 @@ def main():
 
     parser.add_argument('--help_summary', default=None, action="store_true",
                         help='Show summary of what this script does')
-    parser.add_argument('--wait_connect', action="store_true", help='wait for device')
+    parser.add_argument('--wait_connect', action="store_true", help='wait for the device')
     parser.add_argument('--connect_timeout', type=str, default='30', help='timeout')
     parser.add_argument('--health_csv', type=str, default='/home/lanforge/wifi_health.csv',
                         help='health csv file')
