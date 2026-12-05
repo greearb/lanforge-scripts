@@ -91,14 +91,20 @@ class lf_create_ap_auto_json():
                  _lf_ap_auto_use_combined_var=None,
                  _use_idx_entry_var_dict=None,
                  _upstream_port="1.1.eth2",
+                 _enable_mlo=False,
+                 _dut_network_indexes=None,
                  ):
+        self.dut_network_indexes = None if _dut_network_indexes is None else sorted(set(int(i) for i in _dut_network_indexes))
+        if self.dut_network_indexes is not None and (not self.dut_network_indexes or any(i < 0 or i > 7 for i in self.dut_network_indexes)):
+            raise ValueError('Enable at least one DUT network with an SSID index from 0 through 7.')
+        self.enable_mlo = bool(_enable_mlo)
         self.upstream_port = _upstream_port.strip()
         self.lf_radios = {"2g": _lf_radio_2g, "5g": _lf_radio_5g, "6g": _lf_radio_6g}
         self.combined = (_lf_ap_auto_use_combined_var is not None
                          and _lf_ap_auto_use_combined_var.get() == "Use")
         self.number_dut_indexes = int(_lf_ap_auto_number_dut_indexes_combobox.get())
-        if not 1 <= self.number_dut_indexes <= 4:
-            raise ValueError("Number DUT Indexes must be between 1 and 4.")
+        if not 1 <= self.number_dut_indexes <= 8:
+            raise ValueError("Number DUT Indexes must be between 1 and 8.")
         self.use_idx_entry_var_dict = _use_idx_entry_var_dict
         self.test_suite_band = ""
         self.use_radio_dict = _use_radio_dict
@@ -232,10 +238,14 @@ class lf_create_ap_auto_json():
                 if self.use_radio_var_dict[radio].get() == "Use" and selected[radio].get() == "Use"]
 
     def _dut_index(self, band):
-        match = re.fullmatch(r"Radio-([1-4])", self.lf_radios[band])
+        match = re.fullmatch(r"Radio-([1-8])", self.lf_radios[band])
         if match is None:
-            raise ValueError(f"Select a DUT radio (Radio-1 through Radio-4) for {band}.")
+            raise ValueError(f"Select a DUT radio (Radio-1 through Radio-8) for {band}.")
         index = int(match.group(1)) - 1
+        if self.dut_network_indexes is not None:
+            if index not in self.dut_network_indexes:
+                raise ValueError(f'{band}: enable the DUT network at SSID index {index} (Radio-{index + 1}).')
+            return index
         if index >= self.number_dut_indexes:
             raise ValueError(f"{band} uses Radio-{index + 1}; increase Number DUT Indexes or change its DUT radio.")
         if self.use_idx_entry_var_dict is not None:
@@ -268,7 +278,7 @@ class lf_create_ap_auto_json():
             dut_args = [" --lfmgr LF_MGR_IP --port LF_MGR_PORT --dut_name USE_DUT_NAME"]
             dut_args.extend(
                 f" --ssid 'ssid_idx={idx} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'"
-                for idx in range(self.number_dut_indexes))
+                for idx in (self.dut_network_indexes if self.dut_network_indexes is not None else range(self.number_dut_indexes)))
             dut_args.extend([
                 " --sw_version DUT_SW --hw_version DUT_HW --serial_num DUT_SERIAL --model_num DUT_MODEL",
                 " --dut_flag DHCPD-LAN",
@@ -304,6 +314,7 @@ class lf_create_ap_auto_json():
                                ("reset_duration_max", self.ap_auto_duration), ("loop_iter", "1"),
                                ("cx_psk_thresh", "500")):
                 args.append(f" --raw_line '{key}: {value}'")
+            args.append(f" --raw_line 'disable_mlo: {0 if self.enable_mlo else 1}'")
             args.extend([
                 " --test_rig TEST_RIG", " --set DUT_SET_NAME", " --verbosity 11",
                 f" --pull_report --local_lf_report_dir REPORT_PATH --test_tag {shlex.quote(name)}",

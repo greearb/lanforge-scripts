@@ -219,13 +219,18 @@ if left blank will default to 20000''')
 
         self.lf_dp_rvr_number_dut_indexes = tkinter.Label(self.lf_dp_rvr_frame, text="Number DUT Indexes")
         self.lf_dp_rvr_number_dut_indexes.grid(row=row, column=2)
-        self.lf_dp_rvr_number_dut_indexes_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["1", "2", "3", "4"])
+        self.lf_dp_rvr_number_dut_indexes_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["1", "2", "3", "4", "5", "6", "7", "8"])
         self.lf_dp_rvr_number_dut_indexes_combobox.current(2)
         self.lf_dp_rvr_number_dut_indexes_combobox.grid(row=row, column=3)
-        self.window_tooltip.bind(self.lf_dp_rvr_number_dut_indexes_combobox, '''Number of DUT indexes valid in the DUT json''')
+        self.window_tooltip.bind(self.lf_dp_rvr_number_dut_indexes_combobox, '''Legacy count: tests use the enabled standard, MLO and guest indexes in the DUT tab''')
 
         # row 11
         row += 1
+        self.enable_mlo_var = tkinter.BooleanVar(value=False)
+        self.enable_mlo_check = tkinter.Checkbutton(self.lf_dp_rvr_frame, text="Enable MLO", variable=self.enable_mlo_var)
+        self.enable_mlo_check.grid(row=row, column=2, sticky="w")
+        self.window_tooltip.bind(self.enable_mlo_check, "Enable multi-link operation: checked writes disable_mlo: 0; unchecked writes disable_mlo: 1.")
+
         self.lf_dp_rvr_use_qa_var = tkinter.StringVar(value="Use")
         self.lf_dp_rvr_use_qa_var_check = tkinter.Checkbutton(self.lf_dp_rvr_frame, text="lf_qa", variable=self.lf_dp_rvr_use_qa_var,
                                                               onvalue="Use", offvalue="Do Not Use")
@@ -315,7 +320,14 @@ lf_inspect will compare performance between two individual runs for Chamber View
 
         dictionary_length = len(self.radio_frame.radio_dict)
         logger.debug("radio_dict length = {length}".format(length=dictionary_length))
+        try:
+            dut_network_indexes = self.dut_tab.get_network_indexes(self.radio_frame)
+        except ValueError as error:
+            tkinter.messagebox.showerror(title="Invalid DUT network reference", message=str(error))
+            return
         dp_rvr_json = lf_create_dp_rvr_json.lf_create_dp_rvr_json(
+            _enable_mlo=self.enable_mlo_var.get(),
+            _dut_network_indexes=dut_network_indexes,
             _suite_type=self.dp_rvr_suite_type,
             _file_2g=self.lf_dp_rvr_2g_file_entry_var.get(),
             _file_5g=self.lf_dp_rvr_5g_file_entry_var.get(),

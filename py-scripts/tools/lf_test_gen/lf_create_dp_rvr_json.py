@@ -90,8 +90,14 @@ class lf_create_dp_rvr_json():
                  _lf_radio_2g,
                  _lf_radio_5g,
                  _lf_radio_6g,
-                 _lf_dp_rvr_number_dut_indexes_combobox
+                 _lf_dp_rvr_number_dut_indexes_combobox,
+                 _enable_mlo=False,
+                 _dut_network_indexes=None,
                  ):
+        self.dut_network_indexes = None if _dut_network_indexes is None else sorted(set(int(i) for i in _dut_network_indexes))
+        if self.dut_network_indexes is not None and (not self.dut_network_indexes or any(i < 0 or i > 7 for i in self.dut_network_indexes)):
+            raise ValueError('Enable at least one DUT network with an SSID index from 0 through 7.')
+        self.enable_mlo = bool(_enable_mlo)
         self.suite_type = _suite_type
         self.suite_band = ""
         self.lf_dp_rvr_use_qa_var = _lf_dp_rvr_use_qa_var
@@ -253,7 +259,7 @@ class lf_create_dp_rvr_json():
                 self.dir_file_2g = self.dir_2g + "/" + self.file_2g
             else:
                 self.dir_file_2g = self.file_2g
-            file_band_fd = open(self.dir_file_2g, 'w')
+            file_band_path = self.dir_file_2g
             self.use_radio_band_var_dict = self.use_radio_2g_var_dict
             self.suite_test_name_band_dict = self.suite_test_name_2g_dict
             band = self.test_suite_band.upper()
@@ -268,7 +274,7 @@ class lf_create_dp_rvr_json():
                 self.dir_file_5g = self.dir_5g + "/" + self.file_5g
             else:
                 self.dir_file_5g = self.file_5g
-            file_band_fd = open(self.dir_file_5g, 'w')
+            file_band_path = self.dir_file_5g
             self.use_radio_band_var_dict = self.use_radio_5g_var_dict
             self.suite_test_name_band_dict = self.suite_test_name_5g_dict
             band = self.test_suite_band.upper()
@@ -283,7 +289,7 @@ class lf_create_dp_rvr_json():
                 self.dir_file_6g = self.dir_6g + "/" + self.file_6g
             else:
                 self.dir_file_6g = self.file_6g
-            file_band_fd = open(self.dir_file_6g, 'w')
+            file_band_path = self.dir_file_6g
             self.use_radio_band_var_dict = self.use_radio_6g_var_dict
             self.suite_test_name_band_dict = self.suite_test_name_6g_dict
             band = self.test_suite_band.upper()
@@ -306,14 +312,14 @@ class lf_create_dp_rvr_json():
 
         lf_dp_rvr_number_dut_indexes = self.lf_dp_rvr_number_dut_indexes_combobox.get()
 
-        dut_indexes = ''
-        for index in range(0, int(lf_dp_rvr_number_dut_indexes)):
-            if index == 0:
-                dut_indexes += f"""" --ssid 'ssid_idx={index} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'",\n """
-            elif index == int(lf_dp_rvr_number_dut_indexes) - 1:
-                dut_indexes += f"""\t\t\t\t\t" --ssid 'ssid_idx={index} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'","""
-            else:
-                dut_indexes += f"""\t\t\t\t\t" --ssid 'ssid_idx={index} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'",\n """
+        indexes = self.dut_network_indexes if self.dut_network_indexes is not None else list(range(int(lf_dp_rvr_number_dut_indexes)))
+        selected_radio = dut_radio
+        match = re.fullmatch(r'Radio-([1-8])', selected_radio)
+        if match is None or int(match.group(1)) - 1 not in indexes:
+            raise ValueError(f'Select an enabled DUT SSID index for {self.test_suite_band} (Radio-N uses index N-1).')
+        dut_indexes = ',\n'.join(
+            f"\" --ssid 'ssid_idx={index} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'\""
+            for index in indexes) + ','
 
         self.dp_rvr_band_json = """
 {{
@@ -404,6 +410,7 @@ class lf_create_dp_rvr_json():
                     " {attenuator}",
                     " {attenuation}",
                     " --raw_line 'attenuator_mod: 0xf'  ",
+                    " --raw_line 'disable_mlo: {0 if self.enable_mlo else 1}'",
                     " --test_rig TEST_RIG ",
                     " --set DUT_SET_NAME",
                     " --verbosity 11",
@@ -446,8 +453,8 @@ class lf_create_dp_rvr_json():
 }
     """
 
-        file_band_fd.write(self.dp_rvr_band_json)
-        file_band_fd.close()
+        with open(file_band_path, "w", encoding="utf-8") as output:
+            output.write(self.dp_rvr_band_json)
 
 
 def main():

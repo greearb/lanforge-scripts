@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 import tkinter
-from tkinter import ttk
+from tkinter import ttk, messagebox
 import importlib
 
 lf_dut_json = importlib.import_module("lf_create_dut_json")
@@ -190,32 +190,34 @@ class lf_create_dut_tab():
 
         self.lf_radio_2g = tkinter.Label(self.lf_dut_frame, text='Radio 2g')
         self.lf_radio_2g.grid(row=self.lf_dut_last_row + 1, column=0)
-        self.lf_radio_2g_combobox = ttk.Combobox(self.lf_dut_frame, values=["<Custom>", "Radio-1", "Radio-2", "Radio-3", "Radio-4"])
+        self.lf_radio_2g_combobox = ttk.Combobox(self.lf_dut_frame, values=["<Custom>", "Radio-1", "Radio-2", "Radio-3", "Radio-4", "Radio-5", "Radio-6", "Radio-7", "Radio-8"])
         self.lf_radio_2g_combobox.current(1)
         self.lf_radio_2g_combobox.grid(row=self.lf_dut_last_row + 1, column=1)
         self.window_tooltip.bind(self.lf_radio_2g_combobox, '''Select the Radio to be used by 2g
-                           Note the syntax is Radio-X for chamberview tests''')
+                           Radio-N uses SSID index N-1. Defaults: MLO index 4 = Radio-5; guests indexes 5/6/7 = Radios 6/7/8.''')
 
         self.lf_radio_5g = tkinter.Label(self.lf_dut_frame, text='Radio 5g')
         self.lf_radio_5g.grid(row=self.lf_dut_last_row + 1, column=2)
-        self.lf_radio_5g_combobox = ttk.Combobox(self.lf_dut_frame, values=["<Custom>", "Radio-1", "Radio-2", "Radio-3", "Radio-4"])
+        self.lf_radio_5g_combobox = ttk.Combobox(self.lf_dut_frame, values=["<Custom>", "Radio-1", "Radio-2", "Radio-3", "Radio-4", "Radio-5", "Radio-6", "Radio-7", "Radio-8"])
         self.lf_radio_5g_combobox.current(2)
         self.lf_radio_5g_combobox.grid(row=self.lf_dut_last_row + 1, column=3)
         self.window_tooltip.bind(self.lf_radio_5g_combobox, '''Select the Radio to be used by 5g
-                           Note the syntax is Radio-X for chamberview tests''')
+                           Radio-N uses SSID index N-1. Defaults: MLO index 4 = Radio-5; guests indexes 5/6/7 = Radios 6/7/8.''')
 
         self.lf_radio_6g = tkinter.Label(self.lf_dut_frame, text='Radio 6g')
         self.lf_radio_6g.grid(row=self.lf_dut_last_row + 1, column=4)
-        self.lf_radio_6g_combobox = ttk.Combobox(self.lf_dut_frame, values=["<Custom>", "Radio-1", "Radio-2", "Radio-3", "Radio-4"])
+        self.lf_radio_6g_combobox = ttk.Combobox(self.lf_dut_frame, values=["<Custom>", "Radio-1", "Radio-2", "Radio-3", "Radio-4", "Radio-5", "Radio-6", "Radio-7", "Radio-8"])
         self.lf_radio_6g_combobox.current(3)
         self.lf_radio_6g_combobox.grid(row=self.lf_dut_last_row + 1, column=5)
         self.window_tooltip.bind(self.lf_radio_6g_combobox, '''Select the Radio to be used by 6g
-                           Note the syntax is Radio-X for chamberview tests''')
+                           Radio-N uses SSID index N-1. Defaults: MLO index 4 = Radio-5; guests indexes 5/6/7 = Radios 6/7/8.''')
 
         self.lf_dut_save = ttk.Button(self.lf_dut_frame, text='Create DUT Json', command=self.create_dut_json)
         self.lf_dut_save.grid(row=self.lf_dut_last_row + 2, column=0, sticky="news", padx=20, pady=10)
         dut_tool_tip_text = "Specify directory in 'json file' entry or will create \n In Current Working Directory: {}".format(self.current_working_directory)
         self.window_tooltip.bind(self.lf_dut_save, dut_tool_tip_text)
+
+        self.create_extra_network_sections()
 
         # Max Stations
         for widget in self.lf_dut_frame.winfo_children():
@@ -226,6 +228,82 @@ class lf_create_dut_tab():
         #  END Create DUT json
         #
         # ------------------------------------------------------------------------------------
+
+    def create_extra_network_sections(self):
+        self.mlo_network_vars = self.create_network_editor(
+            "DUT MLO wireless network", 1, mlo=True)
+        self.guest_network_vars = self.create_network_editor(
+            "DUT Guest wireless network", 2, mlo=False)
+
+    def create_network_editor(self, title, row, mlo):
+        frame = tkinter.LabelFrame(self.lf_dut_tab_frame, text=title)
+        frame.grid(row=row, column=0, sticky="news", padx=5, pady=5)
+        tkinter.Label(frame, text="MLO Network" if mlo else "Band").grid(row=0, column=0)
+        headers = ("Enable", "SSID", "Password", "BSSID", "Security", "Hide SSID")
+        for column, text in enumerate(headers, 1):
+            tkinter.Label(frame, text=text).grid(row=0, column=column)
+        tkinter.Label(frame, text="SSID Index").grid(row=0, column=8)
+        networks = {}
+        for r, band in enumerate(("mlo",) if mlo else ("2g", "5g", "6g"), 1):
+            variables = {'enabled': tkinter.BooleanVar(value=False),
+                         'hidden': tkinter.BooleanVar(value=False)}
+            tkinter.Label(frame, text="MLO" if mlo else band).grid(row=r, column=0)
+            for key, column in (('enabled', 1), ('hidden', 7)):
+                widget = tkinter.Checkbutton(frame, variable=variables[key])
+                widget.grid(row=r, column=column)
+                self.window_tooltip.bind(widget, "Enable this network in DUT JSON." if key == 'enabled' else "Record that the DUT hides this SSID.")
+            for column, (key, label) in enumerate((('SSID_USED', 'SSID'), ('SSID_PW_USED', 'Password'),
+                                                  ('BSSID_TO_USE', 'BSSID'), ('SECURITY_USED', 'Security')), 2):
+                variables[key] = tkinter.StringVar(value='wpa3' if key == 'SECURITY_USED' and mlo else 'wpa2' if key == 'SECURITY_USED' else '')
+                if key == 'SECURITY_USED':
+                    widget = ttk.Combobox(frame, textvariable=variables[key], values=['open', 'wpa2', 'wpa3', 'wpa3-transition'], width=16)
+                else:
+                    widget = tkinter.Entry(frame, textvariable=variables[key], width=18)
+                widget.grid(row=r, column=column)
+                self.window_tooltip.bind(widget, f"{label} for this {'MLO' if mlo else 'guest'} network. Enabled networks are exported at their selected SSID index for test lookup.")
+            default_index = 4 if mlo else {'2g': 5, '5g': 6, '6g': 7}[band]
+            variables['ssid_idx'] = tkinter.StringVar(value=str(default_index))
+            selector = ttk.Combobox(frame, textvariable=variables['ssid_idx'], values=list(range(8)), width=5, state='readonly')
+            selector.grid(row=r, column=8)
+            self.window_tooltip.bind(selector, "SSID index referenced by test JSON. Index N maps to DUT Radio-(N+1). Use a unique index for each enabled network.")
+            networks[band] = variables
+        if mlo:
+            variables['bands'] = {}
+            for column, band in enumerate(('2g', '5g', '6g'), 1):
+                variables['bands'][band] = tkinter.BooleanVar(value=True)
+                widget = tkinter.Checkbutton(frame, text=band, variable=variables['bands'][band])
+                widget.grid(row=2, column=column)
+                self.window_tooltip.bind(widget, f"Include {band} in the DUT MLO wireless network.")
+            return variables
+        return networks
+
+    def get_network_indexes(self, radio_frame=None):
+        indexes = [i for i, enabled in self.use_idx_entry_var_dict.items() if enabled.get() == 'Use']
+        networks = [self.mlo_network_vars] + list(self.guest_network_vars.values())
+        for network in networks:
+            if not network['enabled'].get():
+                continue
+            index = int(network['ssid_idx'].get())
+            if not 0 <= index <= 7 or index in indexes:
+                raise ValueError(f'SSID index {index} is already enabled or outside 0 through 7.')
+            indexes.append(index)
+        if not indexes:
+            raise ValueError('Enable at least one DUT wireless network.')
+        if radio_frame is not None:
+            for band in ('2g', '5g', '6g'):
+                selections = getattr(radio_frame, f'use_radio_{band}_var_dict')
+                active = any(radio_frame.use_radio_var_dict[i].get() == 'Use' and selected.get() == 'Use'
+                             for i, selected in selections.items())
+                if active:
+                    value = getattr(self, f'lf_radio_{band}_combobox').get()
+                    if value not in [f'Radio-{index + 1}' for index in indexes]:
+                        raise ValueError(f'{band}: select a DUT radio whose SSID index is enabled (Radio-N uses index N-1).')
+        return sorted(indexes)
+
+    @staticmethod
+    def network_settings(variables):
+        return {key: [band for band, selected in value.items() if selected.get()]
+                if key == 'bands' else value.get() for key, value in variables.items()}
 
     def create_dut_json(self):
 
@@ -251,10 +329,16 @@ class lf_create_dut_tab():
             _lf_idx_security_entry_var_dict=self.lf_idx_security_entry_var_dict,
             _dut_upstream_port=self.lf_dut_upstream_port_entry_var.get(),
             _dut_upstream_alias=self.lf_dut_upstream_alias_entry_var.get(),
+            _mlo_network=self.network_settings(self.mlo_network_vars),
+            _guest_networks={band: self.network_settings(values) for band, values in self.guest_network_vars.items()},
             _dut_database=self.lf_dut_db_entry_var.get()
         )
 
-        dut_json.create()
+        try:
+            dut_json.create()
+        except ValueError as error:
+            messagebox.showerror(title="Invalid DUT network", message=str(error))
+            return
         dut_dir = dut_json.get_dir()
         dut_file = dut_json.get_file()
         # tkinter.messagebox.showinfo(title="success", message= self.lf_dut_file_entry_var.get() + " created")

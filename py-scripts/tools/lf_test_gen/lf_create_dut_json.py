@@ -37,6 +37,7 @@ INCLUDE_IN_README: False
 """
 
 import argparse
+import json
 import logging
 import importlib
 import os
@@ -67,8 +68,12 @@ class lf_create_dut_json():
                  _lf_idx_security_entry_var_dict,
                  _dut_upstream_port,
                  _dut_upstream_alias,
-                 _dut_database
+                 _dut_database,
+                 _mlo_network=None,
+                 _guest_networks=None,
                  ):
+        self.mlo_network = _mlo_network
+        self.guest_networks = _guest_networks
         self.file = _file
         self.dut_name = _dut_name
         self.dut_hw = _dut_hw
@@ -98,57 +103,63 @@ class lf_create_dut_json():
     # Helper methods
 
     def create(self):
-        file_fd = open(self.file, 'w')
-        dut_json = """
-{{
-    "{file}":{{
-        "Notes":[
-            "This json file describes device under test run configuration used as input for --dut_json for lf_check.py"
-
-        ]
-    }},
-    "test_dut":{{
-        "DUT_SET_NAME": "DUT_NAME {dut_name}",
-        "USE_DUT_NAME": "{use_dut_name}",
-        "DUT_HW":"{dut_hw}",
-        "DUT_SW":"{dut_sw}",
-        "DUT_MODEL":"{dut_model}",
-        "DUT_SERIAL":"{dut_serial}",
-        "UPSTREAM_PORT":"{dut_upstream_port}",
-        "UPSTREAM_ALIAS":"{dut_upstream_alias}",
-        "DATABASE_SQLITE":"{dut_database}",
-        "wireless_network_dict":{{\n
-    """.format(file=self.file, dut_name=self.dut_name, use_dut_name=self.dut_name, dut_hw=self.dut_hw, dut_sw=self.dut_sw,
-               dut_model=self.dut_model, dut_serial=self.dut_serial, dut_upstream_port=self.dut_upstream_port, dut_upstream_alias=self.dut_upstream_alias,
-               dut_database=self.dut_database)
-
-        idx_count = 0
-        for idx in range(0, len(self.use_idx_entry_var_dict)):
-            if self.use_idx_entry_var_dict[idx].get() == "Use":
-                self.last_idx = idx
-                idx_count += 1
-
-        for idx in range(0, len(self.use_idx_entry_var_dict)):
-            if "Use" == self.use_idx_entry_var_dict[idx].get():
-                if self.last_idx != idx:
-                    dut_json += """
-                    "ssid_idx={idx}":{{"ssid_idx":"{idx_1}", "SSID_USED":"{ssid}","SSID_PW_USED":"{ssid_pw}","BSSID_TO_USE":"{bssid}","SECURITY_USED":"{security}"}},
-                """.format(idx=idx, idx_1=idx, ssid=self.lf_idx_ssid_entry_var_dict[idx].get(), ssid_pw=self.lf_idx_ssid_pw_entry_var_dict[idx].get(),
-                           bssid=self.lf_idx_bssid_entry_var_dict[idx].get(), security=self.lf_idx_security_entry_var_dict[idx].get())
-                else:
-                    dut_json += """
-                    "ssid_idx={idx}":{{"ssid_idx":"{idx_1}", "SSID_USED":"{ssid}","SSID_PW_USED":"{ssid_pw}","BSSID_TO_USE":"{bssid}","SECURITY_USED":"{security}"}}
-                    """.format(idx=idx, idx_1=idx, ssid=self.lf_idx_ssid_entry_var_dict[idx].get(), ssid_pw=self.lf_idx_ssid_pw_entry_var_dict[idx].get(),
-                               bssid=self.lf_idx_bssid_entry_var_dict[idx].get(), security=self.lf_idx_security_entry_var_dict[idx].get())
-
-        dut_json += """
+        networks = {}
+        for idx, enabled in self.use_idx_entry_var_dict.items():
+            if enabled.get() == "Use":
+                networks[f"ssid_idx={idx}"] = {
+                    "ssid_idx": str(idx), "SSID_USED": self.lf_idx_ssid_entry_var_dict[idx].get(),
+                    "SSID_PW_USED": self.lf_idx_ssid_pw_entry_var_dict[idx].get(),
+                    "BSSID_TO_USE": self.lf_idx_bssid_entry_var_dict[idx].get(),
+                    "SECURITY_USED": self.lf_idx_security_entry_var_dict[idx].get(),
+                }
+        data = {
+            os.path.basename(self.file): {"Notes": ["Device under test configuration for lf_check.py"]},
+            "test_dut": {
+                "DUT_SET_NAME": "DUT_NAME " + self.dut_name, "USE_DUT_NAME": self.dut_name,
+                "DUT_HW": self.dut_hw, "DUT_SW": self.dut_sw, "DUT_MODEL": self.dut_model,
+                "DUT_SERIAL": self.dut_serial, "UPSTREAM_PORT": self.dut_upstream_port,
+                "UPSTREAM_ALIAS": self.dut_upstream_alias, "DATABASE_SQLITE": self.dut_database,
+                "wireless_network_dict": networks,
+            },
         }
-    }
-}
-"""
 
-        file_fd.write(dut_json)
-        file_fd.close()
+        def add_index(network, default, label):
+            try:
+                index = int(network.get('ssid_idx', default))
+            except (ValueError, TypeError):
+                raise ValueError(f'{label}: select an SSID index from 0 through 7.') from None
+            if not 0 <= index <= 7:
+                raise ValueError(f'{label}: select an SSID index from 0 through 7.')
+            network['ssid_idx'] = str(index)
+            if network.get('enabled'):
+                key = f'ssid_idx={index}'
+                if key in networks:
+                    raise ValueError(f'{label}: SSID index {index} is already enabled for another network.')
+                networks[key] = {key: network.get(key, '') for key in
+                                 ('SSID_USED', 'SSID_PW_USED', 'BSSID_TO_USE', 'SECURITY_USED')}
+                networks[key]['ssid_idx'] = str(index)
+
+        if self.mlo_network is not None:
+            network = dict(self.mlo_network)
+            if network.get('enabled'):
+                if not network.get('SSID_USED', '').strip():
+                    raise ValueError('Enter an SSID for the enabled DUT MLO wireless network.')
+                if not network.get('bands') or any(b not in ('2g', '5g', '6g') for b in network['bands']):
+                    raise ValueError('Select at least one band for the DUT MLO wireless network.')
+            add_index(network, 4, 'MLO network')
+            data['test_dut']['mlo_wireless_network'] = network
+        if self.guest_networks is not None:
+            for band, original_network in self.guest_networks.items():
+                network = dict(original_network)
+                self.guest_networks[band] = network
+                if band not in ('2g', '5g', '6g'):
+                    raise ValueError('Unknown guest network band.')
+                if network.get('enabled') and not network.get('SSID_USED', '').strip():
+                    raise ValueError(f'Enter an SSID for the enabled {band} guest network.')
+                add_index(network, {'2g': 5, '5g': 6, '6g': 7}[band], f'{band} guest network')
+            data['test_dut']['guest_wireless_network_dict'] = self.guest_networks
+        with open(self.file, "w", encoding="utf-8") as output:
+            json.dump(data, output, indent=4)
 
 # Feature, Sum up the subtests passed/failed from the kpi files for each run, poke those into the database, and generate a kpi graph for them.
 

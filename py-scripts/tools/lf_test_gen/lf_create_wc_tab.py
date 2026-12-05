@@ -99,10 +99,10 @@ class lf_create_wc_tab():
 
         self.lf_wc_number_dut_indexes = tkinter.Label(self.lf_wc_frame, text="Number DUT Indexes")
         self.lf_wc_number_dut_indexes.grid(row=5, column=2)
-        self.lf_wc_number_dut_indexes_combobox = ttk.Combobox(self.lf_wc_frame, values=["1", "2", "3", "4"])
+        self.lf_wc_number_dut_indexes_combobox = ttk.Combobox(self.lf_wc_frame, values=["1", "2", "3", "4", "5", "6", "7", "8"])
         self.lf_wc_number_dut_indexes_combobox.current(2)
         self.lf_wc_number_dut_indexes_combobox.grid(row=5, column=3)
-        self.window_tooltip.bind(self.lf_wc_number_dut_indexes_combobox, '''Number of DUT indexes valid in the DUT json''')
+        self.window_tooltip.bind(self.lf_wc_number_dut_indexes_combobox, '''Legacy count: tests use the enabled standard, MLO and guest indexes in the DUT tab''')
 
         self.lf_wc_sta_profile = tkinter.Label(self.lf_wc_frame, text="Station Profile")
         self.lf_wc_sta_profile.grid(row=6, column=0)
@@ -145,6 +145,11 @@ MU MIMO will perform poor for AX radios for virtual stations greater then one, u
         self.lf_wc_dut_traffic_direction_combobox.current(2)
         self.lf_wc_dut_traffic_direction_combobox.grid(row=7, column=5)
         self.window_tooltip.bind(self.lf_wc_dut_traffic_direction_combobox, '''Select DUT Download or DUT Upload''')
+
+        self.enable_mlo_var = tkinter.BooleanVar(value=False)
+        self.enable_mlo_check = tkinter.Checkbutton(self.lf_wc_frame, text="Enable MLO", variable=self.enable_mlo_var)
+        self.enable_mlo_check.grid(row=8, column=2, sticky="w")
+        self.window_tooltip.bind(self.enable_mlo_check, "Enable multi-link operation: checked writes disable_mlo: 0; unchecked writes disable_mlo: 1.")
 
         self.lf_wc_use_qa_var = tkinter.StringVar(value="Use")
         self.lf_wc_use_qa_check = tkinter.Checkbutton(self.lf_wc_frame, text="lf_qa", variable=self.lf_wc_use_qa_var,
@@ -220,7 +225,14 @@ lf_inspect will compare performance between two individual runs for Chamber View
 
         dictionary_length = len(self.radio_frame.radio_dict)
         logger.debug("radio_dict length = {length}".format(length=dictionary_length))
+        try:
+            dut_network_indexes = self.dut_tab.get_network_indexes(self.radio_frame)
+        except ValueError as error:
+            tkinter.messagebox.showerror(title="Invalid DUT network reference", message=str(error))
+            return
         wc_json = lf_create_wc_json.lf_create_wc_json(
+            _enable_mlo=self.enable_mlo_var.get(),
+            _dut_network_indexes=dut_network_indexes,
             _file_2g=self.lf_wc_2g_file_entry_var.get(),
             _file_5g=self.lf_wc_5g_file_entry_var.get(),
             _file_6g=self.lf_wc_6g_file_entry_var.get(),

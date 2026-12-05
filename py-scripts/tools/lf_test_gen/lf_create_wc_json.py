@@ -32,6 +32,7 @@ import argparse
 import logging
 import importlib
 import os
+import re
 import sys
 
 if sys.version_info[0] != 3:
@@ -81,8 +82,14 @@ class lf_create_wc_json():
                  _ul_rate,
                  _dl_rate,
                  _lf_wc_dut_traffic_direction_combobox,
-                 _lf_wc_sta_protocol_combobox
+                 _lf_wc_sta_protocol_combobox,
+                 _enable_mlo=False,
+                 _dut_network_indexes=None,
                  ):
+        self.dut_network_indexes = None if _dut_network_indexes is None else sorted(set(int(i) for i in _dut_network_indexes))
+        if self.dut_network_indexes is not None and (not self.dut_network_indexes or any(i < 0 or i > 7 for i in self.dut_network_indexes)):
+            raise ValueError('Enable at least one DUT network with an SSID index from 0 through 7.')
+        self.enable_mlo = bool(_enable_mlo)
         self.test_suite_band = ""
         self.use_radio_dict = _use_radio_dict
         self.radio_dict = _radio_dict
@@ -196,7 +203,7 @@ class lf_create_wc_json():
     def create_suite(self):
 
         if self.test_suite_band == "2g":
-            file_band_fd = open(self.dir_file_2g, 'w')
+            file_band_path = self.dir_file_2g
             self.use_radio_band_var_dict = self.use_radio_2g_var_dict
             self.suite_test_name_band_dict = self.suite_test_name_2g_dict
             band = self.test_suite_band.upper()
@@ -205,7 +212,7 @@ class lf_create_wc_json():
             radio_index = self.radio_index
 
         elif self.test_suite_band == "5g":
-            file_band_fd = open(self.dir_file_5g, 'w')
+            file_band_path = self.dir_file_5g
             self.use_radio_band_var_dict = self.use_radio_5g_var_dict
             self.suite_test_name_band_dict = self.suite_test_name_5g_dict
             band = self.test_suite_band.upper()
@@ -214,7 +221,7 @@ class lf_create_wc_json():
             radio_index = self.radio_index
 
         elif self.test_suite_band == "6g":
-            file_band_fd = open(self.dir_file_6g, 'w')
+            file_band_path = self.dir_file_6g
             self.use_radio_band_var_dict = self.use_radio_6g_var_dict
             self.suite_test_name_band_dict = self.suite_test_name_6g_dict
             band = self.test_suite_band.upper()
@@ -225,14 +232,14 @@ class lf_create_wc_json():
         lf_wc_number_dut_indexes = self.lf_wc_number_dut_indexes_combobox.get()
         lf_wc_sta_profile = self.lf_wc_sta_profile_combobox.get()
 
-        dut_indexes = ''
-        for index in range(0, int(lf_wc_number_dut_indexes)):
-            if index == 0:
-                dut_indexes += f"""" --ssid 'ssid_idx={index} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'",\n """
-            elif index == int(lf_wc_number_dut_indexes) - 1:
-                dut_indexes += f"""\t\t\t\t\t" --ssid 'ssid_idx={index} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'","""
-            else:
-                dut_indexes += f"""\t\t\t\t\t" --ssid 'ssid_idx={index} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'",\n """
+        indexes = self.dut_network_indexes if self.dut_network_indexes is not None else list(range(int(lf_wc_number_dut_indexes)))
+        selected_radio = self.radio_index
+        match = re.fullmatch(r'Radio-([1-8])', selected_radio)
+        if match is None or int(match.group(1)) - 1 not in indexes:
+            raise ValueError(f'Select an enabled DUT SSID index for {self.test_suite_band} (Radio-N uses index N-1).')
+        dut_indexes = ',\n'.join(
+            f"\" --ssid 'ssid_idx={index} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'\""
+            for index in indexes) + ','
 
         # The perspective is with regards to the DUT
         if "DL" in self.traffic_direction:
@@ -319,6 +326,7 @@ class lf_create_wc_json():
                 "args_list":[
                     " --mgr LF_MGR_IP --port LF_MGR_PORT --lf_user LF_MGR_USER --lf_password LF_MGR_PASS --instance_name {wc_test_name}",
                     " --upstream UPSTREAM_PORT --batch_size {wc_batch_size} --loop_iter 1 --protocol '{lf_wc_sta_protocol}' --duration {wc_duration}",
+                    " --raw_line 'disable_mlo: {0 if self.enable_mlo else 1}'",
                     " --test_rig TEST_RIG ",
                     " --upload_rate '{ul_rate}'",
                     " --download_rate '{dl_rate}'",
@@ -362,8 +370,8 @@ class lf_create_wc_json():
 }
     """
 
-        file_band_fd.write(self.wc_band_json)
-        file_band_fd.close()
+        with open(file_band_path, "w", encoding="utf-8") as output:
+            output.write(self.wc_band_json)
 
 
 def main():
