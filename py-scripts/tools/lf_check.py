@@ -864,13 +864,13 @@ junit.xml path: allure serve {junit_path}
                 command = "echo \"{message}\" | mail -s \"{subject}\" {address}".format(
                     message=self.msg,
                     subject=self.mail_subject,
-                    address=self.address)
+                    address=address)
             else:
                 self.msg = self.message_txt.format(ip=self.server_ip)
                 command = "echo \"{message}\" | mail -s \"{subject}\" {address}".format(
                     message=self.msg,
                     subject=self.mail_subject,
-                    address=self.address)
+                    address=address)
 
             self.logger.info("running:[{}]".format(command))
             process = subprocess.Popen(command,
