@@ -849,7 +849,14 @@ junit.xml: allure serve {junit}
 junit.xml path: allure serve {junit_path}
 """.format(junit=self.junit_results, junit_path=self.junit_path_only)
 
+        # this is where the email is sent out EMAIL_SENT_HERE
         try:
+            if self.production_run:
+                address = self.email_list_production
+            else:
+                address = self.email_list_test
+            # Convert comma-separated addresses to space-separated addresses
+                address = address.replace(",", " ")
             if self.production_run:
                 self.msg = self.message_txt.format(ip=self.server_ip)
                 # for postfix from command line  echo "My message" | mail -s
@@ -857,16 +864,19 @@ junit.xml path: allure serve {junit_path}
                 command = "echo \"{message}\" | mail -s \"{subject}\" {address}".format(
                     message=self.msg,
                     subject=self.mail_subject,
-                    address=self.email_list_production)
+                    address=self.address)
             else:
                 self.msg = self.message_txt.format(ip=self.server_ip)
                 command = "echo \"{message}\" | mail -s \"{subject}\" {address}".format(
                     message=self.msg,
                     subject=self.mail_subject,
-                    address=self.email_list_test)
+                    address=self.address)
 
             self.logger.info("running:[{}]".format(command))
-            process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            process = subprocess.Popen(command,
+                                       shell=True,
+                                       stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE,
                                        universal_newlines=True)
             # have email on separate timeout
             process.wait(timeout=int(self.test_timeout))
