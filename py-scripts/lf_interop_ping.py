@@ -1660,34 +1660,23 @@ class Ping(Realm):
         return self.bg_stats
 
     def add_background_ping_to_report(self, report):
-        """Adds the background ping statistics table to the report. Safe to call when the background ping did not run."""
+        """Adds the background ping timeline and duration summary when results are available."""
         if not self.bg_stats:
             return False
 
-        rows = list(self.bg_stats.values())
-        dataframe = pd.DataFrame({
-            'Wireless Client': [row['name'] for row in rows],
-            'MAC': [row['mac'] for row in rows],
-            'RSSI (dBm)': [row['rssi'] for row in rows],
-            'Channel': [row['channel'] for row in rows],
-            'Packets Sent': [row['sent'] for row in rows],
-            'Packets Received': [row['recv'] for row in rows],
-            'Packet Loss %': [row['loss_percent'] for row in rows],
-            'AVG RTT (ms)': [row['avg_rtt'] for row in rows],
-        })
         test_seconds = self.bg_stop_time - self.bg_start_time
+        timeline_seconds = round(test_seconds, 3)
         interval = float(self.interval)
         duration = str(datetime.timedelta(seconds=int(test_seconds)))
+        rows = []
         clients, stations, segments = [], [], []
-        for device in self.real_sta_list:
-            if device in self.bg_packet_results:
-                sequences = self.bg_packet_results[device]
-            else:  # no ping data for this device, so show it as all dropped in the graph
-                sequences = {}
+        for device, stats in self.bg_stats.items():
+            sequences = self.bg_packet_results.get(device, {})
             spans = []
             covered_until = 0.0
             for sequence in sorted(sequences):
-                start, end = (sequence - 1) * interval, min(test_seconds, sequence * interval)
+                start = max(0.0, (sequence - 1) * interval)
+                end = min(test_seconds, sequence * interval)
                 if end <= start:
                     continue
                 if start > covered_until:
@@ -1702,16 +1691,30 @@ class Ping(Realm):
                     merged[-1][2] = span[2]
                 else:
                     merged.append(span)
-            segments.extend({'clientIndex': len(clients), 'start': round(start, 3), 'end': round(end, 3), 'status': status} for status, start, end in merged)
-            clients.append(self.bg_stats[device]['name'])
+            durations = {'up': 0.0, 'drop': 0.0}
+            for status, start, end in merged:
+                start, end = round(start, 3), round(end, 3)
+                segments.append({'clientIndex': len(clients), 'start': start, 'end': end, 'status': status})
+                durations[status] += end - start
+            rows.append({
+                'Wireless Client': stats['name'],
+                'MAC': stats['mac'],
+                'RSSI (dBm)': stats['rssi'],
+                'Channel': stats['channel'],
+                'Total Duration (s)': timeline_seconds,
+                'Uptime (s)': round(durations['up'], 3),
+                'Downtime (%)': round(durations['drop'] / timeline_seconds * 100, 2) if timeline_seconds > 0 else 'NA',
+                'AVG RTT (ms)': stats['avg_rtt'],
+            })
+            clients.append(stats['name'])
             stations.append(device)
         try:
             report.set_obj_html(
                 _obj_title="Client Connectivity Results Throughout the Test Duration",
-                _obj=("The graph illustrates the connectivity status of all wireless clients during the test based on connectivity monitoring during the test execution. "
-                      "Green segments represent successful responses, while red segments indicate packet loss or connectivity drops observed during the test."))
+                _obj=("The ping timeline estimates reachability to the test target. Green time counts as uptime and includes gaps before a recorded sample. "
+                      "Red time counts as downtime and includes lost pings and time after the last recorded sample. Clients with no samples show as down for the full test."))
             report.build_objective()
-            payload = {'clients': clients, 'stations': stations, 'segments': segments, 'duration': round(test_seconds, 3),
+            payload = {'clients': clients, 'stations': stations, 'segments': segments, 'duration': timeline_seconds,
                        'emptyMessage': "No time-series ping samples were collected"}
             report.set_custom_html("""
                 <div class='chart-card'>
@@ -1726,7 +1729,7 @@ class Ping(Realm):
             report.set_table_title("Ping statistics collected for all wireless clients during the test (target {}, duration {}, {}s interval)".format(
                 self.target, duration, self.interval))
             report.build_table_title()
-            report.set_table_dataframe(dataframe)
+            report.set_table_dataframe(pd.DataFrame(rows))
             report.build_table()
         except Exception as e:
             logger.warning("Background ping statistics could not be added to the report: {}".format(e))
