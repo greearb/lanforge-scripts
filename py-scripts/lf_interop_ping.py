@@ -1612,6 +1612,17 @@ class Ping(Realm):
                 rtt_values = rtt_line.split('min/avg/max:', 1)[1].strip().split()[0].split('/')
                 if len(rtt_values) == 3:
                     min_rtt, avg_rtt, max_rtt = self.validate_rtt(rtt_values[0], rtt_values[1], rtt_values[2])
+            collected = self.bg_packet_results.get(device) or {}
+            collected_rtts = [rtt for rtt in collected.values() if rtt > 0]
+            if len(collected) > sent:
+                logger.info("Background ping endpoint for {} showed {} sent at the end of the test, using the {} pings recorded during the test".format(
+                    device, sent, len(collected)))
+                sent, received = len(collected), len(collected_rtts)
+                dropped = sent - received
+                if collected_rtts and min_rtt == 'NA':
+                    min_rtt = round(min(collected_rtts), 3)
+                    avg_rtt = round(sum(collected_rtts) / len(collected_rtts), 3)
+                    max_rtt = round(max(collected_rtts), 3)
 
             eid = self.name_to_eid(device)
             response = self.json_get('/port/{}/{}/{}?fields=mac,channel,signal,phantom,down,ip'.format(eid[0], eid[1], eid[2]))
@@ -1628,7 +1639,7 @@ class Ping(Realm):
                 'sent': sent,
                 'recv': received,
                 'dropped': dropped,
-                'loss_percent': round(((sent - received) / sent) * 100, 2) if sent else 0,
+                'loss_percent': round(((sent - received) / sent) * 100, 2) if sent else 'NA',
                 'min_rtt': min_rtt if min_rtt == 'NA' else float(str(min_rtt).replace(',', '')),
                 'avg_rtt': avg_rtt if avg_rtt == 'NA' else float(str(avg_rtt).replace(',', '')),
                 'max_rtt': max_rtt if max_rtt == 'NA' else float(str(max_rtt).replace(',', '')),
