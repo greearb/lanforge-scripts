@@ -856,7 +856,7 @@ junit.xml path: allure serve {junit_path}
             else:
                 address = self.email_list_test
             # Convert comma-separated addresses to space-separated addresses
-                address = address.replace(",", " ")
+            address = address.replace(",", " ")
             if self.production_run:
                 self.msg = self.message_txt.format(ip=self.server_ip)
                 # for postfix from command line  echo "My message" | mail -s
