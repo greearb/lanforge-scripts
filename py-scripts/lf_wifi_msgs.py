@@ -383,7 +383,7 @@ class ClientAnalysis(Realm):
 
     FILTER_SPECS = {
         "android": {
-            "Disconnected": ["Terminating..."],
+            "Disconnected": ["Terminating...", "CTRL-EVENT-DISCONNECTED"],
             "Scanning": ["SCAN-STARTED"],
             "ConnectAttempt": ["Trying to associate with"],
             "Association Rejection": ["ASSOC_REJECT"],
