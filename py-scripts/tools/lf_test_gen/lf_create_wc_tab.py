@@ -3,6 +3,7 @@
 import tkinter
 from tkinter import ttk
 import importlib
+from lf_json_viewer import view_json
 import logging
 
 logger = logging.getLogger(__name__)
@@ -174,6 +175,13 @@ lf_inspect will compare performance between two individual runs for Chamber View
         self.lf_wc_clear.grid(row=9, column=1, sticky="news", padx=20, pady=10)
         self.window_tooltip.bind(self.lf_wc_clear, 'Clear Wifi Capacity Information, use between test suite generation')
 
+        for band in ("2g", "5g", "6g"):
+            entry = getattr(self, f"lf_wc_{band}_file_entry")
+            button = ttk.Button(self.lf_wc_frame, text=f"View {band} JSON",
+                                command=lambda band=band: self.view_band_json(band))
+            button.grid(row=entry.grid_info()["row"], column=6, sticky="news")
+            self.window_tooltip.bind(button, f"Open the existing {band} JSON file from its filename and directory")
+
         # Max Stations
         for widget in self.lf_wc_frame.winfo_children():
             widget.grid_configure(padx=10, pady=5)
@@ -183,6 +191,12 @@ lf_inspect will compare performance between two individual runs for Chamber View
         #  End Wifi Capacity
         #
         # ------------------------------------------------------------------------------------
+
+    def view_band_json(self, band):
+        view_json(self.lf_wc_frame,
+                  getattr(self, f"lf_wc_{band}_file_entry_var").get(),
+                  getattr(self, f"lf_wc_{band}_dir_entry_var").get(),
+                  title=f"{band} JSON")
 
     def wc_clear_information(self):
         self.wc_clear_files()

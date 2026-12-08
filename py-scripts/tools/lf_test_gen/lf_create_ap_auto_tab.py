@@ -3,6 +3,7 @@
 import tkinter
 from tkinter import ttk, messagebox
 import importlib
+from lf_json_viewer import view_json
 import logging
 
 logger = logging.getLogger(__name__)
@@ -236,6 +237,13 @@ When unchecked, create one test per selected radio.''')
         self.lf_ap_auto_number_dut_indexes_combobox.grid(row=5, column=3)
         self.window_tooltip.bind(self.lf_ap_auto_number_dut_indexes_combobox, '''Legacy count: tests use the enabled standard, MLO and guest indexes in the DUT tab''')
 
+        for band in ("2g", "5g", "6g"):
+            entry = getattr(self, f"lf_ap_auto_{band}_file_entry")
+            button = ttk.Button(self.lf_ap_auto_frame, text=f"View {band} JSON",
+                                command=lambda band=band: self.view_band_json(band))
+            button.grid(row=entry.grid_info()["row"], column=6, sticky="news")
+            self.window_tooltip.bind(button, f"Open the existing {band} JSON file from its filename and directory")
+
         # Max Stations
         for widget in self.lf_ap_auto_frame.winfo_children():
             widget.grid_configure(padx=10, pady=5)
@@ -248,6 +256,12 @@ When unchecked, create one test per selected radio.''')
         #  End AP Auto Tests
         #
         # ------------------------------------------------------------------------------------
+
+    def view_band_json(self, band):
+        view_json(self.lf_ap_auto_frame,
+                  getattr(self, f"lf_ap_auto_{band}_file_entry_var").get(),
+                  getattr(self, f"lf_ap_auto_{band}_dir_entry_var").get(),
+                  title=f"{band} JSON")
 
     def ap_auto_clear_information(self):
         self.ap_auto_clear_files()

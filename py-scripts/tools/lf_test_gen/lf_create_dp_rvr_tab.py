@@ -3,6 +3,7 @@
 import tkinter
 from tkinter import ttk
 import importlib
+from lf_json_viewer import view_json
 import logging
 
 logger = logging.getLogger(__name__)
@@ -261,6 +262,13 @@ lf_inspect will compare performance between two individual runs for Chamber View
         self.lf_dp_rvr_clear.grid(row=row, column=2, sticky="news", padx=20, pady=10)
         self.window_tooltip.bind(self.lf_dp_rvr_clear, 'Clear all JSON filename and directory fields')
 
+        for band in ("2g", "5g", "6g"):
+            entry = getattr(self, f"lf_dp_rvr_{band}_file_entry")
+            button = ttk.Button(self.lf_dp_rvr_frame, text=f"View {band} JSON",
+                                command=lambda band=band: self.view_band_json(band))
+            button.grid(row=entry.grid_info()["row"], column=6, sticky="news")
+            self.window_tooltip.bind(button, f"Open the existing {band} JSON file from its filename and directory")
+
         # Max Stations
         for widget in self.lf_dp_rvr_frame.winfo_children():
             widget.grid_configure(padx=5, pady=5)
@@ -270,6 +278,12 @@ lf_inspect will compare performance between two individual runs for Chamber View
         #  End Data Plane or RvR
         #
         # ------------------------------------------------------------------------------------
+
+    def view_band_json(self, band):
+        view_json(self.lf_dp_rvr_frame,
+                  getattr(self, f"lf_dp_rvr_{band}_file_entry_var").get(),
+                  getattr(self, f"lf_dp_rvr_{band}_dir_entry_var").get(),
+                  title=f"{band} JSON")
 
     def dp_rvr_clear_information(self):
         self.dp_rvr_clear_files()

@@ -2,7 +2,9 @@
 
 import tkinter
 from tkinter import ttk, messagebox
+from lf_json_viewer import view_json
 import importlib
+import os
 
 lf_dut_json = importlib.import_module("lf_create_dut_json")
 
@@ -93,13 +95,21 @@ class lf_create_dut_tab():
         self.window_tooltip.bind(self.lf_dut_db_entry, 'Enter SQLite Database for DUT this superseeds DB entered for LANforge Rig information')
 
         self.lf_dut_file = tkinter.Label(self.lf_dut_frame, text='json file')
-        self.lf_dut_file.grid(row=3, column=4)
+        self.lf_dut_file.grid(row=4, column=0)
         self.lf_dut_file_entry_var = tkinter.StringVar()
         self.lf_dut_file_entry_var.set("ct_dut.json")
         self.lf_dut_file_entry = tkinter.Entry(self.lf_dut_frame, textvariable=self.lf_dut_file_entry_var)
-        self.lf_dut_file_entry.grid(row=3, column=5)
-        dut_file_tool_tip_text = "Specify directory in 'json file' entry or will create \n In Current Working Directory: {}".format(self.current_working_directory)
+        self.lf_dut_file_entry.grid(row=4, column=1, columnspan=2, sticky="ew")
+        dut_file_tool_tip_text = "Save DUT JSON in 'json directory', or if blank use the current working directory: {}".format(self.current_working_directory)
         self.window_tooltip.bind(self.lf_dut_file_entry, dut_file_tool_tip_text)
+
+        self.lf_dut_dir = tkinter.Label(self.lf_dut_frame, text='json directory')
+        self.lf_dut_dir.grid(row=4, column=3)
+        self.lf_dut_dir_entry_var = tkinter.StringVar(value="")
+        self.lf_dut_dir_entry = tkinter.Entry(self.lf_dut_frame, textvariable=self.lf_dut_dir_entry_var)
+        self.lf_dut_dir_entry.grid(row=4, column=4, columnspan=2, sticky="ew")
+        self.window_tooltip.bind(self.lf_dut_dir_entry,
+                                 'Directory for DUT JSON; leave blank to use the current working directory')
 
         # forth row
         self.use_idx_entry_var_dict = {}
@@ -214,8 +224,12 @@ class lf_create_dut_tab():
 
         self.lf_dut_save = ttk.Button(self.lf_dut_frame, text='Create DUT Json', command=self.create_dut_json)
         self.lf_dut_save.grid(row=self.lf_dut_last_row + 2, column=0, sticky="news", padx=20, pady=10)
-        dut_tool_tip_text = "Specify directory in 'json file' entry or will create \n In Current Working Directory: {}".format(self.current_working_directory)
+        dut_tool_tip_text = "Save DUT JSON in 'json directory', or if blank use the current working directory: {}".format(self.current_working_directory)
         self.window_tooltip.bind(self.lf_dut_save, dut_tool_tip_text)
+
+        self.lf_dut_view = ttk.Button(self.lf_dut_frame, text='View DUT JSON', command=self.view_dut_json)
+        self.lf_dut_view.grid(row=self.lf_dut_last_row + 2, column=1, sticky="news", padx=20, pady=10)
+        self.window_tooltip.bind(self.lf_dut_view, 'View the existing file selected by JSON file and JSON directory')
 
         self.create_extra_network_sections()
 
@@ -305,7 +319,23 @@ class lf_create_dut_tab():
         return {key: [band for band, selected in value.items() if selected.get()]
                 if key == 'bands' else value.get() for key, value in variables.items()}
 
+    def dut_json_path(self):
+        filename = self.lf_dut_file_entry_var.get().strip()
+        if not filename:
+            raise ValueError("Enter a DUT JSON filename.")
+        directory = self.lf_dut_dir_entry_var.get().strip()
+        return os.path.join(directory, filename) if directory else filename
+
+    def view_dut_json(self):
+        view_json(self.dut_tab, self.lf_dut_file_entry_var.get(),
+                  self.lf_dut_dir_entry_var.get(), title="DUT JSON")
+
     def create_dut_json(self):
+        try:
+            output_path = self.dut_json_path()
+        except ValueError as error:
+            messagebox.showerror(title="Invalid DUT JSON path", message=str(error))
+            return
 
         for idx in range(0, self.lf_idx_upper_range):
 
@@ -316,7 +346,7 @@ class lf_create_dut_tab():
             self.lf_idx_security_entry_var_dict[idx].get()
 
         dut_json = lf_dut_json.lf_create_dut_json(
-            _file=self.lf_dut_file_entry_var.get(),
+            _file=output_path,
             _dut_name=self.lf_dut_name_entry_var.get(),
             _dut_hw=self.lf_dut_hw_ver_entry_var.get(),
             _dut_sw=self.lf_dut_sw_ver_entry_var.get(),
@@ -336,10 +366,9 @@ class lf_create_dut_tab():
 
         try:
             dut_json.create()
-        except ValueError as error:
-            messagebox.showerror(title="Invalid DUT network", message=str(error))
+        except (ValueError, OSError) as error:
+            messagebox.showerror(title="Cannot Create DUT JSON", message=str(error))
             return
-        dut_dir = dut_json.get_dir()
-        dut_file = dut_json.get_file()
-        # tkinter.messagebox.showinfo(title="success", message= self.lf_dut_file_entry_var.get() + " created")
-        tkinter.messagebox.showinfo(title="success", message=dut_dir + "/" + dut_file + " created")
+        self.lf_dut_dir_entry_var.set(dut_json.get_dir())
+        self.lf_dut_file_entry_var.set(os.path.basename(dut_json.get_file()))
+        messagebox.showinfo(title="success", message=os.path.abspath(dut_json.get_file()) + " created")
