@@ -1771,16 +1771,6 @@ class HttpDownload(Realm):
                 return label, color
         return cls.SCORE_RATING_BANDS[-1][1], cls.SCORE_RATING_BANDS[-1][2]
 
-    # Packet loss (%) up to which a client's wireless connectivity is considered stable
-    LOW_PACKET_LOSS_PERCENT = 5.0
-    # How the overall rating is described in the closing summary line
-    RATING_PERFORMANCE_DESCRIPTION = {
-        "Excellent": "excellent",
-        "Good": "good",
-        "Average": "inconsistent",
-        "Poor": "poor"
-    }
-
     def add_wifi_analysis_to_report(self, report):
         """Append the wifi connectivity event summary graph and stats table to the report."""
         if self.wifi_analysis_log and os.path.exists(self.wifi_analysis_log):
@@ -1858,7 +1848,8 @@ class HttpDownload(Realm):
                                         _graph_image_name=image_name,
                                         _label=['Download'],
                                         _color=[color],
-                                        _show_bar_value=True)
+                                        _show_bar_value=True,
+                                        _show_legend=False)
         report.set_graph_image(graph.build_bar_graph_horizontal())
         report.build_graph()
 
@@ -2071,15 +2062,15 @@ class HttpDownload(Realm):
                 summary.append("HTTP performance {} across clients, with successful downloads ranging from {} to {} per client.".format(
                     "varied significantly" if min(active) < 0.5 * max(active) else "was consistent", min(active), max(active)))
             if background_ping and background_ping.bg_stats:
-                loss = [row['loss_percent'] for row in background_ping.bg_stats.values() if row['sent']]
-                if loss:
-                    stable = sum(1 for value in loss if value <= self.LOW_PACKET_LOSS_PERCENT)
-                    if stable * 2 > len(loss):
-                        summary.append("Most clients maintained stable wireless connectivity during the test, with generally low packet loss.")
+                rows = [row for row in background_ping.bg_stats.values() if row['sent']]
+                if rows:
+                    total_sent = sum(row['sent'] for row in rows)
+                    total_lost = sum(row['sent'] - row['recv'] for row in rows)
+                    loss_percent = (total_lost / total_sent) * 100 if total_sent else 0
+                    if total_lost <= 0:
+                        summary.append("No packet loss was observed across any of the clients during the test.")
                     else:
-                        summary.append("Several clients experienced unstable wireless connectivity during the test, with high packet loss.")
-            summary.append("Overall, the test demonstrated {} HTTP performance across clients, resulting in an overall {} rating.".format(
-                self.RATING_PERFORMANCE_DESCRIPTION.get(overall_rating, overall_rating.lower()), overall_rating))
+                        summary.append("Overall packet loss across all clients during the test was {:.2f}%.".format(loss_percent))
             items = "".join("<li style='font-size:14px; line-height:1.5;'>{}</li>".format(point) for point in summary)
             report.set_custom_html("<div class='info-card'><div class='info-card-header'>Key Findings</div>"
                                    "<ul style='margin:0; padding-left:20px;'>{}</ul></div>".format(items))
@@ -2178,7 +2169,6 @@ class HttpDownload(Realm):
                 "DUT Model": test_setup_info.get("AP Name"),
                 "SSID": test_setup_info.get("SSID") or ", ".join(connected_ssids),
                 "Security": test_setup_info.get("Security"),
-                "No of Devices": test_setup_info.get("No of Devices", len(client_labels)),
             }
             config_items = {label: value for label, value in config_items.items() if value}
             config_items.update(file_info)
