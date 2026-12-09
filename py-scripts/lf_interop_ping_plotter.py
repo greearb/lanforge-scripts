@@ -793,7 +793,7 @@ class Ping(Realm):
         return min(vals), sum(vals) / len(vals), max(vals)
 
     def prepare_graph_values(self):
-        """Keeps the per sequence results and the sent and dropped packets of every device, for the connectivity timeline and the RTT csv files."""
+        """Keeps the per sequence results and the sent and dropped packets of every device, for the connectivity timeline, the RTT csv files and the RTT vs time plots."""
         self.graph_values = {station: {'rtts': data.get('rtts', {}), 'sent': data.get('sent', ''), 'dropped': data.get('dropped', ''), 'os': data.get('os', '')}
                              for station, data in self.result_json.items()}
 
@@ -919,6 +919,48 @@ class Ping(Realm):
                                         ['ping_stats']['received'][row], self.result_json[device_name]['ping_stats']['dropped'][row]])
             except Exception as e:
                 logger.error("Failed to save the RTT csv of device {}: {}".format(device_name, e))
+                continue
+
+    def add_rtt_plots_to_report(self, report, suffix=''):
+        """Adds the RTT vs time plot of every device to the report. suffix makes the chart ids different from those of other sections."""
+        # the plots show the time of the day the pings were sent at
+        try:
+            clock_offset = self.start_time.hour * 3600 + self.start_time.minute * 60 + self.start_time.second
+        except AttributeError:
+            clock_offset = 0
+        duration = self.test_duration_seconds()
+
+        report.set_custom_html('<div style="page-break-before: always;"></div>')
+        report.build_custom()
+        report.set_obj_html(
+            _obj_title='Individual RTT vs Time Plots',
+            _obj='The graphs below show the RTT of every ping sent by each Wi-Fi client against the time of the day it was sent at. '
+                 'A RTT of 0 ms is a ping that got no reply.')
+        report.build_objective()
+        for index, (device_name, device_data) in enumerate(self.graph_values.items()):
+            try:
+                points = []
+                for seq, rtt in sorted(device_data['rtts'].items()):
+                    offset = self.ping_offset_seconds(device_data, seq)
+                    # 0.11 marks a sequence with no data
+                    if rtt != 0.11 and (duration is None or offset <= duration):
+                        points.append([round(offset, 3), rtt])
+                payload = {'series': [{'name': 'RTT (ms)', 'color': '#2f80ed', 'data': points}],
+                           'xAxisType': 'value', 'xAxisMax': duration, 'clockOffsetSeconds': clock_offset}
+                chart_id = re.sub(r'\W', '_', 'rtt_vs_time_{}{}'.format(index, suffix))
+                report.set_custom_html("""
+                    <div class='chart-card'>
+                      <h3>{title}</h3>
+                      <div id='{chart_id}' class='chart'></div>
+                      <script>
+                        window.__lfModernReport.renderLineChart('{chart_id}', {payload}, 'RTT (ms)', 'Time');
+                      </script>
+                    </div>
+                    """.format(title=self.report_names[index] if index < len(self.report_names) else device_name,
+                               chart_id=chart_id, payload=json.dumps(payload)))
+                report.build_custom()
+            except Exception as e:
+                logger.error("Failed to build the RTT vs time plot of device {}: {}".format(device_name, e))
                 continue
 
     def check_stop_status(self):
@@ -1322,7 +1364,7 @@ class Ping(Realm):
 
     def build_ping_section(self, report, group_device_map, verdict_title, suffix='', bandsteering=False, live_view=False):
         """Adds the results of the devices of self.result_json to the report: verdict, key findings, connectivity timeline,
-        per client graphs, Wi-Fi analysis and result tables. suffix makes the ids of its graphs different from those of other sections."""
+        per client graphs, Wi-Fi analysis, result tables and the RTT vs time plots. suffix makes the ids of its graphs different from those of other sections."""
         suffix = re.sub(r'\W', '_', suffix)
         ports = list(self.result_json)
         os_type = [device_data.get('os', 'Unknown') for device_data in self.result_json.values()]
@@ -1338,6 +1380,7 @@ class Ping(Realm):
             items=[
                 {'label': 'Total Devices Tested', 'value': str(len(ports))},
                 {'label': 'Ping Target', 'value': str(self.target)},
+                {'label': 'Ping Interval', 'value': '{} sec'.format(self.interval)},
                 {'label': 'Overall Ping Score', 'value': '{:.2f} / 100'.format(overall_score)},
                 {'label': 'Overall Rating', 'value': "<span style='color:{}; font-weight:800;'>{}</span>".format(overall_color, overall_rating)},
             ])
@@ -1432,6 +1475,8 @@ class Ping(Realm):
             })
             report.set_table_dataframe(dataframe3)
             report.build_table()
+
+        self.add_rtt_plots_to_report(report, suffix)
 
     def build_report_header(self, report, robot_report=False):
         """Adds the banner and the test overview to the report."""
@@ -2248,6 +2293,7 @@ class Ping(Realm):
         - Per-coordinate/angle verdict and key findings
         - Per-client RTT, packet loss and packets sent vs received graphs, and the connectivity timeline
         - Individual client summary tables with optional pass/fail status
+        - Per-client RTT vs time plots
         - A notes table for devices that generated remarks
         - The test configuration and a device summary
 
