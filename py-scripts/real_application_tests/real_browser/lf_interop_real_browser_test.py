@@ -2796,14 +2796,14 @@ class RealBrowserTest(Realm):
     def create_report(self, iot_summary=None):
         try:
             if self.dowebgui:
-                report = lf_report(_output_pdf='Real_Browser_Report',
+                report = lf_report(_output_pdf='Real_Browser_Report.pdf',
                                    _output_html='Real_Browser_Report.html',
                                    _results_dir_name="Real_Browser_Report",
                                    _path=self.result_dir)
                 self.report_path_date_time = report.get_path_date_time()
             else:
 
-                report = lf_report(_output_pdf='Real_Browser_Report',
+                report = lf_report(_output_pdf='Real_Browser_Report.pdf',
                                    _output_html='Real_Browser_Report.html',
                                    _results_dir_name="Real_Browser_Report",
                                    _path='')
@@ -3516,14 +3516,14 @@ class RealBrowserTest(Realm):
         """
         try:
             if self.dowebgui:
-                self.report = lf_report(_output_pdf='Real_Browser_Report',
+                self.report = lf_report(_output_pdf='Real_Browser_Report.pdf',
                                         _output_html='Real_Browser_Report.html',
                                         _results_dir_name="Real_Browser_Report",
                                         _path=self.result_dir)
                 self.report_path_date_time = self.report.get_path_date_time()
             else:
 
-                self.report = lf_report(_output_pdf='Real_Browser_Report',
+                self.report = lf_report(_output_pdf='Real_Browser_Report.pdf',
                                         _output_html='Real_Browser_Report.html',
                                         _results_dir_name="Real_Browser_Report",
                                         _path='')
