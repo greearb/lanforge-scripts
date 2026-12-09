@@ -317,7 +317,7 @@ class lf_create_dp_rvr_json():
         match = re.fullmatch(r'Radio-([1-8])', selected_radio)
         if match is None or int(match.group(1)) - 1 not in indexes:
             raise ValueError(f'Select an enabled DUT SSID index for {self.test_suite_band} (Radio-N uses index N-1).')
-        dut_indexes = ',\n'.join(
+        dut_indexes = (',\n' + ' ' * 20).join(
             f"\" --ssid 'ssid_idx={index} ssid=SSID_USED security=SECURITY_USED password=SSID_PW_USED bssid=BSSID_TO_USE'\""
             for index in indexes) + ','
 

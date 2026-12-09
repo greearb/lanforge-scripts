@@ -99,10 +99,13 @@ if only DUT Transmit is choosen the upload speed is set to 0''')
 
         self.lf_dp_rvr_spatial_streams_label = tkinter.Label(self.lf_dp_rvr_frame, text="Spatial Streams")
         self.lf_dp_rvr_spatial_streams_label.grid(row=row, column=2)
-        self.lf_dp_rvr_spatial_streams_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["AUTO", "1", "2", "3", "4"])
+        self.lf_dp_rvr_spatial_streams_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["AUTO", "1", "2", "3", "4", "1;2;3;4"])
         self.lf_dp_rvr_spatial_streams_combobox.current(0)
         self.lf_dp_rvr_spatial_streams_combobox.grid(row=row, column=3)
-        self.window_tooltip.bind(self.lf_dp_rvr_spatial_streams_combobox, '''Spatial Streams Auto, 1x1, 2x2, 3x3, 4x4''')
+        self.window_tooltip.bind(
+            self.lf_dp_rvr_spatial_streams_combobox,
+            'Spatial Streams Auto, 1x1, 2x2, 3x3, 4x4. '
+            'Multiple spatial streams can be selected using semicolons, for example 1;2;3;4.')
 
         # Row 5
         row += 1
