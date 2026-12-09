@@ -9200,8 +9200,9 @@ Multicast traffic :
     Can't decide what columns to use? You can just use 'all' to select all available columns from both tables.
 
 Toolbox Examples with Custom CX Names:
+    Information needed is ssid ssid_pw security
   - Create stations & build cross-connection with custom name 'wlan0':
-      python3 py-scripts/test_l3.py --lfmgr 192.168.244.45 --toolbox --create_station --radio "radio==wiphy0 stations==1" --build_cxs --upstream_port 1.1.eth1 --cx_names wlan0
+      python3 py-scripts/test_l3.py --lfmgr 192.168.244.45 --toolbox --create_station --radio "radio==wiphy0 stations==1 ssid==<ssid> ssid_pw== security==wpa2" --build_cxs --upstream_port 1.1.eth1 --cx_names wlan0
 
   - Build cross-connections with custom names for specific ports:
       python3 py-scripts/test_l3.py --lfmgr 192.168.244.45 --toolbox --build_cxs --upstream_port 1.1.eth1 --ports 1.1.eth2,1.1.eth3 --cx_names cx_eth2,cx_eth3
