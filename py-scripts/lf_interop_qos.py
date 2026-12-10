@@ -87,6 +87,32 @@ EXAMPLES:   # Command Line Interface to run download scenario with tos : Voice
                 --tos "VI,VO,BE,BK" --ssid DLI-LPC992 --passwd Password@123 --security wpa2 --robot_ip 192.168.204.101 --coordinate 3,4 --robot_test --do_bandsteering
                 --cycles 1 --bssids 7a:1d:35:c8:da:b9
 
+            # Command Line Interface to run the QOS Test along with Robot roaming between nodes at the specified coordinates.
+            ./lf_interop_qos.py  --ap_name Cisco --mgr 192.168.207.78 --upstream_port eth1 --upload 1000000 --mgr_port 8080 --traffic_type lf_udp
+                --tos "VI,VO,BE,BK" --ssid DLI-LPC992 --passwd Password@123 --security wpa2 --robot_ip 192.168.204.101 --coordinate root,node1,node2 --robot_test --do_roaming
+                --cycles 2 --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"}}'
+
+            # Command Line Interface to run the QOS Test along with Robot roaming between nodes on the given devices with background ping, wifi analysis and per client graphs.
+            python3 lf_interop_qos.py --ap_name Cisco --mgr 192.168.206.99 --upstream_port eth1 --upload 10000000 --mgr_port 8080
+                --traffic_type lf_udp --tos "VI,VO,BE,BK" --ssid DLI-LPC992 --passwd Password@123 --security wpa2 --robot_ip 192.168.204.87
+                --coordinate 10,3 --robot_test --do_roaming --cycles 5 --device_list 1.12,1.13 --wifi_analysis --enable_bg_ping --per_client_graphs
+                --bssids '{"root":{"2g":"8C:90:2D:26:15:66","5g":"8C:90:2D:26:15:67"},"node1":{"2g":"8C:90:2D:26:16:26","5g":"8C:90:2D:26:16:27"}}'
+
+            # Command Line Interface to run the QOS Test along with Robot roaming, embedding robot markers on a floor-plan image via --robo_coordinates_json from webui
+            python3 -u lf_interop_qos.py --mgr 192.168.206.99 --upstream_port 1.eth1 --security None --ssid "VOYAGER" --passwd "" --traffic_type lf_tcp
+                --download 10000000 --upload 0 --tos VO,VI,BE,BK --device_list 1.65 --test_name qos4567
+                --result_dir /home/litin/Document/local/interop-webGUI/results/qos4567 --dowebgui True --robot_test --coordinate 31,26
+                --robot_ip 192.168.204.74 --do_roaming --cycles 1 --duration_to_skip 60
+                --bssids '{"root":{"2g":"8C:90:2D:26:15:66","5g":"8C:90:2D:26:15:67"},"node1":{"2g":"8C:90:2D:26:16:26","5g":"8C:90:2D:26:16:27"}}'
+                --robo_coordinates_json '{"floors": {"f1": {"real_devices": {}, "robo_coordinates": {
+                "10": {"x": 521.9096472062139, "y": 633.1044769417636, "os_type": null, "device_selected": "false"},
+                "13": {"x": 339.35399782162926, "y": 342.4128711006383, "os_type": null, "device_selected": "false"},
+                "26": {"x": 1154.0183725509348, "y": 595.2104375433465, "os_type": null, "device_selected": "true"},
+                "27": {"x": 981.7113780904756, "y": 173.25908407378714, "os_type": null, "device_selected": "false"},
+                "31": {"x": 253.39818386169136, "y": 703.859571239958, "os_type": null, "device_selected": "true"}},
+                "ap": {}, "lanforge": {}, "image_details": {"bg_img": "floor_plan_small_cs.png", "width": 1720, "height": 1030}}},
+                "background_image_details": {"bg_img": "floor_plan_small_cs.png", "width": 1720, "height": 1030}}'
+
             # Command Line Interface to run upload scenario for Real clients with background ping and wifi analysis
             python3 lf_interop_qos.py --mgr 192.168.207.75 --upstream_port eth1 --tos "BK,BE,VI,VO" --traffic_type lf_udp
                 --download 0 --upload 10000000 --test_duration 2m --enable_bg_ping --wifi_analysis
@@ -113,6 +139,7 @@ LICENSE:    Free to distribute and modify. LANforge systems must be licensed.
 """
 
 from lf_base_robo import RobotClass
+from lf_floor_plan_markers import FloorPlanMarkers
 import time
 import argparse
 import base64
@@ -242,9 +269,13 @@ class ThroughputQOS(Realm):
                  rotation_enabled=None,
                  angle_list=None,
                  do_bandsteering=False,
+                 do_roaming=False,
                  cycles=None,
                  bssids=None,
-                 duration_to_skip=None):
+                 roaming_bssids=None,
+                 duration_to_skip=None,
+                 robo_coordinates_json=None,
+                 per_client_graphs=False):
         super().__init__(lfclient_host=host,
                          lfclient_port=port)
         self.ssid_list = []
@@ -343,8 +374,27 @@ class ThroughputQOS(Realm):
         self.actual_monitoring_duration_seconds = 0
         self.all_devices_stopped = False
         self.do_bandsteering = do_bandsteering
+        self.do_roaming = do_roaming
+        self.per_client_graphs = per_client_graphs
+        # Band steering and roaming always move continuously; do_bandsteering/do_roaming only add their own tracking report.
+        self.is_continuous_run = do_bandsteering or do_roaming
+        self.cycle_log = []
         self.bssids = bssids.split(",") if bssids else []
-        # Modern real-client report: only main() turns real_modern on (standalone real run, no robot / bandsteering), so direct callers
+        # {node: {band: bssid}}, e.g. {"root": {"2g": "AA:..", "5g": "BB:.."}, "node1": {"2g": "CC:.."}}
+        self.roaming_bssids = roaming_bssids if roaming_bssids else {}
+        # bssid -> node, used to tell which AP/node a client is currently on
+        self.bssid_to_node = {
+            bssid.strip().lower(): node
+            for node, bands_map in self.roaming_bssids.items()
+            for bssid in bands_map.values()
+        }
+        # bssid -> band (e.g. "2g", "5g", "6g"), from the same --bssids mapping
+        self.bssid_to_band = {
+            bssid.strip().lower(): band
+            for bands_map in self.roaming_bssids.values()
+            for band, bssid in bands_map.items()
+        }
+        # Modern real-client report: only main() turns real_modern on (standalone real run or continuous robot run), so direct callers
         # (lf_mixed_traffic / lf_multi_traffic / webgui) keep the existing report content. The ping / wifi analysis objects stay None
         # unless main() starts them (--enable_bg_ping / --wifi_analysis), which also keeps this object picklable for lf_mixed_traffic.
         self.real_modern = False
@@ -358,7 +408,7 @@ class ThroughputQOS(Realm):
         self.cycles = cycles
         if robot_test:
             if self.dowebgui:
-                self.get_live_view = True if not self.do_bandsteering else False
+                self.get_live_view = True if not self.is_continuous_run else False
             self.robot_ip = robot_ip
             self.coordinate = coordinate
             self.rotation = rotation
@@ -375,6 +425,7 @@ class ThroughputQOS(Realm):
             self.robot.coordinate_list = self.coordinate_list
             self.robot.time_to_reach = duration_to_skip
             self.robot.total_cycles = cycles
+        self.robo_coordinates = FloorPlanMarkers(robo_coordinates_json, selected_coordinates=self.coordinate_list if robot_test else None)
 
     def os_type(self):
         response = self.json_get("/resource/all")
@@ -822,8 +873,8 @@ class ThroughputQOS(Realm):
             raise ValueError("Monitor needs a list of Layer 3 connections")
         # monitor columns
         start_time = datetime.now()
-        if self.do_bandsteering:
-            # Bandsteering invokes monitor() repeatedly as a per-tick callback within one
+        if self.is_continuous_run:
+            # Band steering/roaming invokes monitor() repeatedly as a per-tick callback within one
             # continuous session, so only set this once for the whole session.
             if self.monitor_start_time is None:
                 self.monitor_start_time = start_time
@@ -834,7 +885,7 @@ class ThroughputQOS(Realm):
             # first coordinate.
             self.monitor_start_time = start_time
         test_start_time = datetime.now().strftime("%Y %d %H:%M:%S")
-        if not self.do_bandsteering:
+        if not self.is_continuous_run:
             print("Test started at: ", test_start_time)
             print("Monitoring cx and endpoints")
         end_time = start_time + timedelta(seconds=int(self.test_duration))
@@ -904,8 +955,8 @@ class ThroughputQOS(Realm):
         while datetime.now() < end_time or getattr(self, "background_run", None):
             if self.all_devices_stopped:
                 # already gave up on recovery earlier; don't re-run the 40s wait on every
-                # bandsteering tick
-                if self.do_bandsteering:
+                # band-steering/roaming tick
+                if self.is_continuous_run:
                     return pd.DataFrame(self.band_steering_df)
                 break
             if self.robot_test:
@@ -1077,8 +1128,8 @@ class ThroughputQOS(Realm):
                     # navigation state.
                     if self.robot_test:
                         self.robot.update_nav_data_for_all_cxs_stopped()
-                    if self.do_bandsteering:
-                        self.actual_monitoring_duration_seconds += (datetime.now() - start_time).total_seconds()
+                    if self.is_continuous_run:
+                        self.actual_monitoring_duration_seconds = (datetime.now() - self.monitor_start_time).total_seconds()
                         return pd.DataFrame(self.band_steering_df)
                     break
             response1 = t_response
@@ -1140,14 +1191,14 @@ class ThroughputQOS(Realm):
                     for col_keys, col_values in rates_data.items():
                         self.overall[-1].update({
                             col_keys: col_values[-1]})
-                    if self.do_bandsteering:
+                    if self.is_continuous_run:
                         robot_x, robot_y, prev_coord, nex_coord = self.robot.get_robot_pose()
                         self.overall[-1]["robot_x"] = robot_x
                         self.overall[-1]["robot_y"] = robot_y
                         self.overall[-1]["from_coordinate"] = prev_coord
                         self.overall[-1]["to_coordinate"] = nex_coord
                     # Appending the data according to the time gap (for webgui)
-                    if not self.do_bandsteering and self.dowebgui and (current_time - previous_time).total_seconds() >= time_break:
+                    if not self.is_continuous_run and self.dowebgui and (current_time - previous_time).total_seconds() >= time_break:
                         self.df_for_webui.append(self.overall[-1])
                         previous_time = current_time
 
@@ -1176,14 +1227,14 @@ class ThroughputQOS(Realm):
                     for col_keys, col_values in rates_data.items():
                         self.overall[-1].update({
                             col_keys: col_values[-1]})
-                    if self.do_bandsteering:
+                    if self.is_continuous_run:
                         robot_x, robot_y, prev_coord, nex_coord = self.robot.get_robot_pose()
                         self.overall[-1]["robot_x"] = robot_x
                         self.overall[-1]["robot_y"] = robot_y
                         self.overall[-1]["from_coordinate"] = prev_coord
                         self.overall[-1]["to_coordinate"] = nex_coord
                     # Appending the data according to the time gap (for webgui)
-                    if not self.do_bandsteering and self.dowebgui and (current_time - previous_time).total_seconds() >= time_break:
+                    if not self.is_continuous_run and self.dowebgui and (current_time - previous_time).total_seconds() >= time_break:
                         self.df_for_webui.append(self.overall[-1])
                         previous_time = current_time
                 else:
@@ -1211,20 +1262,20 @@ class ThroughputQOS(Realm):
                     for col_keys, col_values in rates_data.items():
                         self.overall[-1].update({
                             col_keys: col_values[-1]})
-                    if self.do_bandsteering:
+                    if self.is_continuous_run:
                         robot_x, robot_y, prev_coord, nex_coord = self.robot.get_robot_pose()
                         self.overall[-1]["robot_x"] = robot_x
                         self.overall[-1]["robot_y"] = robot_y
                         self.overall[-1]["from_coordinate"] = prev_coord
                         self.overall[-1]["to_coordinate"] = nex_coord
                     # Appending the data according to the time gap (for webgui)
-                    if not self.do_bandsteering and self.dowebgui and (current_time - previous_time).total_seconds() >= time_break:
+                    if not self.is_continuous_run and self.dowebgui and (current_time - previous_time).total_seconds() >= time_break:
                         self.df_for_webui.append(self.overall[-1])
                         previous_time = current_time
-            if self.do_bandsteering:
+            if self.is_continuous_run:
                 self.band_steering_df.append(self.overall[-1])
             if self.dowebgui == "True":
-                if not self.do_bandsteering:
+                if not self.is_continuous_run:
                     for key, value in t_response.items():
                         row_data = [value[0], value[1]]
                         individual_device_data[key].loc[len(individual_device_data[key])] = row_data
@@ -1234,7 +1285,7 @@ class ThroughputQOS(Realm):
                 if not self.robot_test:
                     df1.to_csv('{}/overall_throughput.csv'.format(runtime_dir), index=False)
                 else:
-                    if self.do_bandsteering:
+                    if self.is_continuous_run:
                         df1 = pd.DataFrame(self.band_steering_df)
                         df1.to_csv('{}/overall_throughput.csv'.format(runtime_dir), index=False)
                     else:
@@ -1244,11 +1295,11 @@ class ThroughputQOS(Realm):
                     if data["status"] != "Running":
                         self.test_stopped_by_user = True
                         logger.warning('Test is stopped by the user')
-                        if self.do_bandsteering:
+                        if self.is_continuous_run:
                             df = pd.DataFrame(self.band_steering_df)
                             self.throughput_data.append(throughput.copy())
                             # accumulate real monitoring time so the report shows actual duration, not just configured
-                            self.actual_monitoring_duration_seconds += (datetime.now() - start_time).total_seconds()
+                            self.actual_monitoring_duration_seconds = (datetime.now() - self.monitor_start_time).total_seconds()
                             return df
                         break
                 # Adjust time_gap based on elapsed time since start (for webui)
@@ -1285,7 +1336,7 @@ class ThroughputQOS(Realm):
                     else:
                         time_break = 120
             else:
-                if self.do_bandsteering:
+                if self.is_continuous_run:
                     df1 = pd.DataFrame(self.band_steering_df)
                     df1.to_csv('overall_throughput.csv', index=False)
                 time_break = 1
@@ -1296,13 +1347,13 @@ class ThroughputQOS(Realm):
                 avg_drop_a[ind].append(throughput[ind][2])
                 avg_drop_b[ind].append(throughput[ind][3])
 
-            # Reusing monitor logic for band steering, but only need one record per call,
+            # Reusing monitor logic for band steering/roaming, but only need one record per call,
             # so return after first iteration instead of running for full duration
-            if self.do_bandsteering:
+            if self.is_continuous_run:
                 df = pd.DataFrame(self.band_steering_df)
                 self.throughput_data.append(throughput.copy())
                 # accumulate real monitoring time so the report shows actual duration, not just configured
-                self.actual_monitoring_duration_seconds += (datetime.now() - start_time).total_seconds()
+                self.actual_monitoring_duration_seconds = (datetime.now() - self.monitor_start_time).total_seconds()
                 return df
 
         if self.robot_test and self.dowebgui and self.df_for_webui:
@@ -1868,7 +1919,7 @@ class ThroughputQOS(Realm):
 
     def build_real_summary(self, report, data_set, load):
         """Real-client report (tdr content): Overall Test Verdict card, Key Findings, QoS throughput distribution chart and
-        Priority Validation table. Only called for a standalone real-client run (self.real_modern); other scenarios keep their existing content.
+        Priority Validation table. Only called when self.real_modern is set (standalone real-client or continuous robot run); other scenarios keep their existing content.
         """
         # Hide global table search bar for cleaner report
         report.set_custom_html('<style>.table-search-bar { display: none !important; }</style>')
@@ -1937,6 +1988,38 @@ class ThroughputQOS(Realm):
         self.add_test_summary_to_report(report, priority_order=priority_order, overall_rating=overall_rating,
                                         vo_val=vo_val, vi_val=vi_val, be_val=be_val, bk_val=bk_val,
                                         rssi_values=rssi_list)
+
+        if self.is_continuous_run and self.robo_coordinates.has_valid_coordinates():
+            self.add_robo_coordinates_images_to_report(report)
+        if self.do_roaming and self.roaming_bssids:
+            report.set_table_title("Roaming APs / BSSIDs")
+            report.build_table_title()
+            nodes, node_bands, ap_bssids = [], [], []
+            for node, band_map in self.roaming_bssids.items():
+                for band, bssid in band_map.items():
+                    nodes.append(node)
+                    node_bands.append(band.upper())
+                    ap_bssids.append(bssid)
+            report.set_table_dataframe(pd.DataFrame({
+                'AP / Node': nodes,
+                'Band': node_bands,
+                'BSSID': ap_bssids,
+            }))
+            report.build_table()
+
+        if self.do_bandsteering and self.bssids:
+            band_order = ["2.4 GHz", "5 GHz", "6 GHz"]
+            ap_bssids, node_bands = [], []
+            for index, bssid in enumerate(self.bssids):
+                ap_bssids.append(bssid)
+                node_bands.append(band_order[index] if index < len(band_order) else "Unknown")
+            report.set_table_title("Band Steering BSSIDs")
+            report.build_table_title()
+            report.set_table_dataframe(pd.DataFrame({
+                'BSSID': ap_bssids,
+                'Band': node_bands,
+            }))
+            report.build_table()
 
         # --- Test Results - QoS Throughput Distribution ---
         report.set_obj_html(
@@ -2098,13 +2181,24 @@ class ThroughputQOS(Realm):
                                 " maintaining acceptable performance levels,ensuring that the network meets the required QoS"
                                 " standards and can adequately support the expected user demands.")
         if real:  # tdr "Test Overview" wording (the IoT text stays as it is, only its heading changes)
-            report.set_obj_html(_obj_title="Test Overview",
-                                _obj=report.objective if iot_summary else
-                                "The Candela QoS test is designed to measure an Access Point's ability to prioritize different types of "
-                                "traffic across real clients such as Android, Linux, Windows, MacBook and iOS devices. The test "
-                                "generates simultaneous traffic for multiple QoS classes including Voice (VO), Video (VI), Best Effort "
-                                "(BE), and Background (BK), and evaluates how effectively the AP enforces traffic prioritization "
-                                "under load.")
+            if self.do_roaming:
+                overview_text = (
+                    "The Candela QoS Test with Roaming evaluates an Access Point's ability to maintain "
+                    "QoS prioritization and deliver consistent per-class throughput while real clients "
+                    "roam continuously between the coverage areas of multiple APs. The test generates "
+                    "simultaneous traffic for Voice (VO), Video (VI), Best Effort (BE), and Background "
+                    "(BK) classes and measures throughput, drop rate, and connectivity to verify that the "
+                    "APs maintain traffic prioritization and provide smooth handoffs throughout roaming."
+                )
+            else:
+                overview_text = report.objective if iot_summary else (
+                    "The Candela QoS test is designed to measure an Access Point's ability to prioritize different types of "
+                    "traffic across real clients such as Android, Linux, Windows, MacBook and iOS devices. The test "
+                    "generates simultaneous traffic for multiple QoS classes including Voice (VO), Video (VI), Best Effort "
+                    "(BE), and Background (BK), and evaluates how effectively the AP enforces traffic prioritization "
+                    "under load."
+                )
+            report.set_obj_html(_obj_title="Test Overview", _obj=overview_text)
         report.build_objective()
         if real:  # Overall Test Verdict, Key Findings, QoS throughput chart and Priority Validation table (tdr)
             self.build_real_summary(report, data_set, load)
@@ -2186,7 +2280,7 @@ class ThroughputQOS(Realm):
         if security_mentioned and self.security and self.security not in ("None", "none", ""):
             test_setup_info["Security"] = self.security
         print(res["throughput_table_df"])
-        if self.do_bandsteering:
+        if self.is_continuous_run:
             del test_setup_info["Traffic Duration in minutes"]
             test_setup_info["Robot IP"] = self.robot_ip
             test_setup_info["Selected Coordinates"] = self.coordinate_list
@@ -2241,36 +2335,142 @@ class ThroughputQOS(Realm):
             report.set_csv_filename(graph.graph_image_name + ".csv")
             report.move_csv_file()
             report.build_graph()
-        if self.do_bandsteering:
-            self.get_bandsteering_stats(report=report, data=self.band_steering_df)
         self.generate_individual_graph(res, report, connections_download_avg, connections_upload_avg, avg_drop_a, avg_drop_b)
+        if self.do_bandsteering:
+            self.add_bandsteering_summary_to_report(report, self.band_steering_df)
+            self.get_bandsteering_stats(report=report, data=self.band_steering_df)
+        if self.do_roaming:
+            self.get_roaming_stats(report=report, data=self.band_steering_df)
+        if self.is_continuous_run and self.cycle_log:
+            report.set_table_title("{} Cycle Summary".format("Roaming" if self.do_roaming else "Band Steering"))
+            report.build_table_title()
+            report.set_custom_html("<p>Total Cycles Completed: {} of {}</p>".format(len(self.cycle_log), self.cycles))
+            report.build_custom()
+            cycle_numbers, start_times, end_times, time_taken = [], [], [], []
+            for cycle_num, start, end in self.cycle_log:
+                cycle_numbers.append(cycle_num)
+                start_times.append(start.strftime("%d/%m %I:%M:%S %p"))
+                end_times.append(end.strftime("%d/%m %I:%M:%S %p"))
+                total_seconds = int((end - start).total_seconds())
+                minutes, seconds = divmod(total_seconds, 60)
+                time_taken.append("{} min {:02d} sec".format(minutes, seconds))
+            report.set_table_dataframe(pd.DataFrame({
+                "Iteration": cycle_numbers,
+                "Start Time": start_times,
+                "End Time": end_times,
+                "Time Taken": time_taken,
+            }))
+            report.build_table()
+        # To add charging timestamps of robot in report when bandsteering/roaming is enabled
+        if self.is_continuous_run and len(self.robot.charging_timestamps) != 0:
+            report.set_obj_html(_obj_title="Charging Timestamps",
+                                _obj="")
+            report.build_objective()
+            df = pd.DataFrame(
+                self.robot.charging_timestamps,
+                columns=[
+                    "charge_dock_arrival_timestamp",
+                    "charging_completion_timestamp"
+                ]
+            )
+            # Add S.No column
+            df.insert(0, "S.No", range(1, len(df) + 1))
+            report.set_table_dataframe(df)
+            report.build_table()
+        if self.is_continuous_run and self.per_client_graphs:
+            band_categories = ["2.4 GHz", "5 GHz", "6 GHz"]
+            band_key_to_index = {'2': 0, '5': 1, '6': 2}
+            client_df = pd.DataFrame(self.band_steering_df).rename(columns={"timestamp": "TIMESTAMP"})
+            bssid_cols = [c for c in client_df.columns if "BSSID" in c]
+            channel_cols = [c for c in client_df.columns if "Channel" in c]
+            rssi_cols = [c for c in client_df.columns if "RSSI" in c]
+            for col in bssid_cols:
+                device_name = col.replace("BSSID", "").strip()
+                channel_col = next((c for c in channel_cols if device_name in c), None)
+                rssi_col = next((c for c in rssi_cols if device_name in c), None)
+                if not channel_col or not rssi_col or client_df.empty:
+                    continue
+
+                client_timestamps = client_df["TIMESTAMP"].values.tolist()
+                client_channel = client_df[channel_col].values.tolist()
+                client_bssid = client_df[col].values.tolist()
+                client_rssi = pd.to_numeric(client_df[rssi_col], errors='coerce').tolist()
+
+                def band_index(bssid, channel, band_key_to_index=band_key_to_index):
+                    if self.do_roaming:
+                        band_key = self.bssid_to_band.get(str(bssid).strip().lower())
+                        digits = ''.join(ch for ch in (band_key or '') if ch.isdigit())
+                        if digits in band_key_to_index:
+                            return band_key_to_index[digits]
+                    try:
+                        return 0 if int(channel) <= 14 else 1
+                    except (TypeError, ValueError):
+                        return 0
+
+                client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
+
+                report.set_obj_html(
+                    _obj_title=f"Real Time Band - {device_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi band {device_name} was connected to "
+                         f"throughout the test. The X-axis represents time, while the Y-axis "
+                         f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
+                report.build_objective()
+                graph_png = lf_graph_v2.lf_line_graph(
+                    _data_set=[client_band],
+                    _xaxis_name="Time",
+                    _yaxis_name="Band",
+                    _xaxis_categories=client_timestamps,
+                    _yaxis_categories=band_categories,
+                    _label=["Band"],
+                    _graph_image_name=f"line_graph_band_{device_name}",
+                ).build_line_graph()
+                report.set_graph_image(graph_png)
+                report.move_graph_image()
+                report.build_graph()
+
+                report.set_obj_html(
+                    _obj_title=f"Real Time WiFi Channel - {device_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi channel {device_name} was connected to "
+                         f"throughout the test. The X-axis represents time, while the Y-axis "
+                         f"indicates the channel number.")
+                report.build_objective()
+                graph_png = lf_graph_v2.lf_line_graph(
+                    _data_set=[client_channel],
+                    _xaxis_name="Time",
+                    _yaxis_name="WiFi Channel",
+                    _xaxis_categories=client_timestamps,
+                    _label=["Channel"],
+                    _graph_image_name=f"line_graph_channel_{device_name}",
+                ).build_line_graph()
+                report.set_graph_image(graph_png)
+                report.move_graph_image()
+                report.build_graph()
+
+                report.set_obj_html(
+                    _obj_title=f"Real Time RSSI - {device_name}",
+                    _obj=f"The graph below illustrates the received signal strength (RSSI) of "
+                         f"{device_name} throughout the test, against a -75 dBm reference threshold. "
+                         f"The X-axis represents time, while the Y-axis indicates the signal "
+                         f"strength in dBm.")
+                report.build_objective()
+                graph_png = lf_graph_v2.lf_line_graph(
+                    _data_set=[client_rssi, [-75] * len(client_rssi)],
+                    _xaxis_name="Time",
+                    _yaxis_name="RSSI (dBm)",
+                    _xaxis_categories=client_timestamps,
+                    _label=["RSSI", "-75 dBm threshold"],
+                    _dashed=[False, True],
+                    _graph_image_name=f"line_graph_rssi_{device_name}",
+                ).build_line_graph()
+                report.set_graph_image(graph_png)
+                report.move_graph_image()
+                report.build_graph()
         if not real and not self.robot_test:  # robot runs add it at the end, after Test Configuration
             add_setup_table(report, input_setup_info, "Information")
-        # To add charging timestamps of robot in report when bandsteering is enabled
-        if self.do_bandsteering:
-            if len(self.robot.charging_timestamps) != 0:
-                report.set_obj_html(_obj_title="Charging Timestamps",
-                                    _obj="")
-                report.build_objective()
-                df = pd.DataFrame(
-                    self.robot.charging_timestamps,
-                    columns=[
-                        "charge_dock_arrival_timestamp",
-                        "charging_completion_timestamp"
-                    ]
-                )
-                # Add S.No column
-                df.insert(0, "S.No", range(1, len(df) + 1))
-                report.set_table_dataframe(df)
-                report.build_table()
-            else:
-                report.set_obj_html(_obj_title="Charging Timestamps",
-                                    _obj="Robot did not went to charge during this test")
-                report.build_objective()
 
         if iot_summary:
             self.build_iot_report_section(report, iot_summary)
-        if self.robot_test:  # robot runs: Test Configuration and Information at the end of the report
+        if self.robot_test and not real:  # robot runs: Test Configuration and Information at the end of the report
             add_setup_table(report, test_setup_info, "Test Configuration")
             add_setup_table(report, input_setup_info, "Information")
         if real:  # tdr: opt-in wifi analysis / background ping sections, then the Test Configuration and Device Summary cards at the end
@@ -3470,6 +3670,10 @@ class ThroughputQOS(Realm):
                 avg_drop_a = self.qos_data[self.coordinate_list[coordinate]]["avg_drop_a"]
                 avg_drop_b = self.qos_data[self.coordinate_list[coordinate]]["avg_drop_b"]
                 self.generate_individual_coordinate(report, data, connections_download_avg, connections_upload_avg, avg_drop_a, avg_drop_b, coordinate, None)
+        self.add_wifi_analysis_to_report(report)
+        if self.background_ping:
+            self.add_background_ping_timeline_to_report(report)
+            self.background_ping.add_background_ping_to_report(report)
         input_setup_info = {
             "contact": "support@candelatech.com"
         }
@@ -3484,12 +3688,58 @@ class ThroughputQOS(Realm):
         report.write_pdf()
         logger.info("Monitoring Duration: {}".format(self.format_monitoring_duration()))
 
+    def add_bandsteering_summary_to_report(self, report, data):
+        """Adds the "Overall Band Steer Events Occurred Per Client" pie chart to the report,
+        showing how many band-steer events each client had during the test.
+
+        Args:
+            report (lf_report): report to add the chart to.
+            data (list): self.band_steering_df - a list of per-tick row dicts with
+                per-device "<device> BSSID" columns.
+
+        Example:
+            self.add_bandsteering_summary_to_report(report, self.band_steering_df)
+        """
+        df = pd.DataFrame(data)
+        bssid_cols = [c for c in df.columns if "BSSID" in c]
+
+        event_counts = {}
+        for col in bssid_cols:
+            device_name = col.replace("BSSID", "").strip()
+            bssid_series = df[col].astype(object)
+            previous_bssid = bssid_series.shift()
+            steered = bssid_series != previous_bssid
+            if self.bssids:
+                wanted = {bssid.strip().lower() for bssid in self.bssids}
+                normalised = bssid_series.map(lambda bssid: str(bssid).strip().lower())
+                steered &= normalised.shift().isin(wanted) & normalised.isin(wanted)
+            else:
+                steered &= previous_bssid.notna() & (previous_bssid != '-') & (bssid_series != '-')
+            event_counts[device_name] = int(steered.sum())
+
+        report.set_obj_html(
+            _obj_title="Overall Band Steer Events Occurred Per Client",
+            _obj="The chart below shows how many times each client was steered between the tracked "
+                 "BSSIDs during the test.")
+        report.build_objective()
+        # robot_test/do_bandsteering never runs through the legacy lf_mixed_traffic/lf_multi_traffic
+        # report path, so this can use the report_v2 pie chart directly rather than graph_classes().
+        pie = lf_graph_v2.lf_pie_graph(
+            _data_set=list(event_counts.values()),
+            _label=list(event_counts.keys()),
+            _graph_title="Overall Band Steer Events Occurred Per Client",
+            _graph_image_name="bandsteer_events_summary",
+            _label_formatter="{c}",
+        )
+        report.set_graph_image(pie.build_pie_graph())
+        report.build_graph()
+
     def get_bandsteering_stats(self, report=None, data=None):
         """
         Generate Band Steering statistics and reports for each device.
 
         This function processes per-device connection data to:
-        - Detect BSSID transitions (band steering events)
+        - Detect BSSID transitions (band steering events) between two tracked BSSIDs
         - Count occurrences of each configured BSSID
         - Generate a bar graph showing BSSID change counts
         - Create a detailed table of band steering events (if any)
@@ -3510,7 +3760,8 @@ class ThroughputQOS(Realm):
             - to_coordinate
 
         Behavior:
-            - Considers only BSSID changes within the configured list (self.bssids)
+            - A steer moves between two tracked BSSIDs, so both the previous and current row
+              must be one of the configured BSSIDs (self.bssids), compared case-insensitively
             - Ignores consecutive duplicate BSSID entries
             - Skips table generation if no valid band steering events are found
             - Always generates a graph (even if counts are zero)
@@ -3535,46 +3786,48 @@ class ThroughputQOS(Realm):
         channel_cols = [c for c in df.columns if "Channel" in c]
 
         for col in bssid_cols:
-            # Create a mask to detect valid BSSID transitions:
-            # - BSSID changes compared to previous row
-            # - BSSID belongs to configured list
-            allowed_bssids = set(self.bssids)
-
-            mask = (
-                (df[col] != df[col].shift()) &
-                (df[col].isin(allowed_bssids))
-            )
-
-            skip_table = not mask.any()
-
-            if skip_table:
-                # Initialize all BSSID counts to zero if no events found
-                bssid_counts = {bssid: 0 for bssid in self.bssids}
-            else:
-                bssid_list = df.loc[mask, col].tolist()
-                timestamp_list = df.loc[mask, "TIMESTAMP"].tolist()
-                from_coordinate_list = df.loc[mask, "From Coordinate"].tolist()
-                to_coordinate_list = df.loc[mask, "To Coordinate"].tolist()
-
-                bssid_counts = Counter(bssid_list)
-            # Ensure all configured BSSIDs are present in final count (default = 0
-            final_bssid_counts = {
-                bssid: bssid_counts.get(bssid, 0)
-                for bssid in self.bssids
-            }
-
-            x_axis = list(final_bssid_counts.keys())
-            y_axis = [[float(v)] for v in final_bssid_counts.values()]
-
             device_name = col.replace("BSSID", "").strip()
             channel_col = next(
                 (c for c in channel_cols if device_name in c), None
             )
 
-            channel_list = (
-                df.loc[mask, channel_col].tolist()
-                if channel_col and not skip_table else []
-            )
+            # A steer moves between two tracked BSSIDs, so both the previous and current row must be one of them.
+            bssid_series = df[col].astype(object)
+            previous_bssid = bssid_series.shift()
+            previous_channel = df[channel_col].astype(object).shift() if channel_col else None
+            steered = bssid_series != previous_bssid
+            if self.bssids:
+                # LANforge reports the AP in whatever case the driver gives it, so compare normalised.
+                wanted = {bssid.strip().lower() for bssid in self.bssids}
+                normalised = bssid_series.map(lambda bssid: str(bssid).strip().lower())
+                steered &= normalised.shift().isin(wanted) & normalised.isin(wanted)
+            else:
+                steered &= previous_bssid.notna() & (previous_bssid != '-') & (bssid_series != '-')
+
+            skip_table = not steered.any()
+
+            if skip_table:
+                # Initialize all BSSID counts to zero if no events found
+                final_bssid_counts = {bssid: 0 for bssid in self.bssids}
+            else:
+                filtered_df = df.loc[steered]
+                from_bssid_list = previous_bssid[steered].tolist()
+                bssid_list = filtered_df[col].tolist()
+                from_channel_list = previous_channel[steered].tolist() if channel_col else []
+                channel_list = filtered_df[channel_col].tolist() if channel_col else []
+                timestamp_list = filtered_df["TIMESTAMP"].tolist()
+                from_coordinate_list = filtered_df["From Coordinate"].tolist()
+                to_coordinate_list = filtered_df["To Coordinate"].tolist()
+
+                steered_counts = Counter(str(bssid).strip().lower() for bssid in bssid_list)
+                # Ensure all configured BSSIDs are present in final count (default = 0)
+                final_bssid_counts = {
+                    bssid: steered_counts.get(bssid.strip().lower(), 0)
+                    for bssid in self.bssids
+                }
+
+            x_axis = list(final_bssid_counts.keys())
+            y_axis = [[float(v)] for v in final_bssid_counts.values()]
 
             report.set_obj_html(
                 _obj_title=f"BSSID Change Count Of The Client {device_name}",
@@ -3623,9 +3876,11 @@ class ThroughputQOS(Realm):
             report.build_objective()
 
             table_df = pd.DataFrame({
-                "BSSID": bssid_list,
-                "Channel": channel_list,
                 "Timestamp": timestamp_list,
+                "From BSSID": from_bssid_list,
+                "To BSSID": bssid_list,
+                "From Channel": from_channel_list,
+                "To Channel": channel_list,
                 "From Coordinate": from_coordinate_list,
                 "To Coordinate": to_coordinate_list
             })
@@ -3633,7 +3888,162 @@ class ThroughputQOS(Realm):
             report.set_table_dataframe(table_df)
             report.build_table()
 
-    def perform_robo(self):
+    def get_roaming_stats(self, report=None, data=None):
+        """
+        Builds the roaming events table and the roam-count chart. A BSSID change to a
+        different node (self.bssid_to_node) is a roam; a BSSID change within the same
+        node (a band change) is a band steer. Both show up in the events table, tagged
+        by an "Event Type" column; only roams count toward the roam-count chart.
+        """
+        lf_bar_graph = graph_classes(report)[0]  # see add_bandsteering_summary_to_report: robot_test never runs through the legacy report path
+
+        df = pd.DataFrame(data)
+
+        rename_map = {
+            "timestamp": "TIMESTAMP",
+            "from_coordinate": "From Coordinate",
+            "to_coordinate": "To Coordinate",
+        }
+        df.rename(columns=rename_map, inplace=True)
+
+        bssid_cols = [c for c in df.columns if "BSSID" in c]
+        channel_cols = [c for c in df.columns if "Channel" in c]
+
+        def to_node(bssid):
+            return self.bssid_to_node.get(str(bssid).strip().lower())
+
+        report.set_obj_html(_obj_title="Roaming Results", _obj=" ")
+        report.build_objective()
+
+        node_names = list(self.roaming_bssids.keys())
+        if len(node_names) <= 1:
+            node_list_text = "".join(node_names)
+        elif len(node_names) == 2:
+            node_list_text = " and ".join(node_names)
+        else:
+            node_list_text = ", ".join(node_names[:-1]) + ", and " + node_names[-1]
+
+        report.set_obj_html(
+            _obj_title="Roaming Events Distribution Across Access Points",
+            _obj=(
+                "This chart illustrates the distribution of roaming events for each client across the "
+                "access points on the test floor. It provides a summary of client roaming behavior by "
+                "indicating how frequently each device transitioned between {node_list} during the "
+                "test.".format(node_list=node_list_text)
+            )
+        )
+        report.build_objective()
+
+        device_names = []
+        combined_counts = []
+        per_device_tables = []
+
+        for col in bssid_cols:
+            device_name = col.replace("BSSID", "").strip()
+            channel_col = next((c for c in channel_cols if device_name in c), None)
+
+            bssid_series = df[col].astype(object)
+            previous_bssid = bssid_series.shift()
+            previous_channel = df[channel_col].astype(object).shift() if channel_col else None
+            node_series = bssid_series.map(to_node)
+            previous_node = node_series.shift()
+
+            known = previous_node.notna() & node_series.notna()
+            roamed = known & (previous_node != node_series)
+            band_steered = known & (previous_node == node_series) & (previous_bssid != bssid_series)
+            transitioned = roamed | band_steered
+            filtered_df = df.loc[transitioned]
+
+            from_bssid_list = previous_bssid[transitioned].tolist()
+            bssid_list = filtered_df[col].tolist()
+            from_node_list = previous_node[transitioned].tolist()
+            node_list = node_series[transitioned].tolist()
+            from_channel_list = previous_channel[transitioned].tolist() if channel_col else []
+            channel_list = filtered_df[channel_col].tolist() if channel_col else []
+            timestamp_list = filtered_df["TIMESTAMP"].tolist()
+            from_coordinate_list = filtered_df["From Coordinate"].tolist()
+            to_coordinate_list = filtered_df["To Coordinate"].tolist()
+            event_type_list = ["Roaming" if is_roam else "Band Steering" for is_roam in roamed[transitioned].tolist()]
+
+            node_counts = Counter(node_series[roamed].tolist())
+            device_names.append(device_name)
+            combined_counts.append([float(node_counts.get(node, 0)) for node in node_names])
+
+            per_device_tables.append((device_name, {
+                "Timestamp": timestamp_list,
+                "Event Type": event_type_list,
+                "From Node": from_node_list,
+                "From BSSID": from_bssid_list,
+                "To Node": node_list,
+                "To BSSID": bssid_list,
+                "From Channel": from_channel_list,
+                "To Channel": channel_list,
+                "From Coordinate": from_coordinate_list,
+                "To Coordinate": to_coordinate_list
+            }))
+
+        if device_names:
+            base_colors = ['steelblue', 'orange', 'seagreen', 'firebrick', 'purple',
+                           'saddlebrown', 'orchid', 'gray', 'olive', 'teal']
+            bar_colors = [base_colors[i % len(base_colors)] for i in range(len(device_names))]
+            graph = lf_bar_graph(_data_set=combined_counts,
+                                 _xaxis_name="Node",
+                                 _yaxis_name="Number of Roams",
+                                 _xaxis_categories=node_names,
+                                 _graph_image_name="roam_count_combined",
+                                 _label=device_names,
+                                 _xaxis_step=1,
+                                 _graph_title="Roam count – All Devices",
+                                 _title_size=16,
+                                 _color_edge='black',
+                                 _bar_width=min(0.8 / len(device_names), 0.25),
+                                 _figsize=(12, 6),
+                                 _legend_loc="best",
+                                 _legend_box=(1.0, 1.0),
+                                 _dpi=96,
+                                 _show_bar_value=True,
+                                 _enable_csv=True,
+                                 _color=bar_colors,
+                                 _color_name=bar_colors,
+                                 )
+
+            graph_png = graph.build_bar_graph()
+            report.set_graph_image(graph_png)
+            report.move_graph_image()
+            report.set_csv_filename(graph.graph_image_name)
+            report.move_csv_file()
+            report.build_graph()
+
+        for device_name, table_df in per_device_tables:
+            report.set_obj_html(
+                _obj_title=f"Roaming Results for {device_name}",
+                _obj=" ")
+            report.build_objective()
+            report.set_table_dataframe(pd.DataFrame(table_df))
+            report.build_table()
+
+    def add_robo_coordinates_images_to_report(self, report):
+        """Adds the rendered floor-plan images (marked with each robot's coordinates) to the
+        report, one per floor that has usable robo_coordinates.
+
+        Args:
+            report (lf_report): report to add the images to.
+
+        Example:
+            self.add_robo_coordinates_images_to_report(report)
+        """
+        output_dir = os.path.abspath(report.path_date_time) if hasattr(report, 'path_date_time') else os.path.abspath(self.result_dir)
+        rendered_images = self.robo_coordinates.render_floor_images(output_dir)
+
+        for floor_id, image_path in rendered_images:
+            with open(image_path, "rb") as image_file:
+                image_base64 = base64.b64encode(image_file.read()).decode("ascii")
+            report.set_custom_html(
+                f"<h3>Floor Plan (Floor {floor_id})</h3>"
+                f"<div class='chart-card'><img src='data:image/png;base64,{image_base64}' alt='' /></div>")
+            report.build_custom()
+
+    def perform_robo(self, args):
         """
         It handles moving the robot to each coordinate,
         checking battery levels, rotating at each spot, and collecting Wi-Fi
@@ -3657,7 +4067,7 @@ class ThroughputQOS(Realm):
                 self.robot.testname = self.test_name
             passed_coord_list = []
             abort = False
-        if self.do_bandsteering:
+        if self.is_continuous_run:
             self.overall = []
             self.df_for_webui = []
             cycle_coords = self.robot.get_coordinates_list()
@@ -3666,10 +4076,18 @@ class ThroughputQOS(Realm):
                 logger.info("Test aborted")
                 exit(0)
             self.robot.do_bandsteering = True
+            if args.enable_bg_ping and self.background_ping is None:
+                self.background_ping = lf_interop_ping.Ping(host=args.mgr, port=args.mgr_port, target=args.bg_ping_target or args.upstream_port, interval=args.bg_ping_interval,
+                                                            sta_list=[], real=True, virtual=False, duration=0)
+                if not self.background_ping.start_background_ping(self.input_devices_list):
+                    self.background_ping = None
             cycles = self.cycles
             curr_cycle = 1
+            cycle_start_time = datetime.now()
+            cycle_just_closed = False
             logger.info("Current Cycle {}".format(curr_cycle))
             for coordinate in cycle_coords:
+                cycle_just_closed = False
                 if self.test_stopped_by_user or self.all_devices_stopped:
                     break
                 # Before moving to next coordinate, check if battery is sufficient
@@ -3681,18 +4099,27 @@ class ThroughputQOS(Realm):
                     monitor_function=lambda: self.monitor()
                 )
                 if self.all_devices_stopped:
-                    logger.warning("Band-steering test stopped because no devices recovered within 40 seconds.")
+                    if self.do_roaming:
+                        logger.warning("Roaming test stopped because no devices recovered within 40 seconds.")
+                    else:
+                        logger.warning("Band-steering test stopped because no devices recovered within 40 seconds.")
                     break
                 if matched:
                     logger.info("Reached the coordinate {}".format(coordinate))
                     if coordinate == coord_list[0]:
+                        cycle_end_time = datetime.now()
+                        self.cycle_log.append((curr_cycle, cycle_start_time, cycle_end_time))
                         curr_cycle += 1
+                        cycle_start_time = cycle_end_time
+                        cycle_just_closed = True
                         if curr_cycle > cycles:
                             logger.info("Completed all {} cycles".format(self.cycles))
                         else:
                             logger.info("current cycle {}".format(curr_cycle))
                 if abort:
                     break
+            if curr_cycle <= int(cycles) and not cycle_just_closed:
+                self.cycle_log.append((curr_cycle, cycle_start_time, datetime.now()))
             self.stop()
             upload = []
             download = []
@@ -3764,6 +4191,9 @@ class ThroughputQOS(Realm):
                 )
                 df1 = pd.DataFrame(self.band_steering_df)
                 df1.to_csv('{}/overall_throughput.csv'.format(self.result_dir, ), index=False)
+            if self.background_ping:
+                self.background_ping.stop_background_ping()
+            self.stop_wifi_analysis()
             self.generate_report(
                 data=data,
                 input_setup_info=input_setup_info,
@@ -3772,6 +4202,8 @@ class ThroughputQOS(Realm):
                 connections_download_avg=connections_download_avg,
                 avg_drop_a=dropa_connections,
                 avg_drop_b=dropb_connections)
+            if self.background_ping:
+                self.background_ping.cleanup()
             return
         for coordinate in coord_list:
             if self.robot_ip:
@@ -3794,6 +4226,11 @@ class ThroughputQOS(Realm):
                 if matched:
                     self.overall = []
                     self.df_for_webui = []
+                    if args.enable_bg_ping and self.background_ping is None:
+                        self.background_ping = lf_interop_ping.Ping(host=args.mgr, port=args.mgr_port, target=args.bg_ping_target or args.upstream_port, interval=args.bg_ping_interval,
+                                                                    sta_list=[], real=True, virtual=False, duration=0)
+                        if not self.background_ping.start_background_ping(self.input_devices_list):
+                            self.background_ping = None
                     # If rotations are not allowed
                     if not self.rotation_enabled:
                         test_results = {'test_results': []}
@@ -3910,7 +4347,12 @@ class ThroughputQOS(Realm):
                 if self.all_devices_stopped:
                     break
 
+        if self.background_ping:
+            self.background_ping.stop_background_ping()
+        self.stop_wifi_analysis()
         self.generate_report_for_robo(coordinate_list=coord_list, angle_list=self.rotation_list, passed_coordinates=passed_coord_list)
+        if self.background_ping:
+            self.background_ping.cleanup()
 
     def build_iot_report_section(self, report, iot_summary):
         """
@@ -4283,6 +4725,32 @@ EXAMPLES:   # Command Line Interface to run download scenario with tos : Voice
                 --mgr_port 8080 --traffic_type lf_udp --tos "VI,VO,BE,BK" --file_name g219 --group_name grp1 --profile_name Open3
                 --expected_passfail_value 0.3 --wait_time 30
 
+            # Command Line Interface to run the QOS Test along with Robot roaming between nodes at the specified coordinates.
+            ./lf_interop_qos.py  --ap_name Cisco --mgr 192.168.207.78 --upstream_port eth1 --upload 1000000 --mgr_port 8080 --traffic_type lf_udp
+                --tos "VI,VO,BE,BK" --ssid DLI-LPC992 --passwd Password@123 --security wpa2 --robot_ip 192.168.204.101 --coordinate root,node1,node2 --robot_test --do_roaming
+                --cycles 2 --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"}}'
+
+            # Command Line Interface to run the QOS Test along with Robot roaming between nodes on the given devices with background ping, wifi analysis and per client graphs.
+            python3 lf_interop_qos.py --ap_name Cisco --mgr 192.168.206.99 --upstream_port eth1 --upload 10000000 --mgr_port 8080
+                --traffic_type lf_udp --tos "VI,VO,BE,BK" --ssid DLI-LPC992 --passwd Password@123 --security wpa2 --robot_ip 192.168.204.87
+                --coordinate 10,3 --robot_test --do_roaming --cycles 5 --device_list 1.12,1.13 --wifi_analysis --enable_bg_ping --per_client_graphs
+                --bssids '{"root":{"2g":"8C:90:2D:26:15:66","5g":"8C:90:2D:26:15:67"},"node1":{"2g":"8C:90:2D:26:16:26","5g":"8C:90:2D:26:16:27"}}'
+
+            # Command Line Interface to run the QOS Test along with Robot roaming, embedding robot markers on a floor-plan image via --robo_coordinates_json from webui
+            python3 -u lf_interop_qos.py --mgr 192.168.206.99 --upstream_port 1.eth1 --security None --ssid "VOYAGER" --passwd "" --traffic_type lf_tcp
+                --download 10000000 --upload 0 --tos VO,VI,BE,BK --device_list 1.65 --test_name qos4567
+                --result_dir /home/litin/Document/local/interop-webGUI/results/qos4567 --dowebgui True --robot_test --coordinate 31,26
+                --robot_ip 192.168.204.74 --do_roaming --cycles 1 --duration_to_skip 60
+                --bssids '{"root":{"2g":"8C:90:2D:26:15:66","5g":"8C:90:2D:26:15:67"},"node1":{"2g":"8C:90:2D:26:16:26","5g":"8C:90:2D:26:16:27"}}'
+                --robo_coordinates_json '{"floors": {"f1": {"real_devices": {}, "robo_coordinates": {
+                "10": {"x": 521.9096472062139, "y": 633.1044769417636, "os_type": null, "device_selected": "false"},
+                "13": {"x": 339.35399782162926, "y": 342.4128711006383, "os_type": null, "device_selected": "false"},
+                "26": {"x": 1154.0183725509348, "y": 595.2104375433465, "os_type": null, "device_selected": "true"},
+                "27": {"x": 981.7113780904756, "y": 173.25908407378714, "os_type": null, "device_selected": "false"},
+                "31": {"x": 253.39818386169136, "y": 703.859571239958, "os_type": null, "device_selected": "true"}},
+                "ap": {}, "lanforge": {}, "image_details": {"bg_img": "floor_plan_small_cs.png", "width": 1720, "height": 1030}}},
+                "background_image_details": {"bg_img": "floor_plan_small_cs.png", "width": 1720, "height": 1030}}'
+
 SCRIPT_CLASSIFICATION:
             Test
 
@@ -4375,9 +4843,18 @@ LICENSE:    Free to distribute and modify. LANforge systems must be licensed.
     optional.add_argument('--coordinate', type=str, default='', help="The coordinate contains list of coordinates to be ")
     optional.add_argument('--rotation', type=str, default='', help="The set of angles to rotate at a particular point")
     optional.add_argument('--do_bandsteering', help='Enable bandsteering', action='store_true')
-    optional.add_argument('--cycles', type=int, default=1, help='No of cycles to perform band steering')
-    optional.add_argument('--bssids', type=str, default='', help='Comma separated list of BSSIDs to be used for the test')
+    optional.add_argument('--do_roaming', help='Enable roaming (always a continuous robot run). --bssids must then be a JSON string mapping each node '
+                                               'to its band BSSIDs, e.g. \'{"root":{"2g":"AA:BB:CC:DD:EE:11","5g":"AA:BB:CC:DD:EE:22"},'
+                                               '"node1":{"2g":"AA:BB:CC:DD:EE:33"}}\'', action='store_true')
+    optional.add_argument('--per_client_graphs', action='store_true',
+                          help='Add per-client Band/WiFi Channel/RSSI graphs during bandsteering/roaming runs. Off by default.')
+    optional.add_argument('--cycles', type=int, default=1, help='No of cycles to perform band steering/roaming')
+    optional.add_argument('--bssids', type=str, default='', help='Comma separated list of BSSIDs to be used for the test. '
+                                                                 'With --do_roaming, a JSON string of {node: {band: bssid}} instead - see --do_roaming help')
     optional.add_argument("--duration_to_skip", type=int, help='Specify the maximum time in seconds to skip a point if there is an obstacle', default=60)
+    optional.add_argument('--robo_coordinates_json', default=None,
+                          help='Path to a JSON file (or an inline JSON string) with floor/robot-coordinate data, used to draw robot '
+                               'markers on the floor-plan image in the report. Only used when --do_bandsteering or --do_roaming is also set.')
     # IOT ARGS
     parser.add_argument('--iot_test', help="If true will execute script for iot", action='store_true')
     optional.add_argument('--iot_ip',
@@ -4436,6 +4913,20 @@ LICENSE:    Free to distribute and modify. LANforge systems must be licensed.
     # TODO: set up logger
     # logger_config = lf_logger_config.lf_logger_config()
 
+    roaming_bssids = {}
+    if args.do_roaming:
+        if args.bssids:
+            try:
+                roaming_bssids = json.loads(args.bssids)
+            except json.JSONDecodeError as e:
+                logger.error("--bssids must be a JSON string like "
+                             "'{\"root\":{\"2g\":\"AA:BB:CC:DD:EE:11\"},\"node1\":{\"2g\":\"AA:BB:CC:DD:EE:22\"}}' "
+                             "when --do_roaming is set: %s", e)
+                exit(1)
+        args.bssids = ""
+
+    robo_coordinates_json = FloorPlanMarkers.parse_json(args.robo_coordinates_json)
+
     test_results = {'test_results': []}
 
     loads = {}
@@ -4469,8 +4960,6 @@ LICENSE:    Free to distribute and modify. LANforge systems must be licensed.
         direction = 'L3_' + args.traffic_type.split('_')[1].upper() + '_DL'
 
     validate_args(args)
-    if args.robot_test and (args.wifi_analysis or args.enable_bg_ping):
-        logger.warning("--wifi_analysis / --enable_bg_ping are not supported with --robot_test and are ignored")
     if args.test_duration.endswith('s') or args.test_duration.endswith('S'):
         args.test_duration = int(args.test_duration[0:-1])
     elif args.test_duration.endswith('m') or args.test_duration.endswith('M'):
@@ -4544,12 +5033,16 @@ LICENSE:    Free to distribute and modify. LANforge systems must be licensed.
                                        rotation_enabled=rotation_enabled,
                                        angle_list=angle_list,
                                        do_bandsteering=args.do_bandsteering,
+                                       do_roaming=args.do_roaming,
                                        cycles=args.cycles,
                                        bssids=args.bssids,
-                                       duration_to_skip=args.duration_to_skip
+                                       roaming_bssids=roaming_bssids,
+                                       duration_to_skip=args.duration_to_skip,
+                                       robo_coordinates_json=robo_coordinates_json,
+                                       per_client_graphs=args.per_client_graphs
                                        )
-        # tdr modern real-client report for the standalone run; robot / bandsteering runs keep their existing report content
-        throughput_qos.real_modern = not (args.robot_test or args.do_bandsteering)
+        # tdr modern real-client report for the standalone and continuous robot (bandsteering/roaming) runs; per-point robot runs keep their existing report content
+        throughput_qos.real_modern = not args.robot_test or throughput_qos.is_continuous_run
         throughput_qos.os_type()
         _, configured_device, _, configuration = throughput_qos.phantom_check()
         throughput_qos.qos_data["configuration"] = configuration
@@ -4612,7 +5105,9 @@ LICENSE:    Free to distribute and modify. LANforge systems must be licensed.
         throughput_qos.build()
         throughput_qos.monitor_cx()
         if args.robot_test:
-            throughput_qos.perform_robo()
+            if args.wifi_analysis:
+                throughput_qos.start_wifi_analysis(host=args.mgr, port=args.mgr_port, device_list=throughput_qos.input_devices_list)
+            throughput_qos.perform_robo(args)
             exit(1)
         if args.wifi_analysis:  # wifi events from just before the traffic starts, with the device list left after monitor_cx()
             throughput_qos.start_wifi_analysis(host=args.mgr, port=args.mgr_port, device_list=throughput_qos.input_devices_list)
