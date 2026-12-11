@@ -4,6 +4,7 @@ import tkinter
 from tkinter import ttk, messagebox
 from lf_json_viewer import view_json
 import importlib
+from lf_output_directory import ensure_output_directories
 import os
 
 lf_dut_json = importlib.import_module("lf_create_dut_json")
@@ -364,6 +365,8 @@ class lf_create_dut_tab():
             _dut_database=self.lf_dut_db_entry_var.get()
         )
 
+        if not ensure_output_directories([output_path], parent=self.dut_tab):
+            return
         try:
             dut_json.create()
         except (ValueError, OSError) as error:

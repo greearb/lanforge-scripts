@@ -3,6 +3,8 @@
 import tkinter
 from tkinter import ttk, messagebox
 import importlib
+import os
+from lf_output_directory import ensure_output_directories
 from lf_json_viewer import view_json
 import logging
 
@@ -308,6 +310,15 @@ When unchecked, create one test per selected radio.''')
         except ValueError as error:
             tkinter.messagebox.showerror(title="Invalid DUT network reference", message=str(error))
             return
+        output_paths = []
+        for band in ("2g", "5g", "6g"):
+            if getattr(self.radio_frame, f"suite_radios_{band}"):
+                directory = getattr(self, f"lf_ap_auto_{band}_dir_entry_var").get()
+                filename = getattr(self, f"lf_ap_auto_{band}_file_entry_var").get() or "tests.json"
+                output_paths.append(os.path.join(directory, filename))
+        if not ensure_output_directories(output_paths, parent=self.lf_ap_auto_frame):
+            return
+
         ap_auto_json = lf_create_ap_auto_json.lf_create_ap_auto_json(
             _enable_mlo=self.enable_mlo_var.get(),
             _dut_network_indexes=dut_network_indexes,

@@ -3,6 +3,7 @@
 import tkinter
 from tkinter import ttk
 import importlib
+from lf_output_directory import ensure_output_directories
 
 lf_rig_json = importlib.import_module("lf_create_rig_json")
 
@@ -192,5 +193,7 @@ class lf_create_rig_tab():
                                                   _lf_email_entry=self.lf_email_entry.get(),
                                                   _lf_email_production_entry=self.lf_email_production_entry.get())
 
+        if not ensure_output_directories([rig_json.get_file()], parent=self.rig_tab):
+            return
         rig_json.create()
         tkinter.messagebox.showinfo(title="success", message=self.lf_rig_file_entry_var.get() + " created")

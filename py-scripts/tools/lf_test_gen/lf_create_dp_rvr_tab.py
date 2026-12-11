@@ -3,6 +3,8 @@
 import tkinter
 from tkinter import ttk
 import importlib
+import os
+from lf_output_directory import ensure_output_directories
 from lf_json_viewer import view_json
 import logging
 
@@ -77,25 +79,28 @@ The Packet Size needs end in Custom for example   64:Custom''')
         self.lf_dp_rvr_download_speed_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["<custom>", "100%", "85%", "75%", "65%", "50%", "25%", "10%", "5%", "1%", "0%"])
         self.lf_dp_rvr_download_speed_combobox.current(1)
         self.lf_dp_rvr_download_speed_combobox.grid(row=row, column=1)
-        self.window_tooltip.bind(self.lf_dp_rvr_download_speed_combobox, '''Download speed is assoicated with DUT Transmit
-if on DUT Receive is choosen the Download speed is set to 0''')
+        self.window_tooltip.bind(self.lf_dp_rvr_download_speed_combobox, 'Direction defaults: DUT Receive = 100% download; DUT Transmit = 1% download; both = 100% download.')
 
         self.lf_dp_rvr_upload_speed_label = tkinter.Label(self.lf_dp_rvr_frame, text="Upload Speed")
         self.lf_dp_rvr_upload_speed_label.grid(row=row, column=2)
         self.lf_dp_rvr_upload_speed_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["<custom>", "100%", "85%", "75%", "65%", "50%", "25%", "10%", "5%", "1%", "0%"])
-        self.lf_dp_rvr_upload_speed_combobox.current(10)
+        self.lf_dp_rvr_upload_speed_combobox.set("1%")
         self.lf_dp_rvr_upload_speed_combobox.grid(row=row, column=3)
-        self.window_tooltip.bind(self.lf_dp_rvr_upload_speed_combobox, '''Upload speed is associated with with DUT Receive
-if only DUT Transmit is choosen the upload speed is set to 0''')
+        self.window_tooltip.bind(self.lf_dp_rvr_upload_speed_combobox, 'Direction defaults: DUT Receive = 1% upload; DUT Transmit = 100% upload; both = 100% upload.')
+
+        self.lf_dp_rvr_dut_traffic_direction_combobox.bind(
+            "<<ComboboxSelected>>", self.update_direction_speeds)
+        self.lf_dp_rvr_dut_traffic_direction_combobox.bind("<FocusOut>", self.update_direction_speeds)
+        self.update_direction_speeds()
 
         # Row 4
         row += 1
         self.lf_dp_rvr_bandwidth_label = tkinter.Label(self.lf_dp_rvr_frame, text="Bandwidth")
         self.lf_dp_rvr_bandwidth_label.grid(row=row, column=0)
-        self.lf_dp_rvr_bandwidth_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["AUTO", "20", "40", "80", "160"])
+        self.lf_dp_rvr_bandwidth_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["AUTO", "20", "40", "80", "160", "320"])
         self.lf_dp_rvr_bandwidth_combobox.current(0)
         self.lf_dp_rvr_bandwidth_combobox.grid(row=row, column=1)
-        self.window_tooltip.bind(self.lf_dp_rvr_bandwidth_combobox, '''Bandwidth AUTO, 20, 40, 80, 160''')
+        self.window_tooltip.bind(self.lf_dp_rvr_bandwidth_combobox, '''Bandwidth AUTO, 20, 40, 80, 160, 320''')
 
         self.lf_dp_rvr_spatial_streams_label = tkinter.Label(self.lf_dp_rvr_frame, text="Spatial Streams")
         self.lf_dp_rvr_spatial_streams_label.grid(row=row, column=2)
@@ -120,24 +125,24 @@ if only DUT Transmit is choosen the upload speed is set to 0''')
         row += 1
         self.lf_dp_rvr_attenuation_2g_label = tkinter.Label(self.lf_dp_rvr_frame, text="Attenuation 2g")
         self.lf_dp_rvr_attenuation_2g_label.grid(row=row, column=0)
-        self.lf_dp_rvr_attenuation_2g_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["<custom>", "0..+100..500", "0..+100..600", "0..+100..700", "400,450,460,470,490,500"])
-        self.lf_dp_rvr_attenuation_2g_combobox.current(1)
+        self.lf_dp_rvr_attenuation_2g_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["0", "<custom>", "0..+100..500", "0..+100..600", "0..+100..700", "400,450,460,470,490,500"])
+        self.lf_dp_rvr_attenuation_2g_combobox.current(0)
         self.lf_dp_rvr_attenuation_2g_combobox.grid(row=row, column=1)
         self.window_tooltip.bind(self.lf_dp_rvr_attenuation_2g_combobox, '''Select the atteunation range  <start>..+<step>..<end>
 May also enter custom Example 0..+100..700''')
 
         self.lf_dp_rvr_attenuation_5g_label = tkinter.Label(self.lf_dp_rvr_frame, text="Attenuation 5g")
         self.lf_dp_rvr_attenuation_5g_label.grid(row=row, column=2)
-        self.lf_dp_rvr_attenuation_5g_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["<custom>", "0..+100..500", "0..+100..600", "0..+100..700", "400,450,460,470,490,500"])
-        self.lf_dp_rvr_attenuation_5g_combobox.current(1)
+        self.lf_dp_rvr_attenuation_5g_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["0", "<custom>", "0..+100..500", "0..+100..600", "0..+100..700", "400,450,460,470,490,500"])
+        self.lf_dp_rvr_attenuation_5g_combobox.current(0)
         self.lf_dp_rvr_attenuation_5g_combobox.grid(row=row, column=3)
         self.window_tooltip.bind(self.lf_dp_rvr_attenuation_5g_combobox, '''Select the atteunation range  <start>..+<step>..<end>
 May also enter custom Example 0..+100..700''')
 
         self.lf_dp_rvr_attenuation_6g_label = tkinter.Label(self.lf_dp_rvr_frame, text="Attenuation 6g")
         self.lf_dp_rvr_attenuation_6g_label.grid(row=row, column=4)
-        self.lf_dp_rvr_attenuation_6g_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["<custom>", "0..+100..500", "0..+100..600", "0..+100..700", "400,450,460,470,490,500"])
-        self.lf_dp_rvr_attenuation_6g_combobox.current(1)
+        self.lf_dp_rvr_attenuation_6g_combobox = ttk.Combobox(self.lf_dp_rvr_frame, values=["0", "<custom>", "0..+100..500", "0..+100..600", "0..+100..700", "400,450,460,470,490,500"])
+        self.lf_dp_rvr_attenuation_6g_combobox.current(0)
         self.lf_dp_rvr_attenuation_6g_combobox.grid(row=row, column=5)
         self.window_tooltip.bind(self.lf_dp_rvr_attenuation_6g_combobox, '''Select the atteunation range  <start>..+<step>..<end>
 May also enter custom Example 0..+100..700''')
@@ -282,6 +287,18 @@ lf_inspect will compare performance between two individual runs for Chamber View
         #
         # ------------------------------------------------------------------------------------
 
+    def update_direction_speeds(self, event=None):
+        direction = self.lf_dp_rvr_dut_traffic_direction_combobox.get()
+        directions = {part.strip() for part in direction.split(";")}
+        speeds = {
+            frozenset({"DUT Receive"}): ("100%", "1%"),
+            frozenset({"DUT Transmit"}): ("1%", "100%"),
+            frozenset({"DUT Transmit", "DUT Receive"}): ("100%", "100%"),
+        }.get(frozenset(directions))
+        if speeds:
+            self.lf_dp_rvr_download_speed_combobox.set(speeds[0])
+            self.lf_dp_rvr_upload_speed_combobox.set(speeds[1])
+
     def view_band_json(self, band):
         view_json(self.lf_dp_rvr_frame,
                   getattr(self, f"lf_dp_rvr_{band}_file_entry_var").get(),
@@ -342,6 +359,15 @@ lf_inspect will compare performance between two individual runs for Chamber View
         except ValueError as error:
             tkinter.messagebox.showerror(title="Invalid DUT network reference", message=str(error))
             return
+        output_paths = []
+        for band in ("2g", "5g", "6g"):
+            if getattr(self.radio_frame, f"suite_radios_{band}"):
+                directory = getattr(self, f"lf_dp_rvr_{band}_dir_entry_var").get()
+                filename = getattr(self, f"lf_dp_rvr_{band}_file_entry_var").get() or "tests.json"
+                output_paths.append(os.path.join(directory, filename))
+        if not ensure_output_directories(output_paths, parent=self.lf_dp_rvr_frame):
+            return
+
         dp_rvr_json = lf_create_dp_rvr_json.lf_create_dp_rvr_json(
             _enable_mlo=self.enable_mlo_var.get(),
             _dut_network_indexes=dut_network_indexes,

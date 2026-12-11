@@ -188,6 +188,14 @@ class lf_create_dp_rvr_json():
             stem += f"_{self.suite_type}"
         return os.path.join(directory, stem + (extension or ".json"))
 
+    def _mlo_filename(self, filename):
+        stem, extension = os.path.splitext(filename)
+        if stem.lower().endswith("_mlo"):
+            stem = stem[:-4]
+        if self.enable_mlo:
+            stem += "_mlo"
+        return stem + extension
+
     def get_file_2g(self):
         return self.file_2g
 
@@ -255,6 +263,7 @@ class lf_create_dp_rvr_json():
         if self.test_suite_band == "2g":
             if self.file_2g == "":
                 self.file_2g = self.suite_radios_2g + ".json"
+            self.file_2g = self._mlo_filename(self.file_2g)
             if self.dir_2g != "":
                 self.dir_file_2g = self.dir_2g + "/" + self.file_2g
             else:
@@ -270,6 +279,7 @@ class lf_create_dp_rvr_json():
         elif self.test_suite_band == "5g":
             if self.file_5g == "":
                 self.file_5g = self.suite_radios_5g + ".json"
+            self.file_5g = self._mlo_filename(self.file_5g)
             if self.dir_5g != "":
                 self.dir_file_5g = self.dir_5g + "/" + self.file_5g
             else:
@@ -285,6 +295,7 @@ class lf_create_dp_rvr_json():
         elif self.test_suite_band == "6g":
             if self.file_6g == "":
                 self.file_6g = self.suite_radios_6g + ".json"
+            self.file_6g = self._mlo_filename(self.file_6g)
             if self.dir_6g != "":
                 self.dir_file_6g = self.dir_6g + "/" + self.file_6g
             else:

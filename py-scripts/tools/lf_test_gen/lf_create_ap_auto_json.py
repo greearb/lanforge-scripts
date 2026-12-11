@@ -146,6 +146,9 @@ class lf_create_ap_auto_json():
         if self.file_6g == "":
             self.file_6g = "ct_perf_ap_auto_6g" + _suite_radios_6g + ".json"
 
+        for band in ("2g", "5g", "6g"):
+            setattr(self, f"file_{band}", self._mlo_filename(getattr(self, f"file_{band}")))
+
         self.dir_file_2g = ""
         self.dir_file_5g = ""
         self.dir_file_6g = ""
@@ -189,6 +192,14 @@ class lf_create_ap_auto_json():
         self.ap_auto_6g_json = ""
 
         self.last_2g_radio = 0
+
+    def _mlo_filename(self, filename):
+        stem, extension = os.path.splitext(filename)
+        if stem.lower().endswith("_mlo"):
+            stem = stem[:-4]
+        if self.enable_mlo:
+            stem += "_mlo"
+        return stem + extension
 
     def get_file_2g(self):
         return self.file_2g
