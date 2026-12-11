@@ -2807,7 +2807,7 @@ class Throughput(Realm):
             return fields
         excluded = ("upload", "(ul)", "ul score") if self.direction == "Download" else (
             "download", "(dl)", "dl score")
-        excluded_drop = "average tx drop %" if self.direction == "Download" else "average rx drop %"
+        excluded_drop = "avg drop % ul" if self.direction == "Download" else "avg drop % dl"
         return {label: value for label, value in fields.items()
                 if label.strip().lower() != excluded_drop
                 and not any(token in label.strip().lower() for token in excluded)}
@@ -3822,8 +3822,9 @@ class Throughput(Realm):
                             # Append average upload and download drop from filtered dataframe
                             upload_drop.append(round(sum(upload_drop_col) / len(upload_drop_col), 2))
                             download_drop.append(round(sum(download_drop_col) / len(download_drop_col), 2))
-                            rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
-                            avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                            rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
+                            avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2)
+                                                if (filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
                             # Calculate and append upload and download throughput to lists
                             upload_list.append(str(round((int(self.cx_profile.side_a_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
                             download_list.append(str(round((int(self.cx_profile.side_b_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
@@ -3841,12 +3842,13 @@ class Throughput(Realm):
                             # Append 0 for upload data
                             upload_data.append(0)
 
-                            rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
+                            rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
 
                             # Calculate and append upload and download throughput to lists
                             upload_list.append(str(round((int(self.cx_profile.side_a_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
                             download_list.append(str(round((int(self.cx_profile.side_b_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
-                            avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                            avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2)
+                                                if (filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
                             # Append average download drop data from filtered dataframe
 
                             download_drop.append(round(sum(download_drop_col) / len(download_drop_col), 2))
@@ -3862,7 +3864,7 @@ class Throughput(Realm):
                             upload_list.append(str(round((int(self.cx_profile.side_a_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
                             download_list.append(str(round((int(self.cx_profile.side_b_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
 
-                            rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
+                            rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
 
                             # Append Average upload data from filtered dataframe
                             upload_data.append(round(sum(upload_col) / len(upload_col), 2))
@@ -3870,7 +3872,8 @@ class Throughput(Realm):
                             download_data.append(0)
                             # Append average upload drop data from filtered dataframe
                             upload_drop.append(round(sum(upload_drop_col) / len(upload_drop_col), 2))
-                            avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                            avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2)
+                                                if (filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                             if self.cx_profile.side_a_min_pdu == -1:
                                 packet_size_in_table.append('AUTO')
@@ -3888,8 +3891,9 @@ class Throughput(Realm):
                             upload_drop.append(round(sum(upload_drop_col) / len(upload_drop_col), 2))
                             download_drop.append(round(sum(download_drop_col) / len(download_drop_col), 2))
                             # upload_data.append(filtered_df[[col for col in  filtered_df.columns if "Upload" in col][0]].values.tolist()[-1])
-                            rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
-                            avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                            rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
+                            avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2)
+                                                if (filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                             # Calculate and append upload and download throughput to lists
                             upload_list.append(str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)))
@@ -3906,8 +3910,9 @@ class Throughput(Realm):
                             download_data.append(round(sum(download_col) / len(download_col), 2))
                             # Append 0 for upload data
                             upload_data.append(0)
-                            rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
-                            avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                            rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
+                            avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2)
+                                                if (filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                             # Calculate and append upload and download throughput to lists
                             upload_list.append(str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)))
@@ -3924,8 +3929,9 @@ class Throughput(Realm):
                             # Calculate and append upload and download throughput to lists
                             upload_list.append(str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)) + "Mbps")
                             download_list.append(str(round(int(self.cx_profile.side_b_min_bps) / 1000000, 2)) + "Mbps")
-                            rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
-                            avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                            rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
+                            avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2)
+                                                if (filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                             # Append average upload data from filtered dataframe
                             upload_data.append(round(sum(upload_col) / len(upload_col), 2))
@@ -4160,8 +4166,8 @@ class Throughput(Realm):
                         report.set_obj_html(
                             _obj_title=f"Real Time Throughput - {client}",
                             _obj=f"The graph below illustrates the real-time {throughput_desc} observed for "
-                                 f"{client} during the test. The X-axis represents time, while the Y-axis "
-                                 f"indicates throughput measured in Mbps.")
+                            f"{client} during the test. The X-axis represents time, while the Y-axis "
+                            f"indicates throughput measured in Mbps.")
                         report.build_objective()
                         graph_png = lf_line_graph(
                             _data_set=throughput_data_set,
@@ -4178,8 +4184,8 @@ class Throughput(Realm):
                         report.set_obj_html(
                             _obj_title=f"Real Time Band - {client}",
                             _obj=f"The graph below illustrates the Wi-Fi band {client} was connected to "
-                                 f"throughout the test. The X-axis represents time, while the Y-axis "
-                                 f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
+                            f"throughout the test. The X-axis represents time, while the Y-axis "
+                            f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
                         report.build_objective()
                         graph_png = lf_line_graph(
                             _data_set=[client_band],
@@ -4197,8 +4203,8 @@ class Throughput(Realm):
                         report.set_obj_html(
                             _obj_title=f"Real Time WiFi Channel - {client}",
                             _obj=f"The graph below illustrates the Wi-Fi channel {client} was connected to "
-                                 f"throughout the test. The X-axis represents time, while the Y-axis "
-                                 f"indicates the channel number.")
+                            f"throughout the test. The X-axis represents time, while the Y-axis "
+                            f"indicates the channel number.")
                         report.build_objective()
                         graph_png = lf_line_graph(
                             _data_set=[client_channel],
@@ -4215,9 +4221,9 @@ class Throughput(Realm):
                         report.set_obj_html(
                             _obj_title=f"Real Time RSSI - {client}",
                             _obj=f"The graph below illustrates the received signal strength (RSSI) of "
-                                 f"{client} throughout the test, against a -75 dBm reference threshold. "
-                                 f"The X-axis represents time, while the Y-axis indicates the signal "
-                                 f"strength in dBm.")
+                            f"{client} throughout the test, against a -75 dBm reference threshold. "
+                            f"The X-axis represents time, while the Y-axis indicates the signal "
+                            f"strength in dBm.")
                         report.build_objective()
                         graph_png = lf_line_graph(
                             _data_set=[client_rssi, [-75] * len(client_rssi)],
@@ -4349,17 +4355,17 @@ class Throughput(Realm):
                         " Packet Size(Bytes) ": [str(n) for n in packet_size_in_table[0:int(incremental_capacity_list[i])]],
                     }
                     if self.direction == "Bi-direction":
-                        bk_dataframe[" Average Tx Drop % "] = upload_drop
-                        bk_dataframe[" Average Rx Drop % "] = download_drop
+                        bk_dataframe[" Avg Drop % UL "] = upload_drop
+                        bk_dataframe[" Avg Drop % DL "] = download_drop
                     elif self.direction == 'Download':
-                        bk_dataframe[" Average Rx Drop % "] = download_drop
+                        bk_dataframe[" Avg Drop % DL "] = download_drop
                         # adding rx drop while uploading as 0
-                        bk_dataframe[" Average Tx Drop % "] = [0.0] * len(download_drop)
+                        bk_dataframe[" Avg Drop % UL "] = [0.0] * len(download_drop)
 
                     else:
-                        bk_dataframe[" Average Tx Drop % "] = upload_drop
+                        bk_dataframe[" Avg Drop % UL "] = upload_drop
                         # adding rx drop while downloading as 0
-                        bk_dataframe[" Average Rx Drop % "] = [0.0] * len(upload_drop)
+                        bk_dataframe[" Avg Drop % DL "] = [0.0] * len(upload_drop)
                     if self.expected_passfail_value or self.device_csv_name:
                         bk_dataframe[" Expected " + self.direction + " rate "] = [str(n) + " Mbps" for n in test_input_list]
                         bk_dataframe[" Status "] = pass_fail_list
@@ -4500,9 +4506,9 @@ class Throughput(Realm):
                         upload_data.append(round(sum(upload_col) / len(upload_col), 2))
                         upload_drop.append(round(sum(upload_drop_col) / len(upload_drop_col), 2))
                         download_drop.append(round(sum(download_drop_col) / len(download_drop_col), 2))
-                        rssi_data.append(int(round(sum(filtered_df[[col for col in filtered_df.columns if "RSSI" in col][0]].values.tolist()) /
-                                         len(filtered_df[[col for col in filtered_df.columns if "RSSI" in col][0]].values.tolist()), 2)) * -1)
-                        avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                        rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
+                        avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2)
+                                            if (filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
                         # Calculate and append upload and download throughput to lists
                         upload_list.append(str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)))
                         download_list.append(str(round(int(self.cx_profile.side_b_min_bps) / 1000000, 2)))
@@ -4515,10 +4521,10 @@ class Throughput(Realm):
 
                         # Append 0 for upload data
                         upload_data.append(0)
-                        rssi_data.append(int(round(sum(filtered_df[[col for col in filtered_df.columns if "RSSI" in col][0]].values.tolist()) /
-                                         len(filtered_df[[col for col in filtered_df.columns if "RSSI" in col][0]].values.tolist()), 2)) * -1)
+                        rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
                         download_drop.append(round(sum(download_drop_col) / len(download_drop_col), 2))
-                        avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                        avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2)
+                                            if (filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                         # Calculate and append upload and download throughput to lists
                         upload_list.append(str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)))
@@ -4530,10 +4536,10 @@ class Throughput(Realm):
                         # Calculate and append upload and download throughput to lists
                         upload_list.append(str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)))
                         download_list.append(str(round(int(self.cx_profile.side_b_min_bps) / 1000000, 2)))
-                        rssi_data.append(int(round(sum(filtered_df[[col for col in filtered_df.columns if "RSSI" in col][0]].values.tolist()) /
-                                         len(filtered_df[[col for col in filtered_df.columns if "RSSI" in col][0]].values.tolist()), 2)) * -1)
+                        rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
                         upload_drop.append(round(sum(upload_drop_col) / len(upload_drop_col), 2))
-                        avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                        avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2)
+                                            if (filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                         # Append upload data from filtered dataframe
                         upload_data.append(round(sum(upload_col) / len(upload_col), 2))
@@ -4723,14 +4729,14 @@ class Throughput(Realm):
                 bk_dataframe[" Average RTT (ms) "] = avg_rtt_data[-1]
                 bk_dataframe[" RSSI (dBm)"] = ['' if rssi_data[-1] == 0 else '-' + str(rssi_data[-1])]
                 if self.direction == "Bi-direction":
-                    bk_dataframe[" Average Tx Drop % "] = upload_drop
-                    bk_dataframe[" Average Rx Drop % "] = download_drop
+                    bk_dataframe[" Avg Drop % UL "] = upload_drop
+                    bk_dataframe[" Avg Drop % DL "] = download_drop
                 elif self.direction == 'Download':
-                    bk_dataframe[" Average Rx Drop % "] = download_drop
-                    bk_dataframe[" Average Tx Drop % "] = [0.0] * len(download_drop)
+                    bk_dataframe[" Avg Drop % DL "] = download_drop
+                    bk_dataframe[" Avg Drop % UL "] = [0.0] * len(download_drop)
                 else:
-                    bk_dataframe[" Average Tx Drop % "] = upload_drop
-                    bk_dataframe[" Average Rx Drop % "] = [0.0] * len(upload_drop)
+                    bk_dataframe[" Avg Drop % UL "] = upload_drop
+                    bk_dataframe[" Avg Drop % DL "] = [0.0] * len(upload_drop)
                 # When pass fail criteria is specified
                 if self.expected_passfail_value or self.device_csv_name:
                     bk_dataframe[" Expected " + self.direction + " rate "] = test_input_list
@@ -5112,8 +5118,9 @@ class Throughput(Realm):
                                     # Append average upload and download drop from filtered dataframe
                                     upload_drop.append(round(sum(upload_drop_col) / len(upload_drop_col), 2))
                                     download_drop.append(round(sum(download_drop_col) / len(download_drop_col), 2))
-                                    rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
-                                    avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                                    rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
+                                    avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2) if (
+                                        filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
                                     # Calculate and append upload and download throughput to lists
                                     upload_list.append(str(round((int(self.cx_profile.side_a_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
                                     download_list.append(str(round((int(self.cx_profile.side_b_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
@@ -5131,12 +5138,13 @@ class Throughput(Realm):
                                     # Append 0 for upload data
                                     upload_data.append(0)
 
-                                    rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
+                                    rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
 
                                     # Calculate and append upload and download throughput to lists
                                     upload_list.append(str(round((int(self.cx_profile.side_a_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
                                     download_list.append(str(round((int(self.cx_profile.side_b_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
-                                    avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                                    avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2) if (
+                                        filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
                                     # Append average download drop data from filtered dataframe
 
                                     download_drop.append(round(sum(download_drop_col) / len(download_drop_col), 2))
@@ -5152,7 +5160,7 @@ class Throughput(Realm):
                                     upload_list.append(str(round((int(self.cx_profile.side_a_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
                                     download_list.append(str(round((int(self.cx_profile.side_b_min_bps) / 1000000) / int(incremental_capacity_list[i]), 2)))
 
-                                    rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
+                                    rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
 
                                     # Append Average upload data from filtered dataframe
                                     upload_data.append(round(sum(upload_col) / len(upload_col), 2))
@@ -5160,7 +5168,8 @@ class Throughput(Realm):
                                     download_data.append(0)
                                     # Append average upload drop data from filtered dataframe
                                     upload_drop.append(round(sum(upload_drop_col) / len(upload_drop_col), 2))
-                                    avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                                    avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2) if (
+                                        filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                                     if self.cx_profile.side_a_min_pdu == -1:
                                         packet_size_in_table.append('AUTO')
@@ -5178,8 +5187,9 @@ class Throughput(Realm):
                                     upload_drop.append(round(sum(upload_drop_col) / len(upload_drop_col), 2))
                                     download_drop.append(round(sum(download_drop_col) / len(download_drop_col), 2))
                                     # upload_data.append(filtered_df[[col for col in  filtered_df.columns if "Upload" in col][0]].values.tolist()[-1])
-                                    rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
-                                    avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                                    rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
+                                    avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2) if (
+                                        filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                                     # Calculate and append upload and download throughput to lists
                                     upload_list.append(str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)))
@@ -5196,8 +5206,9 @@ class Throughput(Realm):
                                     download_data.append(round(sum(download_col) / len(download_col), 2))
                                     # Append 0 for upload data
                                     upload_data.append(0)
-                                    rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
-                                    avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                                    rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
+                                    avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2) if (
+                                        filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                                     # Calculate and append upload and download throughput to lists
                                     upload_list.append(str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)))
@@ -5214,8 +5225,9 @@ class Throughput(Realm):
                                     # Calculate and append upload and download throughput to lists
                                     upload_list.append(str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)) + "Mbps")
                                     download_list.append(str(round(int(self.cx_profile.side_b_min_bps) / 1000000, 2)) + "Mbps")
-                                    rssi_data.append(int(round(sum(rssi_col) / len(rssi_col), 2) * -1))
-                                    avg_rtt_data.append(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].values.tolist()[-1])
+                                    rssi_data.append(round(sum(rssi_col) / len(rssi_col)) * -1)
+                                    avg_rtt_data.append(round(filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]].loc[lambda rtt: rtt > 0].mean(), 2) if (
+                                        filtered_df[[col for col in filtered_df.columns if "Average RTT " in col][0]] > 0).any() else 0)
 
                                     # Append average upload data from filtered dataframe
                                     upload_data.append(round(sum(upload_col) / len(upload_col), 2))
@@ -5403,17 +5415,17 @@ class Throughput(Realm):
                                 " Packet Size(Bytes) ": [str(n) for n in packet_size_in_table[0:int(incremental_capacity_list[i])]],
                             }
                             if self.direction == "Bi-direction":
-                                bk_dataframe[" Average Tx Drop % "] = upload_drop
-                                bk_dataframe[" Average Rx Drop % "] = download_drop
+                                bk_dataframe[" Avg Drop % UL "] = upload_drop
+                                bk_dataframe[" Avg Drop % DL "] = download_drop
                             elif self.direction == 'Download':
-                                bk_dataframe[" Average Rx Drop % "] = download_drop
+                                bk_dataframe[" Avg Drop % DL "] = download_drop
                                 # adding rx drop while uploading as 0
-                                bk_dataframe[" Average Tx Drop % "] = [0.0] * len(download_drop)
+                                bk_dataframe[" Avg Drop % UL "] = [0.0] * len(download_drop)
 
                             else:
-                                bk_dataframe[" Average Tx Drop % "] = upload_drop
+                                bk_dataframe[" Avg Drop % UL "] = upload_drop
                                 # adding rx drop while downloading as 0
-                                bk_dataframe[" Average Rx Drop % "] = [0.0] * len(upload_drop)
+                                bk_dataframe[" Avg Drop % DL "] = [0.0] * len(upload_drop)
                             if self.expected_passfail_value or self.device_csv_name:
                                 bk_dataframe[" Expected " + self.direction + " rate "] = [str(n) + " Mbps" for n in test_input_list]
                                 bk_dataframe[" Status "] = pass_fail_list
@@ -5551,18 +5563,18 @@ class Throughput(Realm):
                 }
 
                 if self.direction == "Bi-direction":
-                    dataframe[" Average Rx Drop Upload% "] = avg_updrop
-                    dataframe[" Average Rx Drop Download% "] = avg_dndrop
+                    dataframe[" Avg Drop % UL "] = avg_updrop
+                    dataframe[" Avg Drop % DL "] = avg_dndrop
                 elif self.direction == 'Download':
-                    dataframe[" Average Rx Drop Download% "] = avg_dndrop
+                    dataframe[" Avg Drop % DL "] = avg_dndrop
                     # adding rx drop while uploading as 0
-                    dataframe[" Average Rx Drop Upload% "] = [0.0] * len(avg_dndrop)
+                    dataframe[" Avg Drop % UL "] = [0.0] * len(avg_dndrop)
 
                 else:
-                    dataframe[" Average Rx Drop Upload% "] = avg_updrop
+                    dataframe[" Avg Drop % UL "] = avg_updrop
 
                     # adding rx drop while downloading as 0
-                    dataframe[" Average Rx Drop Download% "] = [0.0] * len(avg_updrop)
+                    dataframe[" Avg Drop % DL "] = [0.0] * len(avg_updrop)
                 if self.expected_passfail_value or self.device_csv_name:
                     dataframe[" Expected " + self.direction + " rate "] = input_list
                     dataframe[" Status "] = statuslist
@@ -5586,18 +5598,18 @@ class Throughput(Realm):
                     " RTT ": avgrtt
                 }
                 if self.direction == "Bi-direction":
-                    dataframe[" Average Rx Drop Upload% "] = avg_updrop
-                    dataframe[" Average Rx Drop Download% "] = avg_dndrop
+                    dataframe[" Avg Drop % UL "] = avg_updrop
+                    dataframe[" Avg Drop % DL "] = avg_dndrop
                 elif self.direction == 'Download':
-                    dataframe[" Average Rx Drop Download% "] = avg_dndrop
+                    dataframe[" Avg Drop % DL "] = avg_dndrop
                     # adding rx drop while uploading as 0
-                    dataframe[" Average Rx Drop Upload% "] = [0.0] * len(avg_dndrop)
+                    dataframe[" Avg Drop % UL "] = [0.0] * len(avg_dndrop)
 
                 else:
-                    dataframe[" Average Rx Drop Upload% "] = avg_updrop
+                    dataframe[" Avg Drop % UL "] = avg_updrop
 
                     # adding rx drop while downloading as 0
-                    dataframe[" Average Rx Drop Download% "] = [0.0] * len(avg_updrop)
+                    dataframe[" Avg Drop % DL "] = [0.0] * len(avg_updrop)
                 if self.expected_passfail_value or self.device_csv_name:
                     dataframe[" Expected " + self.direction + " rate "] = input_list
                     dataframe[" Status "] = statuslist
