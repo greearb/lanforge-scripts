@@ -9,6 +9,8 @@ PURPOSE:    Modular Layer-3 "toolbox" built on the generated LANforge API
             either as a CLI subcommand or as a method on the L3Toolbox class:
 
                 create_stations   create WiFi stations on a radio, wait for IP
+                get_stations      use existing stations: find/verify them, optionally
+                                  bring them up and wait for IP, write their EIDs
                 create_cx         create L3 (UDP/TCP) cross-connects between an
                                   upstream port and stations (new or existing)
                 start_cx          start cross-connects
@@ -16,22 +18,41 @@ PURPOSE:    Modular Layer-3 "toolbox" built on the generated LANforge API
                 stop_cx           stop cross-connects
                 del_cx            delete cross-connects and their endpoints
                 del_stations      delete stations
-                ports_up          admin-up ports
-                ports_down        admin-down ports
+                stations_up       admin-up stations (or any ports), optionally wait for IP
+                stations_down     admin-down stations (or any ports), optionally wait until down
+                                  (ports_up / ports_down are aliases)
                 list_cx           list existing CXs and their state
 
-            Each call performs exactly one step and exits.  Because each step is separate, you can insert your own logic
-            (reconfigure the AP, load a DB, etc.) between steps.  Steps share
-            state through plain text files: one station EID or CX name per line.
+            Each call performs exactly one step and exits.  Because each step
+            is separate, you can insert your own logic (reconfigure the AP,
+            load a DB, etc.) between steps.  Steps share state through plain
+            text files: one station EID or CX name per line.
             Any list argument accepts either a comma-separated list or
             @file to read the list from a file.
+
+            Where the names are stored: create_stations / get_stations
+            --out_file <file> writes the station EIDs (e.g. 1.1.sta0000) and
+            create_cx --out_file <file> writes the CX names (e.g. l3tb-sta0000)
+            to the path given, relative to the current directory.  No file is
+            written without --out_file.  The stations and CXs themselves live
+            on the LANforge; the files only record which ones a test uses.
 
 EXAMPLE:    # 1. create 2 stations on wiphy0, save their EIDs
             ./lf_l3_toolbox.py --mgr 192.168.50.103 create_stations \
                 --radio 1.1.wiphy0 --num_stations 2 --ssid ax1800_2g \
                 --passwd lf_ax1800_2g --security wpa2 --out_file stations.txt
 
-            # 2. (your own logic here: reconfigure AP, etc.)
+            #    or use stations that already exist
+            ./lf_l3_toolbox.py --mgr 192.168.50.103 get_stations \
+                --radio 1.1.wiphy0 --out_file stations.txt
+
+            # 2. (your own logic here: reconfigure AP, etc.)  To force the
+            #    stations to re-associate, admin them down and back up:
+            ./lf_l3_toolbox.py --mgr 192.168.50.103 stations_down \
+                --stations @stations.txt --wait
+            #    ... change the AP ...
+            ./lf_l3_toolbox.py --mgr 192.168.50.103 stations_up \
+                --stations @stations.txt --wait_ip
 
             # 3. create UDP CXs from eth2 (AX1800 upstream) to those stations
             ./lf_l3_toolbox.py --mgr 192.168.50.103 create_cx \
@@ -52,6 +73,9 @@ EXAMPLE:    # 1. create 2 stations on wiphy0, save their EIDs
             from lf_l3_toolbox import L3Toolbox
             tb = L3Toolbox(mgr="192.168.50.103")
             stas = tb.create_stations("1.1.wiphy0", 2, "ax1800_2g", "lf_ax1800_2g", "wpa2")
+            # or: stas = tb.get_stations(radio="1.1.wiphy0")
+            tb.stations_down(stas, wait=True)
+            tb.stations_up(stas, wait_ip=True)
             cxs = tb.create_cx("1.1.eth2", stas, traffic_type="lf_udp", rate_down=10_000_000)
             tb.start_cx(cxs)
             tb.monitor(cxs, duration=30, stations=stas, csv_dir="results")
@@ -68,6 +92,7 @@ import csv
 import logging
 import os
 import sys
+import textwrap
 import time
 from datetime import datetime
 
@@ -85,6 +110,8 @@ from lanforge_client.lanforge_api import LFSession, LFJsonCommand, LFJsonQuery  
 logger = logging.getLogger("lf_l3_toolbox")
 
 TEST_MGR = "default_tm"
+
+HELP_SUMMARY = "Modular Layer-3 toolbox using the LANforge API (lanforge_client)."
 
 # security name -> (add_sta flag names, ieee80211w)
 SECURITY = {
@@ -268,6 +295,41 @@ class L3Toolbox:
         logger.info(f"admin down: {eids}")
         self._set_admin(eids, False)
 
+    def stations_up(self, eids: list, wait_ip: bool = False, timeout_sec: int = 120) -> list:
+        """Admin-up stations; with wait_ip, wait for every one to have an IP (error if not)."""
+        eids = self._existing(eids)
+        self.ports_up(eids)
+        if wait_ip:
+            ips = self.wait_for_ip(eids, timeout_sec=timeout_sec)
+            if len(ips) != len(eids):
+                raise ToolboxError(f"only {len(ips)}/{len(eids)} stations got an IP")
+        return eids
+
+    def stations_down(self, eids: list, wait: bool = False, timeout_sec: int = 30) -> list:
+        """Admin-down stations; with wait, wait until LANforge reports them down (error if not)."""
+        eids = self._existing(eids)
+        self.ports_down(eids)
+        if wait:
+            deadline = time.time() + timeout_sec
+            while True:
+                found = self.query_ports(eids, ["alias", "down"])
+                still_up = [e for e in eids if not found.get(e, {}).get("down")]
+                if not still_up:
+                    logger.info(f"admin down confirmed: {eids}")
+                    break
+                if time.time() >= deadline:
+                    raise ToolboxError(f"still up after {timeout_sec}s: {still_up}")
+                time.sleep(1)
+        return eids
+
+    def _existing(self, eids: list) -> list:
+        eids = [to_eid(e) for e in eids]
+        found = self.query_ports(eids, ["alias", "phantom"])
+        missing = [e for e in eids if e not in found]
+        if missing:
+            raise ToolboxError(f"port(s) not found: {missing}")
+        return eids
+
     def wait_for_ports(self, eids: list, timeout_sec: int = 30) -> bool:
         """Wait until ports exist (and are not phantom)."""
         want = {to_eid(e) for e in eids}
@@ -381,6 +443,63 @@ class L3Toolbox:
                 raise ToolboxError(f"only {len(ips)}/{len(eids)} stations got an IP")
         return eids
 
+    def list_ports(self, shelf: int = 1, resource: int = 1, fields: list = None) -> dict:
+        """Return {eid: {column: value}} for every port on a resource."""
+        res = self.query.get_port(eid_list=[f"{shelf}.{resource}"], requested_col_names=fields,
+                                  errors_warnings=[])
+        if isinstance(res, dict) and not any(isinstance(v, dict) for v in res.values()):
+            res = [{f"{shelf}.{resource}.{res.get('alias')}": res}]
+        return {to_eid(k): v for k, v in _rows_by_key(res).items()}
+
+    def get_stations(self, stations: list = None, radio: str = None, prefix: str = None,
+                     resource: int = 1, admin_up: bool = False, wait_ip: bool = True,
+                     timeout_sec: int = 120) -> list:
+        """Select existing stations instead of creating new ones.
+
+        stations: explicit station EIDs to use; all must exist.
+        radio / prefix: otherwise, find WiFi stations on this radio (e.g. '1.1.wiphy3')
+                        and/or whose name starts with prefix. With neither, every WiFi
+                        station on `resource` is used.
+        admin_up: set the stations admin-up first.
+        wait_ip:  wait until every station has an IP (error if not).
+        Returns the station EIDs.
+        """
+        fields = ["alias", "port+type", "parent+dev", "ip", "down", "phantom"]
+        if stations:
+            eids = [to_eid(e) for e in stations]
+            found = self.query_ports(eids, fields)
+            missing = [e for e in eids if e not in found or found[e].get("phantom")]
+            if missing:
+                raise ToolboxError(f"station(s) not found: {missing}")
+        else:
+            shelf, res = 1, resource
+            radio_name = None
+            if radio:
+                shelf, res, radio_name = parse_eid(radio)
+            ports = self.list_ports(shelf, res, fields)
+            eids = []
+            for eid, d in sorted(ports.items()):
+                name = parse_eid(eid)[2]
+                if str(d.get("port type", "")).upper() != "WIFI-STA" or d.get("phantom"):
+                    continue
+                if radio_name and d.get("parent dev") != radio_name:
+                    continue
+                if prefix and not name.startswith(prefix):
+                    continue
+                eids.append(eid)
+            if not eids:
+                raise ToolboxError(f"no existing stations found (resource {shelf}.{res}"
+                                   f"{', radio ' + radio_name if radio_name else ''}"
+                                   f"{', prefix ' + prefix if prefix else ''})")
+        logger.info(f"using existing station(s): {eids}")
+        if admin_up:
+            self.ports_up(eids)
+        if wait_ip:
+            ips = self.wait_for_ip(eids, timeout_sec=timeout_sec)
+            if len(ips) != len(eids):
+                raise ToolboxError(f"only {len(ips)}/{len(eids)} stations have an IP")
+        return eids
+
     def del_stations(self, eids: list):
         for e in eids:
             s, r, p = parse_eid(e)
@@ -409,6 +528,10 @@ class L3Toolbox:
         rate_down, rate_up = parse_rate(rate_down), parse_rate(rate_up)
         us, ur, up = parse_eid(upstream)
         stations = [to_eid(s) for s in stations]
+        found = self.query_ports(stations + [to_eid(upstream)], ["alias", "phantom"])
+        missing = [e for e in stations + [to_eid(upstream)] if e not in found]
+        if missing:
+            raise ToolboxError(f"port(s) not found: {missing}")
         if cx_names and len(cx_names) not in (1, len(stations)):
             raise ToolboxError("--cx_names must be a single prefix or one name per station")
         created = []
@@ -579,89 +702,230 @@ def _write_csv(path: str, rows: list):
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+_FMT = argparse.RawDescriptionHelpFormatter
+_LIST = "Comma-separated list (a,b,c) or @file to read one per line from a file."
+
+
 def _add_station_args(p):
-    p.add_argument("--radio", required=True, help="radio EID, e.g. 1.1.wiphy0")
-    p.add_argument("--num_stations", type=int, default=1)
-    p.add_argument("--ssid", required=True)
-    p.add_argument("--passwd", "--password", dest="passwd", default=None)
-    p.add_argument("--security", default="wpa2", choices=list(SECURITY))
-    p.add_argument("--sta_prefix", default="sta", help="station name prefix (default sta -> sta0000)")
-    p.add_argument("--start_id", type=int, default=0)
-    p.add_argument("--mode", default=None, help="add_sta WiFi mode number (default AUTO)")
-    p.add_argument("--no_wait_ip", action="store_true", help="do not wait for stations to get IP")
-    p.add_argument("--ip_timeout", type=int, default=120)
+    p.add_argument("--radio", required=True,
+                   help="Radio to create the stations on, as shelf.resource.radio, e.g. 1.1.wiphy0.")
+    p.add_argument("--num_stations", type=int, default=1,
+                   help="Number of stations to create. Default: 1.")
+    p.add_argument("--ssid", required=True,
+                   help="SSID of the AP the stations connect to.")
+    p.add_argument("--passwd", "--password", dest="passwd", default=None,
+                   help="WiFi passphrase/key. Not needed for --security open.")
+    p.add_argument("--security", default="wpa2", choices=list(SECURITY),
+                   help="Security type. wpa3 also sets PMF (802.11w) to required. Default: wpa2.")
+    p.add_argument("--sta_prefix", default="sta",
+                   help="Station name prefix; names are <prefix><4-digit id>, e.g. sta0000. Default: sta.")
+    p.add_argument("--start_id", type=int, default=0,
+                   help="Number of the first station, e.g. 5 -> sta0005, sta0006, ... Default: 0.")
+    p.add_argument("--mode", default=None,
+                   help="WiFi mode number passed to add_sta (see LANforge add_sta docs). Default: AUTO.")
     p.add_argument("--bandwidth", default="AUTO", type=str.upper, choices=list(BANDWIDTH),
-                   help="station bandwidth: AUTO (default), 20, 40, 80, 160, 320")
+                   help="Maximum station channel width in MHz. AUTO uses the widest the band/AP "
+                        "allows. Default: AUTO.")
     p.add_argument("--report_timer", type=int, default=1000,
-                   help="station port stats refresh in ms (default 1000)")
+                   help="How often LANforge refreshes the station's port stats, in ms. Default: 1000.")
     p.add_argument("--replace", action="store_true",
-                   help="delete existing stations with the same names first")
+                   help="If stations with the same names exist, delete and recreate them. "
+                        "Without this, existing stations are an error.")
+    p.add_argument("--no_wait_ip", action="store_true",
+                   help="Return right after creating the stations instead of waiting for an IP.")
+    p.add_argument("--ip_timeout", type=int, default=120,
+                   help="Seconds to wait for every station to get an IP before failing. Default: 120.")
 
 
 def _add_cx_args(p):
-    p.add_argument("--upstream", required=True, help="upstream port EID, e.g. 1.1.eth2")
+    p.add_argument("--upstream", required=True,
+                   help="Upstream (A side) port, e.g. 1.1.eth2. Each CX runs between this port "
+                        "and one station.")
     p.add_argument("--traffic_type", default="lf_udp",
-                   choices=["lf_udp", "lf_tcp", "lf_udp6", "lf_tcp6"])
-    p.add_argument("--rate_down", default="1M", help="upstream->station rate, e.g. 10M (default 1M)")
-    p.add_argument("--rate_up", default="0", help="station->upstream rate, e.g. 1M (default 0)")
-    p.add_argument("--pkt_size", type=int, default=-1, help="packet size, -1 = AUTO")
-    p.add_argument("--cx_prefix", default="l3tb-")
+                   choices=["lf_udp", "lf_tcp", "lf_udp6", "lf_tcp6"],
+                   help="Layer-3 protocol: UDP or TCP, over IPv4 or IPv6 (the 6 variants). "
+                        "Default: lf_udp.")
+    p.add_argument("--rate_down", default="1M",
+                   help="Rate the upstream port sends to each station (downstream), in bps; "
+                        "K/M/G suffixes allowed, e.g. 10M. Default: 1M.")
+    p.add_argument("--rate_up", default="0",
+                   help="Rate each station sends to the upstream port (upstream), in bps; "
+                        "K/M/G allowed. 0 sends nothing. Default: 0.")
+    p.add_argument("--pkt_size", type=int, default=-1,
+                   help="Packet size in bytes including headers; -1 lets LANforge choose. Default: -1.")
+    p.add_argument("--cx_prefix", default="l3tb-",
+                   help="CX name prefix; CXs are named <prefix><station>, e.g. l3tb-sta0000. "
+                        "Default: l3tb-.")
     p.add_argument("--cx_names", default=None,
-                   help="CX name (1 station), name list (one per station), or prefix")
+                   help="Override CX names: one name (single station), one name per station "
+                        "(a,b,c or @file), or a single prefix for several stations.")
 
 
 def _add_monitor_args(p):
-    p.add_argument("--duration", type=int, default=30, help="seconds to collect stats")
-    p.add_argument("--interval", type=float, default=1.0, help="seconds between samples")
-    p.add_argument("--csv_dir", default=".")
-    p.add_argument("--tag", default=None, help="CSV file name prefix")
-    p.add_argument("--no_clear_counters", action="store_true")
+    p.add_argument("--duration", type=int, default=30,
+                   help="How long to collect stats, in seconds. Default: 30.")
+    p.add_argument("--interval", type=float, default=1.0,
+                   help="Seconds between samples. Default: 1.")
+    p.add_argument("--csv_dir", default=".",
+                   help="Directory for the CSV files; created if missing. Default: current directory.")
+    p.add_argument("--tag", default=None,
+                   help="CSV file name prefix: files are <tag>_cx.csv, <tag>_endp.csv, <tag>_port.csv. "
+                        "Default: l3tb_<date>_<time>.")
+    p.add_argument("--no_clear_counters", action="store_true",
+                   help="Do not reset the CX counters before sampling (by default they are cleared).")
+
+
+def _sub(sub, name, help_text, description, examples, aliases=()):
+    epilog = "examples:\n" + "\n".join(f"  lf_l3_toolbox.py --mgr 192.168.50.103 {e}" for e in examples)
+    return sub.add_parser(name, aliases=list(aliases), help=help_text, formatter_class=_FMT,
+                          description=description, epilog=epilog)
+
+
+def _doc_examples() -> str:
+    """The EXAMPLE section of the module docstring, evenly indented, for --help."""
+    text = __doc__.split("EXAMPLE:")[1].split("EXIT CODE:")[0]
+    first, _, rest = text.partition("\n")
+    body = (first.strip() + "\n" + textwrap.dedent(rest)).strip("\n")
+    return "examples:\n" + textwrap.indent(body, "  ") + "\n"
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lf_l3_toolbox.py",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Modular Layer-3 toolbox using the LANforge API (lanforge_client).",
-        epilog=__doc__.split("EXAMPLE:")[1].split("EXIT CODE:")[0])
-    parser.add_argument("--mgr", "--lfmgr", dest="mgr", default="localhost", help="LANforge manager IP")
-    parser.add_argument("--mgr_port", type=int, default=8080)
-    parser.add_argument("--log_level", default="info", choices=["debug", "info", "warning", "error"])
-    parser.add_argument("--debug", action="store_true", help="LANforge API debug output")
+        formatter_class=_FMT,
+        description=(HELP_SUMMARY + "\n"
+                     "Run 'lf_l3_toolbox.py <command> --help' for the options of each command.\n\n"
+                     "Where station and CX names are stored:\n"
+                     "  create_stations / get_stations --out_file stations.txt  -> station EIDs\n"
+                     "  create_cx --out_file cxs.txt                            -> CX names\n"
+                     "  Each file is plain text, one name per line, at the path you give (relative to\n"
+                     "  the current directory).  Pass it to the next step with @file, e.g.\n"
+                     "  --stations @stations.txt or --cx @cxs.txt.  LANforge itself keeps the stations\n"
+                     "  and CXs; the files only record which ones this test uses."),
+        epilog=_doc_examples())
+    parser.add_argument("--mgr", "--lfmgr", dest="mgr", default="localhost",
+                        help="IP or hostname of the LANforge manager (where the GUI runs). "
+                             "Default: localhost.")
+    parser.add_argument("--mgr_port", type=int, default=8080,
+                        help="LANforge HTTP API port. Default: 8080.")
+    parser.add_argument("--log_level", default="info", choices=["debug", "info", "warning", "error"],
+                        help="Toolbox logging level. Default: info.")
+    parser.add_argument("--debug", action="store_true",
+                        help="Print LANforge API request/response debug output.")
+    parser.add_argument("--help_summary", action="store_true",
+                        help="Print a one-line summary of what this script does and exit.")
     sub = parser.add_subparsers(dest="cmd", required=True, metavar="command")
 
-    p = sub.add_parser("create_stations", help="create stations and wait for IP")
+    p = _sub(sub, "create_stations", "create stations and wait for IP",
+             "Create WiFi stations on a radio, enable DHCP, admin them up and wait for an IP.\n"
+             "Prints the station EIDs; --out_file also writes them for later steps.",
+             ["create_stations --radio 1.1.wiphy3 --num_stations 1 --ssid ax1800_2g "
+              "--passwd lf_ax1800_2g --security wpa2 --out_file stations.txt"])
     _add_station_args(p)
-    p.add_argument("--out_file", help="write station EIDs here (one per line)")
+    p.add_argument("--out_file",
+                   help="File to save the station EIDs in (e.g. stations.txt). Plain text, one EID per line "
+                   "(e.g. 1.1.sta0000), written to the given path (relative to the current directory). "
+                   "Later steps read it with --stations @<file>. Nothing is saved without this option.")
 
-    p = sub.add_parser("create_cx", help="create L3 CXs between upstream and stations")
+    p = _sub(sub, "get_stations", "use existing stations: verify, optionally wait for IP, write their EIDs",
+             "Use stations that already exist instead of creating them.  Select them by name with\n"
+             "--stations, or find them by --radio and/or --sta_prefix (with neither, every WiFi\n"
+             "station on --resource is used).  Fails if none are found or one has no IP.",
+             ["get_stations --radio 1.1.wiphy3 --out_file stations.txt",
+              "get_stations --stations 1.1.sta0000 --admin_up --out_file stations.txt"])
+    p.add_argument("--stations", default=None,
+                   help="Exact stations to use; all must exist. " + _LIST)
+    p.add_argument("--radio", default=None,
+                   help="Find the stations whose parent radio is this, e.g. 1.1.wiphy3.")
+    p.add_argument("--sta_prefix", default=None,
+                   help="Only use stations whose name starts with this, e.g. sta00.")
+    p.add_argument("--resource", type=int, default=1,
+                   help="Resource to search when neither --stations nor --radio is given. Default: 1.")
+    p.add_argument("--admin_up", action="store_true",
+                   help="Admin the stations up before checking them.")
+    p.add_argument("--no_wait_ip", action="store_true",
+                   help="Do not wait for or require an IP on each station.")
+    p.add_argument("--ip_timeout", type=int, default=120,
+                   help="Seconds to wait for every station to have an IP before failing. Default: 120.")
+    p.add_argument("--out_file",
+                   help="File to save the station EIDs in (e.g. stations.txt). Plain text, one EID per line "
+                   "(e.g. 1.1.sta0000), written to the given path (relative to the current directory). "
+                   "Later steps read it with --stations @<file>. Nothing is saved without this option.")
+
+    p = _sub(sub, "create_cx", "create L3 CXs between upstream and stations",
+             "Create one Layer-3 cross-connect per station: side A on --upstream, side B on the\n"
+             "station.  Checks that the stations and upstream port exist first.  Prints the CX names;\n"
+             "--out_file also writes them for later steps.",
+             ["create_cx --upstream 1.1.eth2 --stations @stations.txt --rate_down 10M --rate_up 1M "
+              "--out_file cxs.txt"])
+    p.add_argument("--stations", required=True,
+                   help="Stations (or other ports) for side B, one CX each. " + _LIST)
     _add_cx_args(p)
-    p.add_argument("--stations", required=True, help="station/port EIDs: a,b,c or @file")
-    p.add_argument("--out_file", help="write CX names here (one per line)")
+    p.add_argument("--out_file",
+                   help="File to save the CX names in (e.g. cxs.txt). Plain text, one name per line "
+                        "(e.g. l3tb-sta0000), written to the given path (relative to the current "
+                        "directory). Later steps read it with --cx @<file>. Nothing is saved without "
+                        "this option.")
 
-    for name, hlp in (("start_cx", "start CXs"), ("stop_cx", "stop CXs"),
-                      ("del_cx", "delete CXs and their endpoints")):
-        p = sub.add_parser(name, help=hlp)
-        p.add_argument("--cx", required=True, help="CX names: a,b,c, @file, or all")
+    for name, verb, desc in (("start_cx", "start", "Start (run) cross-connects."),
+                             ("stop_cx", "stop", "Stop cross-connects; they can be started again."),
+                             ("del_cx", "delete", "Delete cross-connects and their A/B endpoints.")):
+        p = _sub(sub, name, f"{verb} CXs", desc, [f"{name} --cx @cxs.txt", f"{name} --cx l3tb-sta0000"])
+        p.add_argument("--cx", required=True,
+                       help=f"Cross-connects to {verb}: names a,b,c, @file, or 'all' for every CX "
+                            "on the system.")
 
-    p = sub.add_parser("monitor", help="collect CX/endpoint/port stats to CSV")
-    p.add_argument("--cx", required=True, help="CX names: a,b,c, @file, or all")
-    p.add_argument("--stations", default=None, help="also sample these ports: a,b,c or @file")
+    p = _sub(sub, "monitor", "collect CX/endpoint/port stats to CSV",
+             "Sample CX, endpoint and (with --stations) station port stats every --interval seconds\n"
+             "for --duration seconds and write them to CSV.  Start the CXs first with start_cx.",
+             ["monitor --cx @cxs.txt --stations @stations.txt --duration 30 --csv_dir ./out --tag run1"])
+    p.add_argument("--cx", required=True,
+                   help="Cross-connects to sample: names a,b,c, @file, or 'all'.")
+    p.add_argument("--stations", default=None,
+                   help="Also sample these stations' port stats (IP, signal, rates) into <tag>_port.csv. "
+                        + _LIST)
     _add_monitor_args(p)
 
-    p = sub.add_parser("del_stations", help="delete stations")
-    p.add_argument("--stations", required=True, help="station EIDs: a,b,c or @file")
+    p = _sub(sub, "del_stations", "delete stations",
+             "Delete stations.",
+             ["del_stations --stations @stations.txt"])
+    p.add_argument("--stations", required=True, help="Stations to delete. " + _LIST)
 
-    for name, hlp in (("ports_up", "admin up ports"), ("ports_down", "admin down ports")):
-        p = sub.add_parser(name, help=hlp)
-        p.add_argument("--ports", required=True, help="port EIDs: a,b,c or @file")
+    p = _sub(sub, "stations_up", "admin up stations (or ports), optionally wait for IP",
+             "Admin up stations (or any ports).  ports_up is an alias.",
+             ["stations_up --stations @stations.txt --wait_ip",
+              "stations_up --stations 1.1.sta0000,1.1.sta0001"],
+             aliases=["ports_up"])
+    p.add_argument("--stations", "--ports", dest="stations", required=True,
+                   help="Stations or ports to admin up; all must exist. " + _LIST)
+    p.add_argument("--wait_ip", action="store_true",
+                   help="Wait until every station has an IP; fail if one does not within --timeout.")
+    p.add_argument("--timeout", type=int, default=120,
+                   help="Seconds to wait with --wait_ip. Default: 120.")
 
-    p = sub.add_parser("list_cx", help="list existing CXs and their state")
+    p = _sub(sub, "stations_down", "admin down stations (or ports), optionally wait until down",
+             "Admin down stations (or any ports).  ports_down is an alias.",
+             ["stations_down --stations @stations.txt --wait",
+              "stations_down --stations 1.1.sta0000"],
+             aliases=["ports_down"])
+    p.add_argument("--stations", "--ports", dest="stations", required=True,
+                   help="Stations or ports to admin down; all must exist. " + _LIST)
+    p.add_argument("--wait", action="store_true",
+                   help="Wait until LANforge reports every port down; fail if not within --timeout.")
+    p.add_argument("--timeout", type=int, default=30,
+                   help="Seconds to wait with --wait. Default: 30.")
+
+    _sub(sub, "list_cx", "list existing CXs and their state",
+         "List every cross-connect on the system with its state and type.", ["list_cx"])
 
     return parser
 
 
 def main(argv=None) -> int:
+    # --help_summary works on its own, without a command
+    if "--help_summary" in (sys.argv[1:] if argv is None else argv):
+        print(HELP_SUMMARY)
+        return 0
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=getattr(logging, args.log_level.upper()),
                         format="%(asctime)s %(levelname)-7s %(message)s")
@@ -673,6 +937,12 @@ def main(argv=None) -> int:
                                       args.security, args.sta_prefix, args.start_id, args.mode,
                                       not args.no_wait_ip, args.ip_timeout,
                                       args.bandwidth, args.replace, args.report_timer)
+            print("\n".join(eids))
+            if args.out_file:
+                write_list(args.out_file, eids)
+        elif c == "get_stations":
+            eids = tb.get_stations(read_list(args.stations), args.radio, args.sta_prefix,
+                                   args.resource, args.admin_up, not args.no_wait_ip, args.ip_timeout)
             print("\n".join(eids))
             if args.out_file:
                 write_list(args.out_file, eids)
@@ -696,10 +966,10 @@ def main(argv=None) -> int:
             print("\n".join(p for p in paths.values() if p))
         elif c == "del_stations":
             tb.del_stations(read_list(args.stations))
-        elif c == "ports_up":
-            tb.ports_up(read_list(args.ports))
-        elif c == "ports_down":
-            tb.ports_down(read_list(args.ports))
+        elif c in ("stations_up", "ports_up"):
+            tb.stations_up(read_list(args.stations), args.wait_ip, args.timeout)
+        elif c in ("stations_down", "ports_down"):
+            tb.stations_down(read_list(args.stations), args.wait, args.timeout)
         elif c == "list_cx":
             for name, d in tb.list_cx().items():
                 print(f"{name:30} {d.get('state', ''):10} {d.get('type', '')}")

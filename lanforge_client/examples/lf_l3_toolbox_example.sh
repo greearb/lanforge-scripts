@@ -15,8 +15,8 @@ OUT=./l3tb_results
 TB="$(dirname "$0")/lf_l3_toolbox.py --mgr $MGR"
 mkdir -p "$OUT"
 
-# Step 1: create clients (skip this step and write your own stations.txt
-#         to use stations that already exist)
+# Step 1: create clients.  To use stations that already exist, replace this with e.g.
+#   $TB get_stations --radio "$RADIO" --out_file "$OUT/stations.txt"
 $TB create_stations --radio "$RADIO" --num_stations 1 \
     --ssid ax1800_2g --passwd lf_ax1800_2g --security wpa2 --bandwidth AUTO --replace \
     --out_file "$OUT/stations.txt"

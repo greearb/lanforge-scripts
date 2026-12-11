@@ -6,6 +6,8 @@
 - [L3 Toolbox](#l3-toolbox)
   - [Subcommands](#subcommands)
   - [Passing names between steps](#passing-names-between-steps)
+  - [Using existing stations](#using-existing-stations)
+  - [Admin up / down](#admin-up--down)
   - [Step-by-step example](#step-by-step-example)
   - [Example script](#example-script)
   - [Not yet supported: ping](#not-yet-supported-ping)
@@ -20,16 +22,16 @@ LF_SCRIPTS=/home/lanforge/scripts ./query_all_ports.py
 
 ## Example Scripts
 
-| Script                                                 | Purpose                                                           |
-| ------------------------------------------------------ | ----------------------------------------------------------------- |
-| [`lf_l3_toolbox.py`](./lf_l3_toolbox.py)               | Modular L3 toolbox: create stations/CXs, run, collect CSV (CLI + module). |
-| [`lf_l3_toolbox_example.sh`](./lf_l3_toolbox_example.sh) | Example shell script chaining `lf_l3_toolbox.py` steps into a test. |
-| [`query_all_ports.py`](./query_all_ports.py)           | Query and display basic port data for all ports.                  |
-| [`query_json_endpoint.py`](./query_json_endpoint.py)   | Query and display data for arbitrary LANforge API JSON endpoints. |
-| [`query_metrics.py`](./query_metrics/query_metrics.py) | Query and display data for LANforge ports, CXs, and vAP stations. |
-| [`query_specific_port.py`](./query_specific_port.py)   | Query and display variable data for a specific port.              |
-| [`query_vap_stations.py`](./query_all_vap_stations.py) | Query and display stations associated to all LANforge vAPs.       |
-| [`visualize_latency.py`](./visualize_latency.py)       | Query and visualize latency for a specific endpoint.              |
+| Script                                                   | Purpose                                                                   |
+| -------------------------------------------------------- | ------------------------------------------------------------------------- |
+| [`lf_l3_toolbox.py`](./lf_l3_toolbox.py)                 | Modular L3 toolbox: create stations/CXs, run, collect CSV (CLI + module). |
+| [`lf_l3_toolbox_example.sh`](./lf_l3_toolbox_example.sh) | Example shell script chaining `lf_l3_toolbox.py` steps into a test.       |
+| [`query_all_ports.py`](./query_all_ports.py)             | Query and display basic port data for all ports.                          |
+| [`query_json_endpoint.py`](./query_json_endpoint.py)     | Query and display data for arbitrary LANforge API JSON endpoints.         |
+| [`query_metrics.py`](./query_metrics/query_metrics.py)   | Query and display data for LANforge ports, CXs, and vAP stations.         |
+| [`query_specific_port.py`](./query_specific_port.py)     | Query and display variable data for a specific port.                      |
+| [`query_vap_stations.py`](./query_all_vap_stations.py)   | Query and display stations associated to all LANforge vAPs.               |
+| [`visualize_latency.py`](./visualize_latency.py)         | Query and visualize latency for a specific endpoint.                      |
 
 ## L3 Toolbox
 
@@ -43,18 +45,19 @@ relative to the script.
 
 ### Subcommands
 
-| Subcommand        | Purpose                                                               |
-| ----------------- | --------------------------------------------------------------------- |
-| `create_stations` | Create WiFi stations on a radio and wait for an IP address            |
-| `create_cx`       | Create L3 UDP/TCP cross-connects between an upstream port and stations |
-| `start_cx`        | Start cross-connects                                                  |
-| `monitor`         | Sample CX, endpoint and station port stats to CSV for a duration      |
-| `stop_cx`         | Stop cross-connects                                                   |
-| `del_cx`          | Delete cross-connects and their endpoints                             |
-| `del_stations`    | Delete stations                                                       |
-| `ports_up`        | Set ports admin up                                                    |
-| `ports_down`      | Set ports admin down                                                  |
-| `list_cx`         | List existing cross-connects and their state                          |
+| Subcommand        | Purpose                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------ |
+| `create_stations` | Create WiFi stations on a radio and wait for an IP address                           |
+| `get_stations`    | Use existing stations: find or verify them, optionally wait for IP, write their EIDs |
+| `create_cx`       | Create L3 UDP/TCP cross-connects between an upstream port and stations               |
+| `start_cx`        | Start cross-connects                                                                 |
+| `monitor`         | Sample CX, endpoint and station port stats to CSV for a duration                     |
+| `stop_cx`         | Stop cross-connects                                                                  |
+| `del_cx`          | Delete cross-connects and their endpoints                                            |
+| `del_stations`    | Delete stations                                                                      |
+| `stations_up`     | Admin up stations (or any ports); `--wait_ip` waits for an IP address                |
+| `stations_down`   | Admin down stations (or any ports); `--wait` waits until they are down               |
+| `list_cx`         | List existing cross-connects and their state                                         |
 
 ### Passing names between steps
 
@@ -63,13 +66,15 @@ Each create step can write the names it created to a plain text file, one name p
 `--ports`) accepts either a comma-separated list (`a,b,c`) or `@file`, where `@` means "read the
 list from this file".
 
-| Step              | Reads                    | Writes (`--out_file`) |
-| ----------------- | ------------------------ | --------------------- |
-| `create_stations` | -                        | station EIDs          |
-| `create_cx`       | `--stations @file`       | CX names              |
-| `start_cx`, `stop_cx`, `del_cx` | `--cx @file` | -                     |
-| `monitor`         | `--cx @file`, optional `--stations @file` | CSV files in `--csv_dir` |
-| `del_stations`    | `--stations @file`       | -                     |
+| Step                            | Reads                                     | Writes (`--out_file`)    |
+| ------------------------------- | ----------------------------------------- | ------------------------ |
+| `create_stations`               | -                                         | station EIDs             |
+| `get_stations`                  | optional `--stations @file`               | station EIDs             |
+| `create_cx`                     | `--stations @file`                        | CX names                 |
+| `start_cx`, `stop_cx`, `del_cx` | `--cx @file`                              | -                        |
+| `stations_up`, `stations_down`  | `--stations @file`                        | -                        |
+| `monitor`                       | `--cx @file`, optional `--stations @file` | CSV files in `--csv_dir` |
+| `del_stations`                  | `--stations @file`                        | -                        |
 
 For example, with 5 stations:
 
@@ -96,10 +101,43 @@ Other ways to use this:
 
 - The names are also printed to stdout, so a script can capture them instead of using a file,
   e.g. `STAS=$($TB create_stations ... | paste -sd,)`.
-- Stations created outside the toolbox (for example by loading a database) can be used by
-  writing their EIDs to a file yourself and skipping `create_stations`.
+- Stations created outside the toolbox (for example by loading a database) can be used with
+  `get_stations` instead of `create_stations`; see [Using existing stations](#using-existing-stations).
 - The files can be edited between steps; removing a line from `cxs.txt` drops that CX from the
   following steps.
+
+### Using existing stations
+
+`get_stations` replaces `create_stations` as step 1 when the stations already exist. It writes
+the same station file, so every later step is unchanged. Stations can be selected by name, or
+found from the LANforge port data (port type `WIFI-STA`, parent radio, name prefix):
+
+```Bash
+# All WiFi stations on radio wiphy3
+$TB get_stations --radio 1.1.wiphy3 --out_file stations.txt
+
+# Stations on resource 1 whose names start with sta00
+$TB get_stations --sta_prefix sta00 --out_file stations.txt
+
+# Explicit list; fails if any do not exist
+$TB get_stations --stations 1.1.sta0000,1.1.sta0001 --admin_up --out_file stations.txt
+```
+
+By default it waits for every station to have an IP address (`--no_wait_ip` to skip) and exits
+with status 1 if a station is missing or has no IP. `create_cx` also checks that the stations
+and upstream port exist before creating anything.
+
+### Admin up / down
+
+`stations_up` and `stations_down` take the same station file, so a test can take stations down
+and bring them back between steps (for example to force a re-association after an AP change).
+`ports_up` / `ports_down` (with `--ports`) are aliases and work on any port.
+
+```Bash
+$TB stations_down --stations @stations.txt --wait
+# ... change the AP ...
+$TB stations_up --stations @stations.txt --wait_ip
+```
 
 ### Step-by-step example
 
