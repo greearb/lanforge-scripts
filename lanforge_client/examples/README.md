@@ -10,7 +10,7 @@
   - [Admin up / down](#admin-up--down)
   - [Step-by-step example](#step-by-step-example)
   - [Example script](#example-script)
-  - [Not yet supported: ping](#not-yet-supported-ping)
+  - [Ping](#ping)
 
 **NOTE:** These examples require the environment variable `LF_SCRIPTS` to exist and point to the LANforge scripts base directory.
 
@@ -22,16 +22,17 @@ LF_SCRIPTS=/home/lanforge/scripts ./query_all_ports.py
 
 ## Example Scripts
 
-| Script                                                   | Purpose                                                                   |
-| -------------------------------------------------------- | ------------------------------------------------------------------------- |
-| [`lf_l3_toolbox.py`](./lf_l3_toolbox.py)                 | Modular L3 toolbox: create stations/CXs, run, collect CSV (CLI + module). |
-| [`lf_l3_toolbox_example.sh`](./lf_l3_toolbox_example.sh) | Example shell script chaining `lf_l3_toolbox.py` steps into a test.       |
-| [`query_all_ports.py`](./query_all_ports.py)             | Query and display basic port data for all ports.                          |
-| [`query_json_endpoint.py`](./query_json_endpoint.py)     | Query and display data for arbitrary LANforge API JSON endpoints.         |
-| [`query_metrics.py`](./query_metrics/query_metrics.py)   | Query and display data for LANforge ports, CXs, and vAP stations.         |
-| [`query_specific_port.py`](./query_specific_port.py)     | Query and display variable data for a specific port.                      |
-| [`query_vap_stations.py`](./query_all_vap_stations.py)   | Query and display stations associated to all LANforge vAPs.               |
-| [`visualize_latency.py`](./visualize_latency.py)         | Query and visualize latency for a specific endpoint.                      |
+| Script                                                             | Purpose                                                                   |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| [`lf_l3_toolbox.py`](./lf_l3_toolbox.py)                           | Modular L3 toolbox: create stations/CXs, run, collect CSV (CLI + module). |
+| [`lf_l3_toolbox_example.sh`](./lf_l3_toolbox_example.sh)           | Example shell script chaining `lf_l3_toolbox.py` steps into a test.       |
+| [`lf_l3_toolbox_ping_example.sh`](./lf_l3_toolbox_ping_example.sh) | Example ping test: create stations, ping, gather stats to CSV, clean up.  |
+| [`query_all_ports.py`](./query_all_ports.py)                       | Query and display basic port data for all ports.                          |
+| [`query_json_endpoint.py`](./query_json_endpoint.py)               | Query and display data for arbitrary LANforge API JSON endpoints.         |
+| [`query_metrics.py`](./query_metrics/query_metrics.py)             | Query and display data for LANforge ports, CXs, and vAP stations.         |
+| [`query_specific_port.py`](./query_specific_port.py)               | Query and display variable data for a specific port.                      |
+| [`query_vap_stations.py`](./query_all_vap_stations.py)             | Query and display stations associated to all LANforge vAPs.               |
+| [`visualize_latency.py`](./visualize_latency.py)                   | Query and visualize latency for a specific endpoint.                      |
 
 ## L3 Toolbox
 
@@ -50,6 +51,7 @@ relative to the script.
 | `create_stations` | Create WiFi stations on a radio and wait for an IP address                           |
 | `get_stations`    | Use existing stations: find or verify them, optionally wait for IP, write their EIDs |
 | `create_cx`       | Create L3 UDP/TCP cross-connects between an upstream port and stations               |
+| `create_ping`     | Create ping (`lfping`) cross-connects, one per station, to a destination IP or port  |
 | `start_cx`        | Start cross-connects                                                                 |
 | `monitor`         | Sample CX, endpoint and station port stats to CSV for a duration                     |
 | `stop_cx`         | Stop cross-connects                                                                  |
@@ -71,6 +73,7 @@ list from this file".
 | `create_stations`               | -                                         | station EIDs             |
 | `get_stations`                  | optional `--stations @file`               | station EIDs             |
 | `create_cx`                     | `--stations @file`                        | CX names                 |
+| `create_ping`                   | `--stations @file`                        | CX names                 |
 | `start_cx`, `stop_cx`, `del_cx` | `--cx @file`                              | -                        |
 | `stations_up`, `stations_down`  | `--stations @file`                        | -                        |
 | `monitor`                       | `--cx @file`, optional `--stations @file` | CSV files in `--csv_dir` |
@@ -164,8 +167,9 @@ $TB del_cx --cx @cxs.txt
 $TB del_stations --stations @stations.txt
 ```
 
-`monitor` writes `<tag>_cx.csv`, `<tag>_endp.csv` and, when `--stations` is given,
-`<tag>_port.csv` to `--csv_dir`. Run `./lf_l3_toolbox.py <subcommand> --help` for all options.
+`monitor` writes `<tag>_cx.csv`, `<tag>_endp.csv` (L3 endpoints), `<tag>_ping.csv` (ping CXs)
+and, when `--stations` is given, `<tag>_port.csv` to `--csv_dir`; only files with data are
+written. Run `./lf_l3_toolbox.py <subcommand> --help` for all options.
 
 ### Example script
 
@@ -184,11 +188,42 @@ changes) fits between steps.
 Defaults are `192.168.50.103`, `1.1.eth2` and `1.1.wiphy3`. Edit the SSID and passphrase in the
 script to match your AP.
 
-### Not yet supported: ping
+### Ping
 
-The toolbox currently creates Layer-3 UDP/TCP cross-connects only. In LANforge, ping runs as a
-generic endpoint (`lfping`) rather than an L3 cross-connect, so it needs its own create step.
-The planned design follows the same pattern as above: a `create_ping` subcommand that creates
-one ping endpoint per station and writes their names with `--out_file`, so that `start_cx`,
-`stop_cx`, `monitor` and `del_cx` can take them with `@file`, plus an example script that
-creates N stations, runs ping for a set duration, writes CSV, and optionally cleans up.
+`create_ping` creates one ping cross-connect per station. Each runs `lfping` on the station
+against `--dest`, which can be an IP address or hostname, or a port EID such as `1.1.eth2`
+(its current IP is used). The CX names are saved with `--out_file` like any other CX, so
+`start_cx`, `monitor`, `stop_cx` and `del_cx` work on them unchanged. If a CX with the same
+name already exists, `create_ping` (like `create_cx`) stops with an error; add `--replace` to
+delete and recreate it.
+
+```Bash
+$TB create_stations --radio 1.1.wiphy3 --num_stations 1 --ssid ax1800_2g \
+    --passwd lf_ax1800_2g --security wpa2 --replace --out_file stations.txt
+$TB create_ping --stations @stations.txt --dest 1.1.eth2 --interval 1 --out_file pings.txt
+# pings.txt:
+#   ping-sta0000
+$TB start_cx --cx @pings.txt
+$TB monitor --cx @pings.txt --stations @stations.txt --duration 30 --csv_dir ./out --tag ping
+$TB stop_cx --cx @pings.txt
+$TB del_cx --cx @pings.txt
+```
+
+`monitor` writes the ping results to `<tag>_ping.csv`, one row per sample: packets sent and
+received (`tx pkts`, `rx pkts`), `dropped`, and from the newest `lfping` line the last RTT
+(`rtt_ms`), running `rtt_min_ms` / `rtt_avg_ms` / `rtt_max_ms`, `icmp_seq`, and the line itself
+(`last_line`). At the end it logs sent / received / loss and RTT min/avg/max for each ping CX.
+
+Only CSV files that have data are written, so a ping-only run produces `<tag>_ping.csv` and,
+with `--stations`, `<tag>_port.csv`. There is no `<tag>_cx.csv`, because LANforge does not
+list ping CXs under `/cx`.
+
+[`lf_l3_toolbox_ping_example.sh`](./lf_l3_toolbox_ping_example.sh) runs these steps as a
+complete test:
+
+```Bash
+./lf_l3_toolbox_ping_example.sh [mgr] [dest] [radio] [num_stations] [duration] [cleanup]
+
+# Example: 1 BE200 station pinging the AX1800 upstream port for 30 seconds, then clean up
+./lf_l3_toolbox_ping_example.sh 192.168.50.103 1.1.eth2 1.1.wiphy3 1 30 yes 2>&1 | tee ping.txt
+```

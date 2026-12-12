@@ -13,6 +13,8 @@ PURPOSE:    Modular Layer-3 "toolbox" built on the generated LANforge API
                                   bring them up and wait for IP, write their EIDs
                 create_cx         create L3 (UDP/TCP) cross-connects between an
                                   upstream port and stations (new or existing)
+                create_ping       create ping (lfping) cross-connects, one per
+                                  station, pinging a destination IP or port
                 start_cx          start cross-connects
                 monitor           sample CX / endpoint / port stats to CSV
                 stop_cx           stop cross-connects
@@ -59,6 +61,10 @@ EXAMPLE:    # 1. create 2 stations on wiphy0, save their EIDs
                 --upstream 1.1.eth2 --stations @stations.txt \
                 --traffic_type lf_udp --rate_down 10M --rate_up 1M --out_file cxs.txt
 
+            #    or ping from each station to the upstream port's IP
+            ./lf_l3_toolbox.py --mgr 192.168.50.103 create_ping \
+                --stations @stations.txt --dest 1.1.eth2 --out_file cxs.txt
+
             # 4. start, collect 30s of stats to CSV, stop
             ./lf_l3_toolbox.py --mgr 192.168.50.103 start_cx --cx @cxs.txt
             ./lf_l3_toolbox.py --mgr 192.168.50.103 monitor --cx @cxs.txt \
@@ -80,6 +86,7 @@ EXAMPLE:    # 1. create 2 stations on wiphy0, save their EIDs
             tb.start_cx(cxs)
             tb.monitor(cxs, duration=30, stations=stas, csv_dir="results")
             tb.stop_cx(cxs)
+            pings = tb.create_ping(stas, dest="1.1.eth2")
 
 EXIT CODE:  0 on success, 1 on failure.
 
@@ -91,6 +98,7 @@ import argparse
 import csv
 import logging
 import os
+import re
 import sys
 import textwrap
 import time
@@ -134,6 +142,10 @@ BANDWIDTH = {
     "320": ["ht160_enable", "be320_enable"],
 }
 _BW_MASK_FLAGS = ["ht40_disable", "disable_ht80", "ht160_enable", "be320_enable"]
+
+# Generic (ping) endpoint columns sampled by monitor() (URL-encoded)
+GEN_FIELDS = ["name", "status", "tx+pkts", "rx+pkts", "dropped", "delay", "jitter",
+              "tx+bytes", "rx+bytes", "elapsed", "last+results"]
 
 # Port columns sampled by monitor() (URL-encoded; LANforge ignores unknown names)
 PORT_FIELDS = ["alias", "ip", "down", "phantom", "mac", "ssid", "channel", "signal",
@@ -187,7 +199,11 @@ def read_list(value) -> list:
         return items
     value = str(value).strip()
     if value.startswith("@"):
-        with open(value[1:]) as f:
+        path = value[1:]
+        if not os.path.isfile(path):
+            raise ToolboxError(f"list file not found: {os.path.abspath(path)} "
+                               f"(it is written by an earlier step's --out_file; did that step fail?)")
+        with open(path) as f:
             return [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
     return [v.strip() for v in value.split(",") if v.strip()]
 
@@ -519,11 +535,14 @@ class L3Toolbox:
 
     def create_cx(self, upstream: str, stations: list, traffic_type: str = "lf_udp",
                   rate_down=1_000_000, rate_up=0, pkt_size: int = -1,
-                  prefix: str = "l3tb-", cx_names: list = None, report_timer_ms: int = 1000) -> list:
+                  prefix: str = "l3tb-", cx_names: list = None, report_timer_ms: int = 1000,
+                  replace: bool = False) -> list:
         """Create one L3 CX per station.  Side A = upstream, side B = station.
 
         rate_down is what the upstream sends to the station (A tx), rate_up what
-        the station sends (B tx), in bps.  Returns the CX names.
+        the station sends (B tx), in bps.  If a CX of the same name exists it is an
+        error, unless replace=True, which deletes it (and its endpoints) first.
+        Returns the CX names.
         """
         rate_down, rate_up = parse_rate(rate_down), parse_rate(rate_up)
         us, ur, up = parse_eid(upstream)
@@ -532,19 +551,12 @@ class L3Toolbox:
         missing = [e for e in stations + [to_eid(upstream)] if e not in found]
         if missing:
             raise ToolboxError(f"port(s) not found: {missing}")
-        if cx_names and len(cx_names) not in (1, len(stations)):
-            raise ToolboxError("--cx_names must be a single prefix or one name per station")
+        names = self._cx_names(stations, prefix, cx_names)
+        self._check_existing_cx(names, replace)
         created = []
         for i, sta in enumerate(stations):
             ss, sr, sp = parse_eid(sta)
-            if cx_names and len(cx_names) == len(stations) and len(stations) > 1:
-                cx = cx_names[i]
-            elif cx_names and len(stations) == 1:
-                cx = cx_names[0]
-            elif cx_names:
-                cx = f"{cx_names[0]}{sp}"
-            else:
-                cx = f"{prefix}{sp}"
+            cx = names[i]
             a, b = f"{cx}-A", f"{cx}-B"
             logger.info(f"creating CX {cx}: {us}.{ur}.{up} -> {sta}  {traffic_type} "
                         f"down={rate_down}bps up={rate_up}bps")
@@ -573,6 +585,132 @@ class L3Toolbox:
             time.sleep(1)
         raise ToolboxError(f"CXs not created: {missing}")
 
+    def resolve_dest(self, dest: str) -> str:
+        """Return an IP for dest: a port EID (e.g. 1.1.eth2) is looked up, anything else
+        (IP address or hostname) is used as given."""
+        parts = str(dest).split(".")
+        is_ip = len(parts) == 4 and all(x.isdigit() for x in parts)
+        if is_ip or not parts[0].isdigit():
+            return dest
+        eid = to_eid(dest)
+        port = self.query_ports([eid], ["alias", "ip"]).get(eid)
+        if not port:
+            raise ToolboxError(f"destination port not found: {eid}")
+        ip = port.get("ip")
+        if not ip or ip == "0.0.0.0":
+            raise ToolboxError(f"destination port {eid} has no IP")
+        logger.info(f"ping destination {eid} -> {ip}")
+        return ip
+
+    def create_ping(self, stations: list, dest: str, interval: float = 1.0,
+                    prefix: str = "ping-", cx_names: list = None, report_timer_ms: int = 1000,
+                    replace: bool = False) -> list:
+        """Create one ping cross-connect per station.
+
+        Each CX has a generic endpoint on the station running
+        'lfping -I <station> -i <interval> <dest>'.  dest is an IP/hostname or a port
+        EID (its current IP is used).  CXs are named <prefix><station>, endpoints
+        <cx>-A.  If a CX of the same name exists it is an error, unless replace=True,
+        which deletes it (and its endpoint) first.  Returns the CX names;
+        start/stop/monitor/del_cx work on them.
+        """
+        stations = [to_eid(s) for s in stations]
+        found = self.query_ports(stations, ["alias", "phantom"])
+        missing = [e for e in stations if e not in found]
+        if missing:
+            seen = sorted({parse_eid(e)[2] for e in self.list_ports(*parse_eid(missing[0])[:2], ["alias"])})
+            raise ToolboxError(f"station(s) not found: {missing}; ports on that resource: {seen}")
+        names = self._cx_names(stations, prefix, cx_names)
+        self._check_existing_ping(names, replace)
+        dest_ip = self.resolve_dest(dest)
+        created = []
+        for i, sta in enumerate(stations):
+            s, r, port = parse_eid(sta)
+            cx = names[i]
+            endp = f"{cx}-A"
+            cmd = f"lfping -I {port} -i {interval:g} {dest_ip}"
+            logger.info(f"creating ping CX {cx}: {sta} -> {dest_ip}  ({cmd})")
+            self._post(self.command.post_add_gen_endp, f"add_gen_endp {endp}",
+                       alias=endp, shelf=s, resource=r, port=port, p_type="gen_generic")
+            self.command.post_set_endp_flag(name=endp, flag="ClearPortOnStart", val="1",
+                                            suppress_related_commands=True)
+            self._post(self.command.post_set_gen_cmd, f"set_gen_cmd {endp}", name=endp, command=cmd)
+            self.command.post_set_endp_report_timer(endp_name=endp, milliseconds=str(report_timer_ms),
+                                                    suppress_related_commands=True)
+            self._post(self.command.post_add_cx, f"add_cx {cx}", alias=cx, test_mgr=TEST_MGR, tx_endp=endp)
+            self.command.post_set_cx_report_timer(test_mgr=TEST_MGR, cx_name=cx,
+                                                  milliseconds=str(report_timer_ms),
+                                                  suppress_related_commands=True)
+            created.append(cx)
+
+        # generic CXs are not listed under /cx; confirm through their endpoints
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            gen = self.generic_endps(["name"])
+            missing = [c for c in created if f"{c}-A" not in gen]
+            if not missing:
+                return created
+            time.sleep(1)
+        raise ToolboxError(f"ping CX endpoints not created: {[f'{c}-A' for c in missing]}")
+
+    def generic_endps(self, fields: list = None) -> dict:
+        """Return {endpoint name: {column: value}} for every generic (ping) endpoint.
+
+        Generic CXs are not listed under /cx, so ping CXs are found through their
+        endpoint, which is named <cx>-A."""
+        res = self.query.get_generic(eid_list=["/all"], requested_col_names=fields, errors_warnings=[])
+        if isinstance(res, dict) and "name" in res and not any(isinstance(v, dict) for v in res.values()):
+            res = [{res["name"]: res}]
+        return _rows_by_key(res)
+
+    def _check_existing_ping(self, names: list, replace: bool):
+        """Like _check_existing_cx, for ping CXs (detected by their generic endpoint)."""
+        gen = self.generic_endps(["name"])
+        existing = [n for n in names if f"{n}-A" in gen or n in self.list_cx()]
+        if not existing:
+            return
+        if not replace:
+            raise ToolboxError(f"ping CX(s) already exist: {existing}. Delete them with del_cx, "
+                               f"use --replace, or choose other names (--ping_prefix/--cx_names)")
+        logger.info(f"replacing existing ping CX(s): {existing}")
+        self.del_cx(existing)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            gen = self.generic_endps(["name"])
+            if not any(f"{n}-A" in gen for n in existing):
+                return
+            time.sleep(1)
+        raise ToolboxError(f"could not delete existing ping CX(s): {existing}")
+
+    @staticmethod
+    def _cx_names(stations: list, prefix: str, cx_names: list = None) -> list:
+        """CX name per station: explicit names, a single name, a prefix, or <prefix><station>."""
+        ports = [parse_eid(s)[2] for s in stations]
+        if not cx_names:
+            return [f"{prefix}{p}" for p in ports]
+        if len(cx_names) == len(stations) and len(stations) > 1:
+            return list(cx_names)
+        if len(cx_names) == 1:
+            return [cx_names[0]] if len(stations) == 1 else [f"{cx_names[0]}{p}" for p in ports]
+        raise ToolboxError("--cx_names must be a single name/prefix or one name per station")
+
+    def _check_existing_cx(self, names: list, replace: bool):
+        """Fail if any CX already exists, or with replace delete them and wait until gone."""
+        existing = [n for n in names if n in self.list_cx()]
+        if not existing:
+            return
+        if not replace:
+            raise ToolboxError(f"CX(s) already exist: {existing}. Delete them with del_cx, "
+                               f"use --replace, or choose other names (--cx_prefix/--ping_prefix/--cx_names)")
+        logger.info(f"replacing existing CX(s): {existing}")
+        self.del_cx(existing)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if not any(n in self.list_cx() for n in existing):
+                return
+            time.sleep(1)
+        raise ToolboxError(f"could not delete existing CX(s): {existing}")
+
     def _set_cx_state(self, names: list, state: str):
         for cx in names:
             if cx.lower() == "all":
@@ -591,8 +729,14 @@ class L3Toolbox:
 
     def del_cx(self, names: list):
         existing = self.list_cx()
+        gen = self.generic_endps(["name"])
         for cx in self.resolve_cx(names):
-            endps = existing.get(cx, {}).get("endpoints") or [f"{cx}-A", f"{cx}-B"]
+            if cx in existing:
+                endps = [e for e in (existing[cx].get("endpoints") or []) if e] or [f"{cx}-A", f"{cx}-B"]
+            elif f"{cx}-A" in gen:
+                endps = [f"{cx}-A"]  # ping CX: one generic endpoint
+            else:
+                endps = [f"{cx}-A", f"{cx}-B"]
             logger.info(f"deleting CX {cx} and endpoints {endps}")
             self.command.post_rm_cx(test_mgr=TEST_MGR, cx_name=cx, suppress_related_commands=True)
             for e in endps:
@@ -608,22 +752,29 @@ class L3Toolbox:
                 clear_counters: bool = True) -> dict:
         """Sample CX, endpoint and (optionally) station port stats for `duration` seconds.
 
-        Writes <tag>_cx.csv, <tag>_endp.csv and <tag>_port.csv to csv_dir and returns
-        {'cx': path, 'endp': path, 'port': path or None}.
+        Writes <tag>_cx.csv, <tag>_endp.csv (L3 endpoints), <tag>_ping.csv (ping /
+        generic endpoints) and <tag>_port.csv to csv_dir; files with no data are not
+        written.  Returns {'cx': path, 'endp': path, 'ping': path, 'port': path}
+        (None for files not written).
         """
         cx_names = self.resolve_cx(cx_names)
         stations = [to_eid(s) for s in (stations or [])]
         existing = self.list_cx()
-        missing = [c for c in cx_names if c not in existing]
+        gen = self.generic_endps(["name"])
+        missing = [c for c in cx_names if c not in existing and f"{c}-A" not in gen]
         if missing:
             raise ToolboxError(f"CX not found: {missing}")
         endp_names = set()
         for c in cx_names:
-            endp_names.update(existing[c].get("endpoints") or [f"{c}-A", f"{c}-B"])
+            if c in existing:
+                endp_names.update([e for e in (existing[c].get("endpoints") or []) if e]
+                                  or [f"{c}-A", f"{c}-B"])
+            else:
+                endp_names.add(f"{c}-A")  # ping CX
         if clear_counters:
             self.clear_cx_counters(cx_names)
 
-        cx_rows, endp_rows, port_rows = [], [], []
+        cx_rows, endp_rows, ping_rows, port_rows = [], [], [], []
         logger.info(f"monitoring {len(cx_names)} CX(s) for {duration}s every {interval}s")
         start = time.time()
         while True:
@@ -635,11 +786,21 @@ class L3Toolbox:
                     row = {"timestamp": ts, "elapsed_s": elapsed, "name": name}
                     row.update(_clean(d))
                     cx_rows.append(row)
+            l3_seen = set()
             for name, d in _rows_by_key(self.query.get_endp(eid_list=["/all"], errors_warnings=[])).items():
                 if name in endp_names:
+                    l3_seen.add(name)
                     row = {"timestamp": ts, "elapsed_s": elapsed, "name": name}
                     row.update(_clean(d))
                     endp_rows.append(row)
+            # endpoints not in /endp are generic (ping) endpoints, reported under /generic
+            gen_rows = self.generic_endps(GEN_FIELDS) if endp_names - l3_seen else {}
+            for name, d in gen_rows.items():
+                if name in endp_names:
+                    row = {"timestamp": ts, "elapsed_s": elapsed, "name": name}
+                    row.update(_clean(d))
+                    row.update(_parse_lfping(row.pop("last results", "")))
+                    ping_rows.append(row)
             if stations:
                 for eid, d in self.query_ports(stations, PORT_FIELDS).items():
                     row = {"timestamp": ts, "elapsed_s": elapsed, "eid": eid}
@@ -651,14 +812,13 @@ class L3Toolbox:
 
         os.makedirs(csv_dir, exist_ok=True)
         tag = tag or datetime.now().strftime("l3tb_%Y%m%d_%H%M%S")
-        paths = {"cx": os.path.join(csv_dir, f"{tag}_cx.csv"),
-                 "endp": os.path.join(csv_dir, f"{tag}_endp.csv"),
-                 "port": os.path.join(csv_dir, f"{tag}_port.csv") if stations else None}
-        _write_csv(paths["cx"], cx_rows)
-        _write_csv(paths["endp"], endp_rows)
-        if stations:
-            _write_csv(paths["port"], port_rows)
+        paths = {}
+        for key, rows in (("cx", cx_rows), ("endp", endp_rows), ("ping", ping_rows), ("port", port_rows)):
+            paths[key] = os.path.join(csv_dir, f"{tag}_{key}.csv") if rows else None
+            if rows:
+                _write_csv(paths[key], rows)
         self._summary(cx_rows, cx_names)
+        self._ping_summary(ping_rows)
         return paths
 
     @staticmethod
@@ -666,11 +826,59 @@ class L3Toolbox:
         """Log average rx bps per CX side over the samples taken while running."""
         for cx in cx_names:
             rows = [r for r in cx_rows if r["name"] == cx and str(r.get("state", "")).lower() == "run"]
-            if not rows:
-                continue
+            if not rows or "bps rx a" not in rows[0]:
+                continue  # not running, or a ping CX (see _ping_summary)
             logger.info(f"{cx}: avg rx A={_avg(rows, 'bps rx a') / 1e6:.2f} Mbps  "
                         f"avg rx B={_avg(rows, 'bps rx b') / 1e6:.2f} Mbps  "
                         f"last state={rows[-1].get('state')}")
+
+    @staticmethod
+    def _ping_summary(ping_rows: list):
+        """Log sent / received / loss and the last RTT for each ping endpoint."""
+        last = {}
+        for r in ping_rows:
+            last[r["name"]] = r
+        for name, r in last.items():
+            tx = _num(r.get("tx pkts"))
+            rx = _num(r.get("rx pkts"))
+            loss = (100.0 * (tx - rx) / tx) if tx else 0.0
+            logger.info(f"{name}: ping sent={tx:g} received={rx:g} loss={loss:.1f}%  "
+                        f"rtt min/avg/max={r.get('rtt_min_ms', '')}/{r.get('rtt_avg_ms', '')}/"
+                        f"{r.get('rtt_max_ms', '')} ms  last rtt={r.get('rtt_ms', '')} ms")
+
+
+# lfping prints one line per reply, e.g.
+#   64 bytes from 192.168.50.217: icmp_seq=16 ttl=64 time=3.14 ms *** drop: 0 (0, 0.000)
+#   rx: 16  fail: 0  bytes: 1024 min/avg/max: 1.200/5.472/48.800 gap: 1.002 ...
+_LFPING_FIELDS = (
+    ("icmp_seq", re.compile(r"icmp_seq=(\d+)")),
+    ("rtt_ms", re.compile(r"time=([\d.]+) ms")),
+    ("lfping_drop", re.compile(r"drop: (\d+)")),
+    ("lfping_rx", re.compile(r"rx: (\d+)")),
+    ("lfping_fail", re.compile(r"fail: (\d+)")),
+)
+_LFPING_MINAVGMAX = re.compile(r"min/avg/max: ([\d.]+)/([\d.]+)/([\d.]+)")
+
+
+def _parse_lfping(last_results: str) -> dict:
+    """Reduce LANforge's 'last results' (every lfping line so far) to the newest line,
+    plus its numbers as separate columns."""
+    lines = [ln for ln in str(last_results or "").splitlines() if ln.strip()]
+    line = lines[-1].strip() if lines else ""
+    out = {"last_line": line}
+    for key, rx in _LFPING_FIELDS:
+        m = rx.search(line)
+        out[key] = m.group(1) if m else ""
+    m = _LFPING_MINAVGMAX.search(line)
+    out["rtt_min_ms"], out["rtt_avg_ms"], out["rtt_max_ms"] = m.groups() if m else ("", "", "")
+    return out
+
+
+def _num(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _avg(rows: list, col: str) -> float:
@@ -769,7 +977,8 @@ def _add_monitor_args(p):
     p.add_argument("--csv_dir", default=".",
                    help="Directory for the CSV files; created if missing. Default: current directory.")
     p.add_argument("--tag", default=None,
-                   help="CSV file name prefix: files are <tag>_cx.csv, <tag>_endp.csv, <tag>_port.csv. "
+                   help="CSV file name prefix: files are <tag>_cx.csv, <tag>_endp.csv, <tag>_ping.csv, "
+                        "<tag>_port.csv (only those with data are written). "
                         "Default: l3tb_<date>_<time>.")
     p.add_argument("--no_clear_counters", action="store_true",
                    help="Do not reset the CX counters before sampling (by default they are cleared).")
@@ -797,7 +1006,7 @@ def build_parser() -> argparse.ArgumentParser:
                      "Run 'lf_l3_toolbox.py <command> --help' for the options of each command.\n\n"
                      "Where station and CX names are stored:\n"
                      "  create_stations / get_stations --out_file stations.txt  -> station EIDs\n"
-                     "  create_cx --out_file cxs.txt                            -> CX names\n"
+                     "  create_cx / create_ping --out_file cxs.txt              -> CX names\n"
                      "  Each file is plain text, one name per line, at the path you give (relative to\n"
                      "  the current directory).  Pass it to the next step with @file, e.g.\n"
                      "  --stations @stations.txt or --cx @cxs.txt.  LANforge itself keeps the stations\n"
@@ -861,9 +1070,41 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stations", required=True,
                    help="Stations (or other ports) for side B, one CX each. " + _LIST)
     _add_cx_args(p)
+    p.add_argument("--replace", action="store_true",
+                   help="If CXs with the same names exist, delete them (and their endpoints) and "
+                        "recreate them. Without this, existing CXs are an error.")
     p.add_argument("--out_file",
                    help="File to save the CX names in (e.g. cxs.txt). Plain text, one name per line "
                         "(e.g. l3tb-sta0000), written to the given path (relative to the current "
+                        "directory). Later steps read it with --cx @<file>. Nothing is saved without "
+                        "this option.")
+
+    p = _sub(sub, "create_ping", "create ping (lfping) CXs, one per station",
+             "Create one ping cross-connect per station.  Each runs 'lfping' on the station to\n"
+             "--dest.  Use start_cx / monitor / stop_cx / del_cx on the CX names like any other CX;\n"
+             "monitor writes the ping results (sent, received, dropped, delay) to <tag>_ping.csv.\n"
+             "Prints the CX names; --out_file also writes them for later steps.",
+             ["create_ping --stations @stations.txt --dest 1.1.eth2 --out_file pings.txt",
+              "create_ping --stations 1.1.sta0000 --dest 192.168.50.1 --interval 0.2"])
+    p.add_argument("--stations", required=True,
+                   help="Stations to ping from, one ping CX each. " + _LIST)
+    p.add_argument("--dest", required=True,
+                   help="What to ping: an IP address or hostname, or a port EID such as 1.1.eth2 "
+                        "(its current IP is used).")
+    p.add_argument("--interval", type=float, default=1.0,
+                   help="Seconds between pings (lfping -i). Default: 1.")
+    p.add_argument("--ping_prefix", default="ping-",
+                   help="CX name prefix; CXs are named <prefix><station>, e.g. ping-sta0000. "
+                        "Default: ping-.")
+    p.add_argument("--cx_names", default=None,
+                   help="Override CX names: one name (single station), one name per station "
+                        "(a,b,c or @file), or a single prefix for several stations.")
+    p.add_argument("--replace", action="store_true",
+                   help="If CXs with the same names exist, delete them (and their endpoints) and "
+                        "recreate them. Without this, existing CXs are an error.")
+    p.add_argument("--out_file",
+                   help="File to save the CX names in (e.g. pings.txt). Plain text, one name per line "
+                        "(e.g. ping-sta0000), written to the given path (relative to the current "
                         "directory). Later steps read it with --cx @<file>. Nothing is saved without "
                         "this option.")
 
@@ -877,7 +1118,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = _sub(sub, "monitor", "collect CX/endpoint/port stats to CSV",
              "Sample CX, endpoint and (with --stations) station port stats every --interval seconds\n"
-             "for --duration seconds and write them to CSV.  Start the CXs first with start_cx.",
+             "for --duration seconds and write them to CSV: <tag>_cx.csv, <tag>_endp.csv (L3),\n"
+             "<tag>_ping.csv (ping CXs) and <tag>_port.csv.  Start the CXs first with start_cx.",
              ["monitor --cx @cxs.txt --stations @stations.txt --duration 30 --csv_dir ./out --tag run1"])
     p.add_argument("--cx", required=True,
                    help="Cross-connects to sample: names a,b,c, @file, or 'all'.")
@@ -949,7 +1191,14 @@ def main(argv=None) -> int:
         elif c == "create_cx":
             cxs = tb.create_cx(args.upstream, read_list(args.stations), args.traffic_type,
                                args.rate_down, args.rate_up, args.pkt_size, args.cx_prefix,
-                               read_list(args.cx_names) or None)
+                               read_list(args.cx_names) or None, replace=args.replace)
+            print("\n".join(cxs))
+            if args.out_file:
+                write_list(args.out_file, cxs)
+        elif c == "create_ping":
+            cxs = tb.create_ping(read_list(args.stations), args.dest, args.interval,
+                                 args.ping_prefix, read_list(args.cx_names) or None,
+                                 replace=args.replace)
             print("\n".join(cxs))
             if args.out_file:
                 write_list(args.out_file, cxs)
