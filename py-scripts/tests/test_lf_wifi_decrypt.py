@@ -113,6 +113,50 @@ class KeyEventsTest(unittest.TestCase):
             self.assertEqual(tks, [])
             self.assertTrue(warnings)
 
+    def test_mlo_gtks_strip_link_info_and_packet_number(self):
+        records, expected = [], []
+        for link_id, size in ((0, 16), (1, 16), (2, 16), (14, 32)):
+            key = bytes([0xa0 + link_id]) * size
+            # Nonzero PN bytes catch an incorrect legacy two-byte offset.
+            payload = bytes([(link_id << 4) | 0x05]) + bytes.fromhex("01 02 03 04 05 06") + key
+            records.append(f"1796777869.1: MLO link[{link_id}]: RSN: received GTK in pairwise handshake "
+                           f"- hexdump(len={len(payload)}): {payload.hex(' ')}")
+            expected.append(key.hex())
+        tks, pmks, warnings = wd.parse_events("\n".join(records + records))
+        self.assertEqual(tks, expected)
+        self.assertEqual(pmks, [])
+        self.assertEqual(warnings, [])
+
+    def test_invalid_mlo_gtk_metadata_does_not_fall_back_to_legacy(self):
+        key = bytes.fromhex("ab" * 16)
+        for link_id, info, pn, value, declared in (
+                (1, 0x01, b"\x00" * 6, key, 23),  # Encoded link differs.
+                (0, 0x09, b"\x00" * 6, key, 23),  # Reserved bit set.
+                (15, 0xf1, b"\x00" * 6, key, 23),  # Reserved link ID.
+                (16, 0x01, b"\x00" * 6, key, 23),
+                (0, 0x01, b"\x00" * 5, key, 22),
+                (0, 0x01, b"\x00" * 6, key[:-1], 23),
+                (0, 0x01, b"\x00" * 6, key, 24),
+                (0, 0x01, b"\x00", key, 18)):  # A legacy-sized record with MLO label.
+            with self.subTest(link_id=link_id, info=info, declared=declared):
+                payload = bytes([info]) + pn + value
+                event = (f"MLO link[{link_id}]: RSN: received GTK in pairwise handshake "
+                         f"- hexdump(len={declared}): {payload.hex(' ')}")
+                tks, _, warnings = wd.parse_events(event)
+                self.assertEqual(tks, [])
+                self.assertEqual(len(warnings), 1)
+        # The MLO length alone must not reinterpret an unlabelled legacy dump.
+        event = "RSN: received GTK in pairwise handshake - hexdump(len=23): 01 " + "00 " * 6 + key.hex(' ')
+        self.assertEqual(wd.parse_events(event)[0], [])
+
+    def test_mlo_gtks_respect_explicit_scope_filters(self):
+        payload = "11 01 02 03 04 05 06 " + "cd " * 16
+        event = ("wifi_event sta0 misc NA '1796777869.1: 1.1: IFNAME=sta0 "
+                 "MLO link[1]: RSN: received GTK in pairwise handshake - hexdump(len=23): " + payload + "'")
+        self.assertEqual(wd.parse_events(event, interfaces=["sta0"], resources=["1.1"]), (["cd" * 16], [], []))
+        self.assertEqual(wd.parse_events(event, interfaces=["sta1"]), ([], [], []))
+        self.assertEqual(wd.parse_events(event, resources=["1.2"]), ([], [], []))
+
     def test_pmk_hexdump_is_parsed_with_declared_length(self):
         tks, pmks, warnings = wd.parse_events("IFNAME=sta0 WPA: PMK - hexdump(len=32): " + "ab " * 32)
         self.assertEqual(pmks, ["ab" * 32])

@@ -13,6 +13,17 @@ python3 lf_wifi_decrypt.py --pcap capture.pcapng --events wifi_events.txt --mode
 python3 lf_wifi_decrypt.py --pcap capture.pcapng --events resource1.txt --events resource2.txt -o combined.txt
 ```
 
+To use a job-specific cache label, save a decrypted capture and mask MACs in
+brief text in the same run:
+
+```sh
+python3 lf_wifi_decrypt.py --pcap capture.pcapng --events wifi_events.txt --user-db-prefix overnight --decrypted-pcap decoded.pcapng --anonymous -o summary.txt
+```
+
+`--anonymous` applies to the text only. The saved capture retains the original
+MAC addresses and Wi-Fi/radiotap headers. Text filters, including
+`--remove_beamforming`, do not remove packets from the saved capture.
+
 The report defaults to `OUTPUT.json`. Exit status is 0 when some new
 decryption is verified, 2 when none is verified, and 1 on a processing error.
 Check `protected_data_remaining` to distinguish partial from complete decoding.
@@ -45,6 +56,33 @@ redacted. `--quiet` hides those commands and batch progress; warnings and the
 final summary remain. Imported callers receive commands through the optional
 progress callback and control their own logging. Python callers select this
 filter with `remove_beamforming=True` in `decrypt_capture()`.
+
+## Anonymous brief output
+
+Use `--anonymous` to replace MAC addresses in brief packet text with labels:
+
+```sh
+python3 lf_wifi_decrypt.py --pcap capture.pcapng --events wifi_events.txt --anonymous -o anonymous.txt
+python3 lf_wifi_decrypt.py --pcap capture.pcapng --events wifi_events.txt --anonymous --remove_beamforming --no-sqlite -o anonymous.txt
+```
+
+The first MAC in the final filtered output becomes `A`, the next becomes `B`,
+and repeated addresses keep their label, including inside the Info column.
+After `Z`, labels continue as `AA`, `AB`, and so on. Matching ignores case and
+accepts six hex byte pairs separated by colons or hyphens; both forms of the
+same address share a label. Broadcast and multicast addresses are replaced too.
+Short hex values and IPv6 addresses are left alone.
+
+One mapping is kept in RAM for the current output and discarded afterward.
+Both storage modes assign labels in capture order, after filtering and key-batch
+deduplication. A new call starts again at `A`; changing the filter can change
+the labels. Reports record `anonymous` and `anonymous_mac_count`, without
+exporting the original-address mapping. Python callers use `anonymous=True`.
+Combining this option with `--mode verbose` is rejected.
+
+This masks MAC addresses in packet text only. It leaves input captures/events,
+IP addresses, SSIDs and payload text unchanged. JSON reports and diagnostic
+messages are not anonymized; review those separately before sharing.
 
 ## Storage and cleanup
 
@@ -93,6 +131,24 @@ before purging. Old unmarked caches are recognized by their SQLite header and
 layout on Unix, with UID ownership checks. Unmarked Windows caches are skipped;
 review those manually. RAM-mode workspaces are outside this SQLite purge.
 
+Use `--user-db-prefix NAME` to keep one automation job's caches separate from
+another job running under the same account. The label scopes cleanup, while a
+random suffix still gives every concurrent call its own directory and DB:
+
+```sh
+python3 lf_wifi_decrypt.py --pcap capture.pcapng --events wifi_events.txt --user-db-prefix overnight -o decoded.txt
+python3 lf_wifi_decrypt.py --purge_sqlite --user-db-prefix overnight
+```
+
+The second command only considers caches whose marker has the exact
+`overnight` label. An active job with a different label does not block this
+cleanup; an active SQLite job with the same label does. With no label, purge
+only considers the default, unnamed group. Labels use 1-64 letters, digits,
+underscores or hyphens and start with a letter or digit; they are not paths.
+Python callers use `user_db_prefix="overnight"` with `decrypt_capture` or
+`purge_sqlite_workspaces`. This option works with both storage backends; the
+SQLite purge continues to skip RAM workspaces.
+
 ## Reconnects in one capture
 
 The same station can reconnect many times, and many stations can share one
@@ -136,6 +192,14 @@ arguments or its JSON report.
 
 ## Key sources
 
+MLO supplicant records beginning `MLO link[N]: RSN: received GTK in pairwise
+handshake` include a seven-byte prefix: one key/link-info byte and a six-byte
+packet number. The parser removes that prefix and retains each distinct
+16- or 32-byte GTK, checking the declared length, reserved bit and link ID.
+Legacy GTK records keep their existing two-byte-prefix handling. Recognizing
+keys from an MLO log does not verify MLO packet decryption; that also depends
+on the capture and the installed TShark.
+
 The default `--key-source auto` tries all supplied TK/GTK values, PMKs and an
 optional SSID/password. Use `--key-source tk`, `pmk` or `password` to select one.
 For example:
@@ -150,9 +214,48 @@ A password alone does not decrypt WPA3-SAE; use session keys. Legacy PTK
 extraction is restricted to a confirmed 48-byte CCMP layout. Other PTK layouts
 are skipped with a warning rather than guessed; direct TK events are preferred.
 IGTK/BIGTK are not treated as data-decryption keys. Authentication/cipher support
-ultimately depends on the installed TShark. This tool verifies protected data
-with LLC; it does not verify protected management frames or produce a rewritten
-decrypted pcap.
+ultimately depends on the installed TShark. Text verification uses protected
+data with LLC; protected management-frame verification is outside its scope.
+
+## Save a decrypted capture
+
+Add `--decrypted-pcap OUTPUT` to save a second capture that keeps every original
+packet in order, with original timestamps, interface information and radio/MAC
+headers. Supported decoded data and unicast PMF management frames get plaintext payloads and a cleared
+Protected flag. FCS is recalculated when present. Other packet records are
+copied unchanged. Capture output always retains every input packet, independent
+of the text filters.
+
+```sh
+python3 lf_wifi_decrypt.py --pcap capture.pcapng --events wifi_events.txt --decrypted-pcap decoded.pcapng -o decoded.txt
+```
+
+This needs a TShark build with Lua enabled and uncompressed pcap or pcapng
+input. The output keeps the input file format, including pcap timestamp
+precision and pcapng sections/interfaces. SQLite mode spools the extra export
+pass to disk; memory mode keeps it in RAM. Temporary key profiles and the Lua
+helper are removed with the workspace.
+
+The writer handles complete decrypted CCMP-family data and unicast management
+bodies exposed by TShark. Matching station/session TKs can decrypt unicast PMF
+without captured EAPOL, just as they can decrypt unicast data. Group management
+uses BIP integrity protection rather than payload encryption; IGTK/BIGTK MIC
+verification is not implemented here, and those packets stay unchanged.
+
+Frames with unknown keys, fragments and layouts the writer cannot validate
+stay unchanged. This includes captures where a driver removed crypto headers
+but left the Protected flag set; the script does not guess missing headers.
+The report's `decrypted_capture` section gives total packets, rewritten data
+and management counts, and separate counts still protected. All key batches
+are tried when saving a capture, including batches needed only by management
+frames. `decoded_not_rewritten` identifies text-decodable data frames that were
+not safe to rewrite. Hash options describing the original ciphertext are
+removed from rewritten packet records; packet comments and other options stay.
+
+The output is written atomically. Errors or normal Ctrl-C remove the partial
+file and preserve an earlier completed output. The input capture is left alone.
+The JSON report defaults to the text output name plus `.json`, or the capture
+output name plus `.json` when only a capture filename is supplied.
 
 ## Python callers
 
@@ -182,3 +285,73 @@ Run the standalone tests from the repository root:
 ```sh
 python3 -m unittest discover -s py-scripts/tests -p 'test_lf_wifi_decrypt*.py' -v
 ```
+
+## MLO keys
+
+MLO pairwise decryption needs the TK and both AP/station MLD addresses. A
+link's over-the-air MAC addresses are not substitutes for the MLD addresses.
+The versioned `CTRL-EVENT-WIFI-KEY` INFO events bind these fields together.
+GTK events also carry the link ID, key index and packet number. Repeated
+connections and rekeys retain all distinct candidates, including different
+MLD pairs using the same raw key value.
+
+Older supplicant debug logs are accepted too: MLO GTK metadata is removed,
+and explicitly interface-labelled MLD records can qualify the TK. Unlabelled
+interleaved lines are never assigned to whichever station appeared last.
+Events from the original flat key logger may lack the MLD context; collect
+the new events or supply it explicitly:
+
+```sh
+python3 lf_wifi_decrypt.py --pcap capture.pcapng --tk TK_HEX:AP_MLD_12_HEX:STA_MLD_12_HEX -o decoded.txt
+```
+
+This needs a TShark build accepting `TK:AP_MLD_MAC:STA_MLD_MAC` temporal keys.
+Some older builds reject that format but return exit status zero. The script
+treats their key-table load error as a processing failure. A version number
+alone is not a reliable feature check for development/vendor builds.
+
+## Export a Wireshark profile
+
+Export keys alone, or add these options to a normal capture-decoding command:
+
+```sh
+python3 lf_wifi_decrypt.py --events wifi_events.txt --wireshark-profile profiles
+python3 lf_wifi_decrypt.py --events supplicant.log --wireshark-profile profiles --profile-template LANforgeWiFi.zip
+```
+
+The output directory must be new. Copy its `AutoDecrypt` subdirectory into
+Wireshark's personal `profiles` directory and select that profile before
+opening the capture. For more than 64 keys, numbered profiles contain successive
+batches; each profile covers only its own batch. The decoder itself combines
+results from all batches. MLO-qualified keys require a capable Wireshark build
+as well as a capable TShark build.
+
+The template supplies preferences, colors, display-filter buttons, decode-as
+settings and graphs. History, extcap configuration and executable files are
+excluded. Existing profiles are never overwritten. These exported profiles
+contain session secrets and persist until removed by the caller; temporary
+SQLite cleanup does not remove them. Profile-only export returns 0 when files
+were saved; it does not claim capture decryption was verified.
+
+## Read key material in another tool
+
+The parser can be used without TShark, SQLite, a capture or LANforge services:
+
+```python
+from lf_wifi_decrypt import load_key_material, key_entries
+
+material = load_key_material(["wifi_events.txt"])
+for record in material.records:
+    metadata = record.as_dict()  # Key bytes omitted by default.
+    if record.key_type == "IGTK":
+        # A trusted caller can access record.key for its own implementation.
+        pass
+source, candidates = key_entries(material)
+```
+
+Records retain interface/resource, cipher, key/link IDs, MLD addresses and
+packet-number bytes when present. Legacy records leave unavailable fields
+empty. `as_dict(include_keys=True)` explicitly includes secrets. Packet-number
+bytes are logged snapshots, not a live transmit counter or replay-state service.
+IGTK/BIGTK are exposed as integrity keys but are excluded from TShark's data-key
+table. No frame-construction, injection or Frame Generator dependency is added.
