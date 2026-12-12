@@ -11,6 +11,10 @@
   - [Step-by-step example](#step-by-step-example)
   - [Example script](#example-script)
   - [Ping](#ping)
+  - [QoS](#qos)
+  - [Multicast](#multicast)
+  - [Generic commands](#generic-commands)
+  - [Port reset](#port-reset)
 
 **NOTE:** These examples require the environment variable `LF_SCRIPTS` to exist and point to the LANforge scripts base directory.
 
@@ -46,20 +50,23 @@ relative to the script.
 
 ### Subcommands
 
-| Subcommand        | Purpose                                                                              |
-| ----------------- | ------------------------------------------------------------------------------------ |
-| `create_stations` | Create WiFi stations on a radio and wait for an IP address                           |
-| `get_stations`    | Use existing stations: find or verify them, optionally wait for IP, write their EIDs |
-| `create_cx`       | Create L3 UDP/TCP cross-connects between an upstream port and stations               |
-| `create_ping`     | Create ping (`lfping`) cross-connects, one per station, to a destination IP or port  |
-| `start_cx`        | Start cross-connects                                                                 |
-| `monitor`         | Sample CX, endpoint and station port stats to CSV for a duration                     |
-| `stop_cx`         | Stop cross-connects                                                                  |
-| `del_cx`          | Delete cross-connects and their endpoints                                            |
-| `del_stations`    | Delete stations                                                                      |
-| `stations_up`     | Admin up stations (or any ports); `--wait_ip` waits for an IP address                |
-| `stations_down`   | Admin down stations (or any ports); `--wait` waits until they are down               |
-| `list_cx`         | List existing cross-connects and their state                                         |
+| Subcommand        | Purpose                                                                                 |
+| ----------------- | --------------------------------------------------------------------------------------- |
+| `create_stations` | Create WiFi stations on a radio and wait for an IP address                              |
+| `get_stations`    | Use existing stations: find or verify them, optionally wait for IP, write their EIDs    |
+| `create_cx`       | Create L3 UDP/TCP cross-connects between an upstream port and stations; `--tos` for QoS |
+| `create_generic`  | Create generic cross-connects running any command on each station                       |
+| `create_mcast`    | Create a multicast stream: one transmitter, one receiver per station                    |
+| `create_ping`     | Create ping (`lfping`) cross-connects, one per station, to a destination IP or port     |
+| `start_cx`        | Start cross-connects                                                                    |
+| `monitor`         | Sample CX, endpoint and station port stats to CSV for a duration                        |
+| `stop_cx`         | Stop cross-connects                                                                     |
+| `del_cx`          | Delete cross-connects and their endpoints                                               |
+| `del_stations`    | Delete stations                                                                         |
+| `stations_up`     | Admin up stations (or any ports); `--wait_ip` waits for an IP address                   |
+| `stations_down`   | Admin down stations (or any ports); `--wait` waits until they are down                  |
+| `reset_ports`     | Reset stations (disconnect and re-associate); `--wait_ip` waits for an IP address       |
+| `list_cx`         | List existing cross-connects and their state                                            |
 
 ### Passing names between steps
 
@@ -74,6 +81,9 @@ list from this file".
 | `get_stations`                  | optional `--stations @file`               | station EIDs             |
 | `create_cx`                     | `--stations @file`                        | CX names                 |
 | `create_ping`                   | `--stations @file`                        | CX names                 |
+| `create_generic`                | `--stations @file`                        | CX names                 |
+| `create_mcast`                  | `--stations @file`                        | multicast endpoint names |
+| `reset_ports`                   | `--stations @file`                        | -                        |
 | `start_cx`, `stop_cx`, `del_cx` | `--cx @file`                              | -                        |
 | `stations_up`, `stations_down`  | `--stations @file`                        | -                        |
 | `monitor`                       | `--cx @file`, optional `--stations @file` | CSV files in `--csv_dir` |
@@ -226,4 +236,69 @@ complete test:
 
 # Example: 1 BE200 station pinging the AX1800 upstream port for 30 seconds, then clean up
 ./lf_l3_toolbox_ping_example.sh 192.168.50.103 1.1.eth2 1.1.wiphy3 1 30 yes 2>&1 | tee ping.txt
+```
+
+### QoS
+
+`create_cx --tos` sets the Type of Service on both endpoints of each CX. Use `BK`, `BE`, `VI`,
+`VO`, `Voice`, `Video` (the same names as `test_l3.py`) or a number such as `0xb8`. With several
+values, one CX per station per ToS is created and the ToS is added to the CX name:
+
+```Bash
+$TB create_cx --upstream 1.1.eth2 --stations @stations.txt --rate_down 5M \
+    --tos BK,BE,VI,VO --replace --out_file qos.txt
+# qos.txt:
+#   l3tb-sta0000-BK
+#   l3tb-sta0000-BE
+#   l3tb-sta0000-VI
+#   l3tb-sta0000-VO
+$TB start_cx --cx @qos.txt
+$TB monitor --cx @qos.txt --duration 30 --csv_dir ./out --tag qos
+$TB stop_cx --cx @qos.txt
+```
+
+### Multicast
+
+`create_mcast` creates one multicast transmitter on the upstream port and one receiver per
+station, joined to `--group` (default `224.9.9.9`) on `--dest_port` (default `9999`).
+LANforge multicast uses endpoints rather than cross-connects; they are named
+`<prefix>tx-<upstream port>` and `<prefix>rx-<station>`, and `start_cx`, `monitor`, `stop_cx`
+and `del_cx` accept these names. `monitor` writes them to `<tag>_endp.csv` and logs the average
+rx / tx rate of each.
+
+```Bash
+$TB create_mcast --upstream 1.1.eth2 --stations @stations.txt --rate 5M --replace --out_file mcast.txt
+# mcast.txt:
+#   mcast-tx-eth2
+#   mcast-rx-sta0000
+$TB start_cx --cx @mcast.txt
+$TB monitor --cx @mcast.txt --duration 30 --csv_dir ./out --tag mcast
+$TB stop_cx --cx @mcast.txt
+$TB del_cx --cx @mcast.txt
+```
+
+`--tos` (one value), `--pkt_size`, `--ttl` and `--mcast_prefix` are also available.
+
+### Generic commands
+
+`create_generic` runs any command on each station as a LANforge generic endpoint, the same
+way `create_ping` runs `lfping`. In `--cmd`, `{port}` is replaced by the station's port name
+(`sta0000`), `{eid}` by its EID (`1.1.sta0000`) and `{ip}` by its IP address. `monitor` writes
+generic results to `<tag>_ping.csv`.
+
+```Bash
+$TB create_generic --stations @stations.txt --gen_prefix iperf- \
+    --cmd 'iperf3 -c 192.168.50.217 -B {ip} -t 30' --replace --out_file gen.txt
+$TB start_cx --cx @gen.txt
+$TB monitor --cx @gen.txt --duration 30 --csv_dir ./out --tag gen
+$TB stop_cx --cx @gen.txt
+```
+
+### Port reset
+
+`reset_ports` resets stations (or any ports) with LANforge `reset_port`: a station disconnects
+and re-associates. `--wait_ip` waits until each has an IP address again.
+
+```Bash
+$TB reset_ports --stations @stations.txt --wait_ip
 ```

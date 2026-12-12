@@ -13,8 +13,13 @@ PURPOSE:    Modular Layer-3 "toolbox" built on the generated LANforge API
                                   bring them up and wait for IP, write their EIDs
                 create_cx         create L3 (UDP/TCP) cross-connects between an
                                   upstream port and stations (new or existing)
+                                  (--tos for QoS, one CX per ToS if several)
                 create_ping       create ping (lfping) cross-connects, one per
                                   station, pinging a destination IP or port
+                create_generic    create generic cross-connects running any
+                                  command on each station
+                create_mcast      create a multicast stream: one transmitter,
+                                  one receiver per station
                 start_cx          start cross-connects
                 monitor           sample CX / endpoint / port stats to CSV
                 stop_cx           stop cross-connects
@@ -23,6 +28,7 @@ PURPOSE:    Modular Layer-3 "toolbox" built on the generated LANforge API
                 stations_up       admin-up stations (or any ports), optionally wait for IP
                 stations_down     admin-down stations (or any ports), optionally wait until down
                                   (ports_up / ports_down are aliases)
+                reset_ports       reset stations (re-associate), optionally wait for IP
                 list_cx           list existing CXs and their state
 
             Each call performs exactly one step and exits.  Because each step
@@ -142,6 +148,22 @@ BANDWIDTH = {
     "320": ["ht160_enable", "be320_enable"],
 }
 _BW_MASK_FLAGS = ["ht40_disable", "disable_ht80", "ht160_enable", "be320_enable"]
+
+# QoS: ToS names accepted by --tos, as used by test_l3.py / realm.set_endp_tos
+TOS_NAMES = {"BK": "32", "BE": "100", "VI": "128", "VO": "192", "VOICE": "184", "VIDEO": "136"}
+
+
+def tos_value(tos) -> str:
+    """BK/BE/VI/VO/Voice/Video -> LANforge ToS value; numbers (decimal or 0x hex) pass through."""
+    t = str(tos).strip()
+    if t.upper() in TOS_NAMES:
+        return TOS_NAMES[t.upper()]
+    try:
+        int(t, 0)
+    except ValueError:
+        raise ToolboxError(f"unknown ToS '{tos}': use {', '.join(TOS_NAMES)} or a number such as 0xb8")
+    return t
+
 
 # Generic (ping) endpoint columns sampled by monitor() (URL-encoded)
 GEN_FIELDS = ["name", "status", "tx+pkts", "rx+pkts", "dropped", "delay", "jitter",
@@ -336,6 +358,21 @@ class L3Toolbox:
                 if time.time() >= deadline:
                     raise ToolboxError(f"still up after {timeout_sec}s: {still_up}")
                 time.sleep(1)
+        return eids
+
+    def reset_ports(self, eids: list, wait_ip: bool = False, timeout_sec: int = 120) -> list:
+        """Reset ports/stations (LANforge reset_port: the station disconnects and
+        re-associates).  With wait_ip, wait for every one to have an IP again."""
+        eids = self._existing(eids)
+        for e in eids:
+            s, r, p = parse_eid(e)
+            logger.info(f"resetting port {e}")
+            self._post(self.command.post_reset_port, f"reset_port {e}", shelf=s, resource=r, port=p)
+        if wait_ip:
+            time.sleep(2)  # let the reset take the port down before polling
+            ips = self.wait_for_ip(eids, timeout_sec=timeout_sec)
+            if len(ips) != len(eids):
+                raise ToolboxError(f"only {len(ips)}/{len(eids)} ports have an IP after reset")
         return eids
 
     def _existing(self, eids: list) -> list:
@@ -536,8 +573,12 @@ class L3Toolbox:
     def create_cx(self, upstream: str, stations: list, traffic_type: str = "lf_udp",
                   rate_down=1_000_000, rate_up=0, pkt_size: int = -1,
                   prefix: str = "l3tb-", cx_names: list = None, report_timer_ms: int = 1000,
-                  replace: bool = False) -> list:
+                  replace: bool = False, tos: list = None) -> list:
         """Create one L3 CX per station.  Side A = upstream, side B = station.
+
+        tos (QoS): ToS for both endpoints, e.g. ["VO"].  With several values, e.g.
+        ["BK", "BE", "VI", "VO"], one CX per station per ToS is created, named
+        <cx>-<tos>.
 
         rate_down is what the upstream sends to the station (A tx), rate_up what
         the station sends (B tx), in bps.  If a CX of the same name exists it is an
@@ -552,14 +593,20 @@ class L3Toolbox:
         if missing:
             raise ToolboxError(f"port(s) not found: {missing}")
         names = self._cx_names(stations, prefix, cx_names)
-        self._check_existing_cx(names, replace)
+        tos = [t for t in (tos or []) if str(t).strip()]
+        for t in tos:
+            tos_value(t)  # validate before creating anything
+        if len(tos) > 1:
+            jobs = [(sta, f"{names[i]}-{t}", t) for i, sta in enumerate(stations) for t in tos]
+        else:
+            jobs = [(sta, names[i], tos[0] if tos else None) for i, sta in enumerate(stations)]
+        self._check_existing_cx([j[1] for j in jobs], replace)
         created = []
-        for i, sta in enumerate(stations):
+        for sta, cx, t in jobs:
             ss, sr, sp = parse_eid(sta)
-            cx = names[i]
             a, b = f"{cx}-A", f"{cx}-B"
             logger.info(f"creating CX {cx}: {us}.{ur}.{up} -> {sta}  {traffic_type} "
-                        f"down={rate_down}bps up={rate_up}bps")
+                        f"down={rate_down}bps up={rate_up}bps{'  tos=' + str(t) if t else ''}")
             for endp, (s, r, p), rate in ((a, (us, ur, up), rate_down), (b, (ss, sr, sp), rate_up)):
                 self._post(self.command.post_add_endp, f"add_endp {endp}",
                            alias=endp, shelf=s, resource=r, port=p,
@@ -568,6 +615,9 @@ class L3Toolbox:
                            min_pkt=str(pkt_size), max_pkt="0")
                 self.command.post_set_endp_report_timer(endp_name=endp, milliseconds=str(report_timer_ms),
                                                         suppress_related_commands=True)
+                if t:
+                    self._post(self.command.post_set_endp_tos, f"set_endp_tos {endp}",
+                               name=endp, tos=tos_value(t))
             self._post(self.command.post_add_cx, f"add_cx {cx}",
                        alias=cx, test_mgr=TEST_MGR, tx_endp=a, rx_endp=b)
             self.command.post_set_cx_report_timer(test_mgr=TEST_MGR, cx_name=cx,
@@ -614,22 +664,39 @@ class L3Toolbox:
         which deletes it (and its endpoint) first.  Returns the CX names;
         start/stop/monitor/del_cx work on them.
         """
+        dest_ip = self.resolve_dest(dest)
+        return self.create_generic(stations, f"lfping -I {{port}} -i {interval:g} {dest_ip}",
+                                   prefix=prefix, cx_names=cx_names, report_timer_ms=report_timer_ms,
+                                   replace=replace, kind="ping")
+
+    def create_generic(self, stations: list, command: str, prefix: str = "gen-", cx_names: list = None,
+                       report_timer_ms: int = 1000, replace: bool = False, kind: str = "generic") -> list:
+        """Create one generic cross-connect per station, running `command` on it.
+
+        In `command`, {port} is replaced by the station's port name (e.g. sta0000),
+        {eid} by its EID (1.1.sta0000) and {ip} by its current IP.  CXs are named
+        <prefix><station>, endpoints <cx>-A.  If a CX of the same name exists it is an
+        error, unless replace=True, which deletes it (and its endpoint) first.
+        Returns the CX names; start/stop/monitor/del_cx work on them.
+        """
         stations = [to_eid(s) for s in stations]
-        found = self.query_ports(stations, ["alias", "phantom"])
+        found = self.query_ports(stations, ["alias", "ip", "phantom"])
         missing = [e for e in stations if e not in found]
         if missing:
             seen = sorted({parse_eid(e)[2] for e in self.list_ports(*parse_eid(missing[0])[:2], ["alias"])})
             raise ToolboxError(f"station(s) not found: {missing}; ports on that resource: {seen}")
         names = self._cx_names(stations, prefix, cx_names)
         self._check_existing_ping(names, replace)
-        dest_ip = self.resolve_dest(dest)
         created = []
         for i, sta in enumerate(stations):
             s, r, port = parse_eid(sta)
             cx = names[i]
             endp = f"{cx}-A"
-            cmd = f"lfping -I {port} -i {interval:g} {dest_ip}"
-            logger.info(f"creating ping CX {cx}: {sta} -> {dest_ip}  ({cmd})")
+            try:
+                cmd = command.format(port=port, eid=sta, ip=found[sta].get("ip", ""))
+            except (KeyError, IndexError) as e:
+                raise ToolboxError(f"bad placeholder {e} in command; use {{port}}, {{eid}} or {{ip}}")
+            logger.info(f"creating {kind} CX {cx} on {sta}: {cmd}")
             self._post(self.command.post_add_gen_endp, f"add_gen_endp {endp}",
                        alias=endp, shelf=s, resource=r, port=port, p_type="gen_generic")
             self.command.post_set_endp_flag(name=endp, flag="ClearPortOnStart", val="1",
@@ -651,7 +718,73 @@ class L3Toolbox:
             if not missing:
                 return created
             time.sleep(1)
-        raise ToolboxError(f"ping CX endpoints not created: {[f'{c}-A' for c in missing]}")
+        raise ToolboxError(f"{kind} CX endpoints not created: {[f'{c}-A' for c in missing]}")
+
+    # ----- multicast ---------------------------------------------------------
+    def l3_endps(self, fields: list = None) -> dict:
+        """Return {endpoint name: {column: value}} for every L3 endpoint (incl. multicast)."""
+        return _rows_by_key(self.query.get_endp(eid_list=["/all"], requested_col_names=fields,
+                                                errors_warnings=[]))
+
+    def create_mcast(self, upstream: str, stations: list, group: str = "224.9.9.9", dest_port: int = 9999,
+                     rate=1_000_000, pkt_size: int = 1472, ttl: int = 32, tos: str = None,
+                     prefix: str = "mcast-", report_timer_ms: int = 1000, replace: bool = False) -> list:
+        """Create a multicast stream: one transmitter on `upstream` sending to
+        group:dest_port at `rate` bps, and one receiver per station joined to the group.
+
+        LANforge multicast uses standalone mc_udp endpoints rather than a CX.  They
+        are named <prefix>tx-<upstream port> and <prefix>rx-<station>; the returned
+        list (transmitter first) works with start_cx / stop_cx / monitor / del_cx.
+        """
+        rate = parse_rate(rate)
+        us, ur, up = parse_eid(upstream)
+        stations = [to_eid(s) for s in stations]
+        found = self.query_ports(stations + [to_eid(upstream)], ["alias", "phantom"])
+        missing = [e for e in stations + [to_eid(upstream)] if e not in found]
+        if missing:
+            raise ToolboxError(f"port(s) not found: {missing}")
+        tos_v = tos_value(tos) if tos else None
+        tx = f"{prefix}tx-{up}"
+        plan = [(tx, us, ur, up, rate, "-1", "No")]
+        plan += [(f"{prefix}rx-{parse_eid(s)[2]}", *parse_eid(s), 0, str(dest_port), "Yes") for s in stations]
+        names = [p[0] for p in plan]
+
+        existing = [n for n in names if n in self.l3_endps(["name"])]
+        if existing:
+            if not replace:
+                raise ToolboxError(f"multicast endpoint(s) already exist: {existing}. Delete them with "
+                                   f"del_cx, use --replace, or choose another --mcast_prefix")
+            logger.info(f"replacing existing multicast endpoint(s): {existing}")
+            self.del_cx(existing)
+            deadline = time.time() + 15
+            while any(n in self.l3_endps(["name"]) for n in existing):
+                if time.time() > deadline:
+                    raise ToolboxError(f"could not delete existing multicast endpoint(s): {existing}")
+                time.sleep(1)
+
+        logger.info(f"creating multicast {group}:{dest_port} from {us}.{ur}.{up} at {rate}bps "
+                    f"to {len(stations)} receiver(s){'  tos=' + str(tos) if tos else ''}")
+        for name, s, r, p, ep_rate, ip_port, rcv in plan:
+            self._post(self.command.post_add_endp, f"add_endp {name}",
+                       alias=name, shelf=s, resource=r, port=p, p_type="mc_udp", ip_port=ip_port,
+                       is_rate_bursty="NO", min_rate=str(ep_rate), max_rate=str(ep_rate),
+                       min_pkt=str(pkt_size), max_pkt="0", ttl=str(ttl))
+            self._post(self.command.post_set_mc_endp, f"set_mc_endp {name}",
+                       name=name, ttl=str(ttl), mcast_group=group, mcast_dest_port=str(dest_port),
+                       rcv_mcast=rcv)
+            self.command.post_set_endp_report_timer(endp_name=name, milliseconds=str(report_timer_ms),
+                                                    suppress_related_commands=True)
+            if tos_v:
+                self._post(self.command.post_set_endp_tos, f"set_endp_tos {name}", name=name, tos=tos_v)
+
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            have = self.l3_endps(["name"])
+            missing = [n for n in names if n not in have]
+            if not missing:
+                return names
+            time.sleep(1)
+        raise ToolboxError(f"multicast endpoints not created: {missing}")
 
     def generic_endps(self, fields: list = None) -> dict:
         """Return {endpoint name: {column: value}} for every generic (ping) endpoint.
@@ -711,10 +844,25 @@ class L3Toolbox:
             time.sleep(1)
         raise ToolboxError(f"could not delete existing CX(s): {existing}")
 
+    def _standalone_endps(self, names: list) -> set:
+        """Names that are standalone L3 endpoints (multicast) rather than CXs."""
+        if not names or any(n.lower() == "all" for n in names):
+            return set()
+        cxs = self.list_cx()
+        candidates = [n for n in names if n not in cxs]
+        if not candidates:
+            return set()
+        endps = self.l3_endps(["name"])
+        return {n for n in candidates if n in endps}
+
     def _set_cx_state(self, names: list, state: str):
+        endps = self._standalone_endps(names)
         for cx in names:
             if cx.lower() == "all":
                 self.command.post_set_cx_state(test_mgr="all", cx_name="all", cx_state=state)
+            elif cx in endps:
+                fn = self.command.post_start_endp if state == "RUNNING" else self.command.post_stop_endp
+                fn(endp_name=cx, suppress_related_commands=True)
             else:
                 self.command.post_set_cx_state(test_mgr=TEST_MGR, cx_name=cx, cx_state=state,
                                                suppress_related_commands=True)
@@ -730,7 +878,14 @@ class L3Toolbox:
     def del_cx(self, names: list):
         existing = self.list_cx()
         gen = self.generic_endps(["name"])
-        for cx in self.resolve_cx(names):
+        names = self.resolve_cx(names)
+        standalone = self._standalone_endps(names)
+        for cx in names:
+            if cx in standalone:
+                logger.info(f"deleting endpoint {cx}")
+                self.command.post_stop_endp(endp_name=cx, suppress_related_commands=True)
+                self.command.post_rm_endp(endp_name=cx, suppress_related_commands=True)
+                continue
             if cx in existing:
                 endps = [e for e in (existing[cx].get("endpoints") or []) if e] or [f"{cx}-A", f"{cx}-B"]
             elif f"{cx}-A" in gen:
@@ -761,18 +916,21 @@ class L3Toolbox:
         stations = [to_eid(s) for s in (stations or [])]
         existing = self.list_cx()
         gen = self.generic_endps(["name"])
-        missing = [c for c in cx_names if c not in existing and f"{c}-A" not in gen]
+        standalone = self._standalone_endps(cx_names)
+        missing = [c for c in cx_names if c not in existing and f"{c}-A" not in gen and c not in standalone]
         if missing:
-            raise ToolboxError(f"CX not found: {missing}")
+            raise ToolboxError(f"CX/endpoint not found: {missing}")
         endp_names = set()
         for c in cx_names:
-            if c in existing:
+            if c in standalone:
+                endp_names.add(c)  # multicast endpoint
+            elif c in existing:
                 endp_names.update([e for e in (existing[c].get("endpoints") or []) if e]
                                   or [f"{c}-A", f"{c}-B"])
             else:
                 endp_names.add(f"{c}-A")  # ping CX
         if clear_counters:
-            self.clear_cx_counters(cx_names)
+            self.clear_cx_counters([c for c in cx_names if c not in standalone])
 
         cx_rows, endp_rows, ping_rows, port_rows = [], [], [], []
         logger.info(f"monitoring {len(cx_names)} CX(s) for {duration}s every {interval}s")
@@ -781,6 +939,9 @@ class L3Toolbox:
             now = time.time()
             ts = datetime.now().isoformat(timespec="seconds")
             elapsed = round(now - start, 1)
+            # Ask LANforge to push fresh L3 stats first; without this /cx and /endp can stay
+            # stale for the whole run (same as l3_cxprofile.refresh_cx / multicast_profile.refresh_mc)
+            self._refresh_l3(cx_names, endp_names, standalone)
             for name, d in self.list_cx().items():
                 if name in cx_names:
                     row = {"timestamp": ts, "elapsed_s": elapsed, "name": name}
@@ -818,8 +979,19 @@ class L3Toolbox:
             if rows:
                 _write_csv(paths[key], rows)
         self._summary(cx_rows, cx_names)
+        self._endp_summary(endp_rows, standalone)
         self._ping_summary(ping_rows)
         return paths
+
+    def _refresh_l3(self, cx_names: list, endp_names: set, standalone: set):
+        """Request fresh stats for L3 CXs and endpoints (incl. multicast) before reading them."""
+        cxs = self.list_cx()
+        for cx in cx_names:
+            if cx in cxs:
+                self.command.post_show_cxe(test_mgr="ALL", cross_connect=cx, suppress_related_commands=True)
+        for e in sorted(endp_names):
+            if e in standalone or any(e in (cxs.get(c, {}).get("endpoints") or []) for c in cx_names):
+                self.command.post_nc_show_endpoints(endpoint=e, suppress_related_commands=True)
 
     @staticmethod
     def _summary(cx_rows: list, cx_names: list):
@@ -831,6 +1003,15 @@ class L3Toolbox:
             logger.info(f"{cx}: avg rx A={_avg(rows, 'bps rx a') / 1e6:.2f} Mbps  "
                         f"avg rx B={_avg(rows, 'bps rx b') / 1e6:.2f} Mbps  "
                         f"last state={rows[-1].get('state')}")
+
+    @staticmethod
+    def _endp_summary(endp_rows: list, names: set):
+        """Log average rx / tx rate for standalone (multicast) endpoints."""
+        for name in sorted(names):
+            rows = [r for r in endp_rows if r["name"] == name]
+            if rows:
+                logger.info(f"{name}: avg rx={_avg(rows, 'rx rate') / 1e6:.2f} Mbps  "
+                            f"avg tx={_avg(rows, 'tx rate') / 1e6:.2f} Mbps")
 
     @staticmethod
     def _ping_summary(ping_rows: list):
@@ -967,6 +1148,10 @@ def _add_cx_args(p):
     p.add_argument("--cx_names", default=None,
                    help="Override CX names: one name (single station), one name per station "
                         "(a,b,c or @file), or a single prefix for several stations.")
+    p.add_argument("--tos", default=None,
+                   help="QoS: ToS for both endpoints: BK, BE, VI, VO, Voice, Video or a number "
+                        "(e.g. 0xb8). Several values (e.g. BK,BE,VI,VO) create one CX per station "
+                        "per ToS, named <cx>-<tos>. Default: none.")
 
 
 def _add_monitor_args(p):
@@ -1023,7 +1208,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Print LANforge API request/response debug output.")
     parser.add_argument("--help_summary", action="store_true",
                         help="Print a one-line summary of what this script does and exit.")
-    sub = parser.add_subparsers(dest="cmd", required=True, metavar="command")
+    sub = parser.add_subparsers(dest="subcommand", required=True, metavar="command")
 
     p = _sub(sub, "create_stations", "create stations and wait for IP",
              "Create WiFi stations on a radio, enable DHCP, admin them up and wait for an IP.\n"
@@ -1108,13 +1293,74 @@ def build_parser() -> argparse.ArgumentParser:
                         "directory). Later steps read it with --cx @<file>. Nothing is saved without "
                         "this option.")
 
+    p = _sub(sub, "create_generic", "create generic CXs running a command on each station",
+             "Create one generic cross-connect per station, running --cmd on the station.\n"
+             "In --cmd, {port} becomes the station port (sta0000), {eid} its EID (1.1.sta0000)\n"
+             "and {ip} its IP.  Use start_cx / monitor / stop_cx / del_cx on the CX names;\n"
+             "monitor writes the results to <tag>_ping.csv (all generic CXs share that file).",
+             ["create_generic --stations @stations.txt --cmd 'lfping -I {port} -i 0.5 192.168.50.1' "
+              "--out_file gen.txt",
+              "create_generic --stations @stations.txt --cmd 'iperf3 -c 192.168.50.217 -B {ip} -t 30' "
+              "--gen_prefix iperf-"])
+    p.add_argument("--stations", required=True,
+                   help="Stations to run the command on, one generic CX each. " + _LIST)
+    p.add_argument("--cmd", required=True,
+                   help="Command to run on each station; quote it. Placeholders: {port}, {eid}, {ip}.")
+    p.add_argument("--gen_prefix", default="gen-",
+                   help="CX name prefix; CXs are named <prefix><station>, e.g. gen-sta0000. Default: gen-.")
+    p.add_argument("--cx_names", default=None,
+                   help="Override CX names: one name (single station), one name per station "
+                        "(a,b,c or @file), or a single prefix for several stations.")
+    p.add_argument("--replace", action="store_true",
+                   help="If CXs with the same names exist, delete them (and their endpoints) and "
+                        "recreate them. Without this, existing CXs are an error.")
+    p.add_argument("--out_file",
+                   help="File to save the CX names in (e.g. gen.txt). Plain text, one name per line, "
+                        "written to the given path (relative to the current directory). Later steps "
+                        "read it with --cx @<file>. Nothing is saved without this option.")
+
+    p = _sub(sub, "create_mcast", "create a multicast stream from upstream to stations",
+             "Create a multicast stream: one transmitter on --upstream sending to --group:--dest_port,\n"
+             "and one receiver per station joined to the group.  LANforge multicast uses endpoints,\n"
+             "not CXs; they are named <prefix>tx-<upstream port> and <prefix>rx-<station>.\n"
+             "start_cx / monitor / stop_cx / del_cx accept these endpoint names; monitor writes them\n"
+             "to <tag>_endp.csv.",
+             ["create_mcast --upstream 1.1.eth2 --stations @stations.txt --rate 5M --out_file mcast.txt",
+              "create_mcast --upstream 1.1.eth2 --stations @stations.txt --group 224.1.1.2 --tos VI"])
+    p.add_argument("--upstream", required=True,
+                   help="Port that transmits the multicast stream, e.g. 1.1.eth2.")
+    p.add_argument("--stations", required=True,
+                   help="Stations that receive (join) the multicast group. " + _LIST)
+    p.add_argument("--group", default="224.9.9.9",
+                   help="Multicast group IP address. Default: 224.9.9.9.")
+    p.add_argument("--dest_port", type=int, default=9999,
+                   help="Multicast destination UDP port. Default: 9999.")
+    p.add_argument("--rate", default="1M",
+                   help="Transmit rate in bps; K/M/G suffixes allowed, e.g. 5M. Default: 1M.")
+    p.add_argument("--pkt_size", type=int, default=1472,
+                   help="Packet size in bytes. Default: 1472.")
+    p.add_argument("--ttl", type=int, default=32,
+                   help="Multicast TTL. Default: 32.")
+    p.add_argument("--tos", default=None,
+                   help="QoS: ToS for the endpoints: BK, BE, VI, VO, Voice, Video or a number. Default: none.")
+    p.add_argument("--mcast_prefix", default="mcast-",
+                   help="Endpoint name prefix: <prefix>tx-<port>, <prefix>rx-<station>. Default: mcast-.")
+    p.add_argument("--replace", action="store_true",
+                   help="If endpoints with the same names exist, delete and recreate them. "
+                        "Without this, existing endpoints are an error.")
+    p.add_argument("--out_file",
+                   help="File to save the endpoint names in (e.g. mcast.txt). Plain text, one name per "
+                        "line, transmitter first, written to the given path (relative to the current "
+                        "directory). Later steps read it with --cx @<file>. Nothing is saved without "
+                        "this option.")
+
     for name, verb, desc in (("start_cx", "start", "Start (run) cross-connects."),
                              ("stop_cx", "stop", "Stop cross-connects; they can be started again."),
                              ("del_cx", "delete", "Delete cross-connects and their A/B endpoints.")):
         p = _sub(sub, name, f"{verb} CXs", desc, [f"{name} --cx @cxs.txt", f"{name} --cx l3tb-sta0000"])
         p.add_argument("--cx", required=True,
-                       help=f"Cross-connects to {verb}: names a,b,c, @file, or 'all' for every CX "
-                            "on the system.")
+                       help=f"Cross-connects to {verb} (L3, ping, generic, or multicast endpoint "
+                            "names): a,b,c, @file, or 'all' for every L3 CX on the system.")
 
     p = _sub(sub, "monitor", "collect CX/endpoint/port stats to CSV",
              "Sample CX, endpoint and (with --stations) station port stats every --interval seconds\n"
@@ -1157,6 +1403,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, default=30,
                    help="Seconds to wait with --wait. Default: 30.")
 
+    p = _sub(sub, "reset_ports", "reset stations (or ports), optionally wait for IP",
+             "Reset stations (or any ports) with LANforge reset_port: a station disconnects and\n"
+             "re-associates.  Use --wait_ip to wait until each has an IP again.",
+             ["reset_ports --stations @stations.txt --wait_ip",
+              "reset_ports --stations 1.1.sta0000"])
+    p.add_argument("--stations", "--ports", dest="stations", required=True,
+                   help="Stations or ports to reset; all must exist. " + _LIST)
+    p.add_argument("--wait_ip", action="store_true",
+                   help="Wait until every station has an IP again; fail if one does not within --timeout.")
+    p.add_argument("--timeout", type=int, default=120,
+                   help="Seconds to wait with --wait_ip. Default: 120.")
+
     _sub(sub, "list_cx", "list existing CXs and their state",
          "List every cross-connect on the system with its state and type.", ["list_cx"])
 
@@ -1173,7 +1431,7 @@ def main(argv=None) -> int:
                         format="%(asctime)s %(levelname)-7s %(message)s")
     try:
         tb = L3Toolbox(mgr=args.mgr, mgr_port=args.mgr_port, debug=args.debug)
-        c = args.cmd
+        c = args.subcommand
         if c == "create_stations":
             eids = tb.create_stations(args.radio, args.num_stations, args.ssid, args.passwd,
                                       args.security, args.sta_prefix, args.start_id, args.mode,
@@ -1191,7 +1449,8 @@ def main(argv=None) -> int:
         elif c == "create_cx":
             cxs = tb.create_cx(args.upstream, read_list(args.stations), args.traffic_type,
                                args.rate_down, args.rate_up, args.pkt_size, args.cx_prefix,
-                               read_list(args.cx_names) or None, replace=args.replace)
+                               read_list(args.cx_names) or None, replace=args.replace,
+                               tos=read_list(args.tos))
             print("\n".join(cxs))
             if args.out_file:
                 write_list(args.out_file, cxs)
@@ -1202,6 +1461,21 @@ def main(argv=None) -> int:
             print("\n".join(cxs))
             if args.out_file:
                 write_list(args.out_file, cxs)
+        elif c == "create_generic":
+            cxs = tb.create_generic(read_list(args.stations), args.cmd, args.gen_prefix,
+                                    read_list(args.cx_names) or None, replace=args.replace)
+            print("\n".join(cxs))
+            if args.out_file:
+                write_list(args.out_file, cxs)
+        elif c == "create_mcast":
+            names = tb.create_mcast(args.upstream, read_list(args.stations), args.group, args.dest_port,
+                                    args.rate, args.pkt_size, args.ttl, args.tos, args.mcast_prefix,
+                                    replace=args.replace)
+            print("\n".join(names))
+            if args.out_file:
+                write_list(args.out_file, names)
+        elif c == "reset_ports":
+            tb.reset_ports(read_list(args.stations), args.wait_ip, args.timeout)
         elif c == "start_cx":
             tb.start_cx(read_list(args.cx))
         elif c == "stop_cx":
@@ -1222,6 +1496,8 @@ def main(argv=None) -> int:
         elif c == "list_cx":
             for name, d in tb.list_cx().items():
                 print(f"{name:30} {d.get('state', ''):10} {d.get('type', '')}")
+        else:
+            raise ToolboxError(f"unknown command: {c}")
     except ToolboxError as e:
         logger.error(str(e))
         return 1
