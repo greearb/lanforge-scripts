@@ -23,6 +23,7 @@ NOTES:      Requires Python 3.8+ and TShark with the "tk" key type.
             Text time is epoch seconds. Brief output includes radio metadata
             and Action fields; --remove_beamforming hides HE/EHT/VHT reports.
             --anonymous replaces MAC addresses with stable labels in brief text.
+            --anonymous-ssid also masks displayed SSIDs; either option can be used alone.
 
             Python callers can import decrypt_capture without running the CLI.
 """
@@ -985,7 +986,7 @@ def command_text(command, secrets):
 
 def render_batch(tshark, pcap, env, timeout, store, batch, mode,
                  display_filter, decrypted_only, secrets, *, remove_beamforming=False,
-                 progress=None):
+                 progress=None, anonymous_ssid=False):
     """Store each frame's text from its first successful decoding batch.
 
     Other frames come from batch zero. Rendering follows verification, so an
@@ -1006,11 +1007,54 @@ def render_batch(tshark, pcap, env, timeout, store, batch, mode,
     with packet_buffer(store) as output:
         run_checked(command, env, timeout, secrets, output)
         output.seek(0)
-        with store.transaction():
-            for number, body in packet_text(output, mode):
-                # The earliest successful batch owns a decrypted frame.
-                # Other frames are emitted from batch zero exactly once.
-                store.add_output(number, body, batch)
+        # SSID display strings can contain unescaped quotes. Read their actual
+        # bytes from the same key pass instead of guessing text boundaries.
+        context = packet_buffer(store) if anonymous_ssid else nullcontext(None)
+        with context as ssid_output:
+            records, pending = iter(()), None
+            if anonymous_ssid:
+                selection = f"({selection}) && wlan.ssid" if selection else "wlan.ssid"
+                ssid_command = base_command(tshark, pcap, True) + [
+                    "-Y", selection, "-T", "fields", "-E", "occurrence=a",
+                    "-E", "aggregator=,", "-e", "frame.number", "-e", "wlan.ssid"]
+                if progress is not None:
+                    progress({"stage": "command", "command": command_text(ssid_command, secrets)})
+                run_checked(ssid_command, env, timeout, secrets, ssid_output)
+                ssid_output.seek(0)
+                records = ssid_records(ssid_output)
+                pending = next(records, None)
+            with store.transaction():
+                for number, body in packet_text(output, mode):
+                    if anonymous_ssid:
+                        while pending is not None and pending[0] < number:
+                            pending = next(records, None)
+                        ssids = pending[1] if pending is not None and pending[0] == number else []
+                        body = json.dumps([body, ssids], ensure_ascii=False)
+                    # The earliest successful batch owns a decrypted frame.
+                    # Other frames are emitted from batch zero exactly once.
+                    store.add_output(number, body, batch)
+                if anonymous_ssid:
+                    # Validate any trailing metadata as well as emitted frames.
+                    for _ in records:
+                        pass
+
+
+def ssid_records(stream):
+    """Read ordered frame/SSID byte records without keeping a capture in RAM."""
+    previous = 0
+    for line in stream:
+        parts = line.rstrip("\r\n").split("\t")
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= previous:
+            raise RuntimeError("Invalid SSID metadata from TShark.")
+        previous = int(parts[0])
+        values = []
+        for value in parts[1].split(","):
+            if value in ("", "<MISSING>"):
+                continue
+            if not re.fullmatch(r"(?:[0-9a-fA-F]{2})+", value):
+                raise RuntimeError("Invalid SSID bytes from TShark.")
+            values.append(value.lower())
+        yield previous, list(dict.fromkeys(values))
 
 
 def collect_plaintext(tshark, pcap, root, env, timeout, store, batch, secrets):
@@ -1270,6 +1314,15 @@ def write_capture(pcap, path, store, digest):
     return stats
 
 
+def alphabetic_label(index):
+    """Name an output identity A through Z, then AA, AB, and so on."""
+    number, name = index + 1, ""
+    while number:
+        number, remainder = divmod(number - 1, 26)
+        name = chr(ord("A") + remainder) + name
+    return name
+
+
 class MacAnonymizer:
     """Keep one in-memory MAC-to-label map for a single text output.
 
@@ -1285,18 +1338,64 @@ class MacAnonymizer:
         def label(match):
             address = match.group().replace(":", "").replace("-", "").lower()
             if address not in self.labels:
-                # Continue after Z with AA, AB, ... for captures with many peers.
-                number, name = len(self.labels) + 1, ""
-                while number:
-                    number, remainder = divmod(number - 1, 26)
-                    name = chr(ord("A") + remainder) + name
-                self.labels[address] = name
+                self.labels[address] = alphabetic_label(len(self.labels))
             return self.labels[address]
 
         return MAC_ADDRESS.sub(label, text)
 
 
-def write_text(store, path, stream, anonymous=False):
+class SsidAnonymizer:
+    """Mask complete displayed SSIDs using byte identities from TShark.
+
+    A quoted SSID can contain literal quotes and even another 'SSID=' string.
+    Match the full known value, longest first, rather than a quoted-text regex.
+    Labels are assigned only as final, filtered records are written.
+    """
+
+    marker = re.compile(r"(?<!\w)SSID=")
+
+    def __init__(self):
+        self.labels = {}
+
+    def replace(self, text, ssids):
+        candidates = {}
+        for value in ssids:
+            raw = bytes.fromhex(value)
+            for form in (value.lower(), value.upper()):
+                candidates["SSID=" + form] = value
+            try:
+                # Plain brief columns retain literal quotes and backslashes;
+                # -T fields applies an additional escaping layer to its text.
+                display = raw.decode("utf-8")
+                candidates['SSID="' + display + '"'] = value
+            except UnicodeDecodeError:
+                pass
+        candidates = sorted(candidates.items(), key=lambda item: len(item[0]), reverse=True)
+        output, offset = [], 0
+        while match := self.marker.search(text, offset):
+            output.append(text[offset:match.start()])
+            wildcard = "SSID=Wildcard (Broadcast)"
+            end = match.start() + len(wildcard)
+            if text.startswith(wildcard, match.start()) and (end == len(text) or text[end] in " \t\r\n,["):
+                output.append(wildcard)
+                offset = end
+                continue
+            for token, value in candidates:
+                end = match.start() + len(token)
+                if text.startswith(token, match.start()) and (end == len(text) or text[end] in " \t\r\n,["):
+                    if value not in self.labels:
+                        self.labels[value] = "SSID_" + alphabetic_label(len(self.labels))
+                    output.append('SSID="' + self.labels[value] + '"')
+                    offset = end
+                    break
+            else:
+                # Never leave part of a customer name in a supposedly masked file.
+                raise RuntimeError("Cannot match a displayed SSID to TShark's SSID bytes.")
+        output.append(text[offset:])
+        return "".join(output)
+
+
+def write_text(store, path, stream, anonymous=False, *, ssid_anonymizer=None):
     """Write stored records in capture order to a stream or replace a text file.
 
     Build file output beside its destination and rename it only when complete.
@@ -1307,6 +1406,10 @@ def write_text(store, path, stream, anonymous=False):
 
     def records():
         for body in store.iter_text():
+            if ssid_anonymizer is not None:
+                body, ssids = json.loads(body)
+                # Hide SSIDs before MAC matching: an SSID may itself contain a MAC.
+                body = ssid_anonymizer.replace(body, ssids)
             yield anonymizer.replace(body) if anonymizer is not None else body
 
     if path is None:
@@ -1336,7 +1439,7 @@ def decrypt_capture(pcap, *, events=(), temporal_keys=(), ssid=None, password=No
                     tshark="tshark", timeout=120, key_batch_size=64,
                     interfaces=(), resources=(), progress=None, output_stream=None,
                     storage="sqlite", remove_beamforming=False, user_db_prefix=None,
-                    decrypted_pcap=None, anonymous=False):
+                    decrypted_pcap=None, anonymous=False, anonymous_ssid=False):
     """Decode a capture and return a JSON-compatible verification report.
 
     Supply an output path for decoded text, or output_stream for a text stream.
@@ -1364,6 +1467,9 @@ def decrypt_capture(pcap, *, events=(), temporal_keys=(), ssid=None, password=No
 
     anonymous replaces MAC addresses with per-call A, B, ... labels in brief
     packet text. It does not anonymize captures, reports or diagnostic messages.
+    anonymous_ssid separately masks displayed SSIDs with SSID_A, SSID_B, ...
+    labels. It uses the SSID bytes from the same key pass, including binary
+    names and names containing quotes. Wildcard SSIDs remain recognizable.
     """
     pcap = Path(pcap)
     if isinstance(events, (str, Path)):
@@ -1380,7 +1486,7 @@ def decrypt_capture(pcap, *, events=(), temporal_keys=(), ssid=None, password=No
         raise ValueError("Capture file does not exist.")
     if mode not in ("brief", "verbose"):
         raise ValueError("Output mode must be brief or verbose.")
-    if anonymous and mode != "brief":
+    if (anonymous or anonymous_ssid) and mode != "brief":
         raise ValueError("Anonymous output requires brief mode.")
     if timeout <= 0:
         raise ValueError("Timeout must be positive.")
@@ -1432,7 +1538,8 @@ def decrypt_capture(pcap, *, events=(), temporal_keys=(), ssid=None, password=No
                     notify({"stage": "text", "batch": index + 1, "batches": len(batches)})
                     render_batch(tshark, pcap, profiles[index], timeout, store, index, mode,
                                  display_filter, decrypted_only, [value for _, value in batches[index]],
-                                 remove_beamforming=remove_beamforming, progress=notify)
+                                 remove_beamforming=remove_beamforming, progress=notify,
+                                 anonymous_ssid=anonymous_ssid)
             if decrypted_pcap is not None:
                 for index in sorted(profiles):
                     notify({"stage": "capture", "batch": index + 1, "batches": len(batches)})
@@ -1460,7 +1567,11 @@ def decrypt_capture(pcap, *, events=(), temporal_keys=(), ssid=None, password=No
                 "text_reassembly_scope": "Per key batch; cross-batch stream reassembly is not combined",
             }
             report["anonymous"] = bool(anonymous)
-            report["anonymous_mac_count"] = write_text(store, output, output_stream, anonymous)
+            ssid_anonymizer = SsidAnonymizer() if anonymous_ssid else None
+            report["anonymous_mac_count"] = write_text(
+                store, output, output_stream, anonymous, ssid_anonymizer=ssid_anonymizer)
+            report["anonymous_ssid"] = bool(anonymous_ssid)
+            report["anonymous_ssid_count"] = len(ssid_anonymizer.labels) if ssid_anonymizer is not None else 0
             if decrypted_pcap is not None:
                 capture = write_capture(pcap, decrypted_pcap, store, digest)
                 capture["path"] = str(decrypted_pcap.resolve())
@@ -1516,6 +1627,8 @@ def parse_args(argv=None):
     parser.add_argument("--mode", choices=("brief", "verbose"), default="brief")
     parser.add_argument("--anonymous", action="store_true",
                         help="Replace MAC addresses in brief packet text with stable A, B, ... labels")
+    parser.add_argument("--anonymous-ssid", action="store_true",
+                        help="Replace displayed SSIDs in brief packet text with stable SSID_A, SSID_B, ... labels")
     parser.add_argument("--filter", help="Display filter for text; verification scans the full capture")
     parser.add_argument("--remove_beamforming", action="store_true",
                         help="Exclude HE/EHT/VHT compressed beamforming/CQI reports from text; combines with --filter")
@@ -1551,6 +1664,8 @@ def parse_args(argv=None):
         parser.error("Text, report and capture outputs require --pcap.")
     if args.anonymous and args.mode != "brief":
         parser.error("--anonymous requires --mode brief.")
+    if args.anonymous_ssid and args.mode != "brief":
+        parser.error("--anonymous-ssid requires --mode brief.")
     if args.output is not None and args.report is None:
         args.report = Path(str(args.output) + ".json")
     elif args.decrypted_pcap is not None and args.report is None:
@@ -1602,6 +1717,7 @@ def main(argv=None):
             user_db_prefix=args.user_db_prefix,
             decrypted_pcap=args.decrypted_pcap,
             anonymous=args.anonymous,
+            anonymous_ssid=args.anonymous_ssid,
         )
         for warning in report["warnings"][:20]:
             print("Warning: " + warning, file=sys.stderr)

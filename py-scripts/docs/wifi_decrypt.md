@@ -84,6 +84,31 @@ This masks MAC addresses in packet text only. It leaves input captures/events,
 IP addresses, SSIDs and payload text unchanged. JSON reports and diagnostic
 messages are not anonymized; review those separately before sharing.
 
+To mask customer names in the displayed SSID fields, use `--anonymous-ssid`:
+
+```sh
+python3 lf_wifi_decrypt.py --pcap capture.pcapng --events wifi_events.txt --anonymous-ssid -o ssids.txt
+python3 lf_wifi_decrypt.py --pcap capture.pcapng --events wifi_events.txt --anonymous --anonymous-ssid -o anonymous.txt
+```
+
+This option works independently of MAC masking. Names become `SSID_A`,
+`SSID_B`, and so on, with case-sensitive byte identities and one mapping per
+output. Wildcard/broadcast SSIDs stay recognizable. Labels are assigned in
+the final filtered capture order, including across key batches and reconnects.
+
+TShark can print literal quotes inside an SSID, and binary names as hex.
+The script reads SSID bytes from the same key pass to identify the complete
+displayed value. It adds one metadata pass per rendered batch, using the
+selected RAM or temporary-file buffers. No Lua support is needed for SSID
+masking. An unrecognized display format stops output instead of leaving part
+of a name visible; file output retains the previous completed file on error.
+
+Python callers use `anonymous_ssid=True`. Reports contain `anonymous_ssid`
+and `anonymous_ssid_count`, without the original-name mapping. Both masking
+options currently require brief mode. Verbose masking is a future follow-up.
+They apply only to packet text: captures, Wireshark profiles, JSON reports,
+diagnostics, IP addresses and arbitrary payload strings retain their data.
+
 ## Storage and cleanup
 
 By default `--storage sqlite` keeps frame metadata and decoded text in an
