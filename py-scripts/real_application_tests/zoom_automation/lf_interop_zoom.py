@@ -17,12 +17,12 @@ python3 lf_interop_zoom.py --duration 1  --lanforge_ip "192.168.214.219" --signi
 Example-3:
 Command Line Interface to run Zoom on multiple devices with Device Configuration
 python3 lf_interop_zoom.py --duration 1 --lanforge_ip "192.168.204.74" --signin_email "Demo@gmail.com" --signin_passwd "Demo@10203000" --participants 2 --audio --video
---upstream_port 1.1.eth1 --zoom_host 1.95 --resources 1.400,1.360 --ssid NETGEAR_2G_wpa2 --passwd Password@123 --encryp wpa2 --config
+--upstream_port 1.1.eth1 --zoom_host 1.95 --resources 1.400,1.360 --ssid NETGEAR_2G_wpa2 --passwd Password@123 --encryp wpa2 --config --api_stats_collection --env_file .env
 
 Example-4:
 Command Line Interface to run Zoom on multiple devices with Groups and Profiles
 python3 lf_interop_zoom.py --duration 1  --lanforge_ip "192.168.204.74" --signin_email "Demo@gmail.com" --signin_passwd "Demo@10203000" --participants 2 --audio --video
---wait_time 30  --group_name group1,group2 --profile_name netgear5g,netgear2g --file_name grplaptops.csv --zoom_host 1.95 --upstream_port 1.1.eth1
+--wait_time 30  --group_name group1,group2 --profile_name netgear5g,netgear2g --file_name grplaptops.csv --zoom_host 1.95 --upstream_port 1.1.eth1 --api_stats_collection --env_file .env
 
 Example-5:
 Command Line Interface to run Zoom test with robo feature
@@ -191,14 +191,21 @@ class ZoomAutomation(Realm):
         self.real_sta_data = {}
         self.password_status = False  # Initially set to False
         self.login_completed = False  # Initially set to False
+        # Why the host's run failed before the meeting was ready, from /login_failed.
+        self.login_failed_reason = None
         self.remote_login_url = ""  # Initialize remote login URL
         self.remote_login_passwd = ""  # Initialize remote login password
         self.signin_email = signin_email
         self.signin_passwd = signin_passwd
-        self.test_start = False
         self.start_time = None
         self.end_time = None
+        # Each device (host and clients) reports once it is in the meeting, and
+        # each client again once it is out of it.
         self.participants_joined = 0
+        self.joined_device_names = set()
+        self.left_device_names = set()
+        # No longer used: the test starts once every selected device has joined.
+        # Kept so that callers passing it keep working.
         self.participants_req = participants_req
         self.ap_name = apname
         self.ssid = ssid
@@ -467,6 +474,15 @@ class ZoomAutomation(Realm):
                 self.login_completed = True
                 return jsonify({"status": "login_completed"}), 200
 
+        @self.app.route("/login_failed", methods=["POST"])
+        def login_failed():
+            # The host posts this when its run fails before the meeting is
+            # ready, so wait_for_host_ready() stops at once, not at its timeout.
+            data = request.get_json(silent=True) or {}
+            self.login_failed_reason = str(data.get("reason") or "no reason given")
+            logger.error(f"/login_failed POST -> the host run failed: {self.login_failed_reason}")
+            return jsonify({"status": "login_failed"}), 200
+
         @self.app.route("/get_host_email", methods=["GET"])
         def get_host_email():
             return jsonify({"host_email": self.signin_email})
@@ -480,32 +496,43 @@ class ZoomAutomation(Realm):
             logger.info(f"/get_participants_joined GET -> participants joined: {self.participants_joined}")
             return jsonify({"participants": self.participants_joined})
 
-        @self.app.route("/set_participants_joined", methods=["POST"])
+        @self.app.route("/set_participants_joined", methods=["GET"])
         def set_participants_joined():
-            data = request.json
-            self.participants_joined = data.get("participants_joined", None)
-            logger.info(f"/set_participants_joined POST -> participants joined: {self.participants_joined}")
+            # The host and every client call this once they are in the meeting,
+            # with their hostname so the devices that never joined can be named.
+            device = request.args.get("device", "").strip()
+            if device:
+                self.joined_device_names.add(device)
+            self.participants_joined += 1
+            logger.info(
+                f"/set_participants_joined GET -> {device or 'unnamed device'} joined; "
+                f"participants joined: {self.participants_joined}"
+            )
             return jsonify(
                 {
                     "message": f"Updated participants joined status to {self.participants_joined}"
                 }
             )
 
-        @self.app.route("/get_participants_req", methods=["GET"])
-        def get_participants_req():
-            logger.info(f"/get_participants_req GET -> participants required: {self.participants_req}")
-            return jsonify({"participants": self.participants_req})
+        @self.app.route("/set_participants_left", methods=["GET"])
+        def set_participants_left():
+            # Every client calls this once it has left the meeting, and again
+            # when its run ends if that report did not get through; a set keeps
+            # each device once.
+            device = request.args.get("device", "").strip()
+            if device:
+                self.left_device_names.add(device)
+            logger.info(
+                f"/set_participants_left GET -> {device or 'unnamed device'} left the meeting"
+            )
+            return jsonify({"message": f"Recorded that {device or 'a device'} left"})
 
-        @self.app.route("/test_started", methods=["GET", "POST"])
-        def test_started():
-            if request.method == "GET":
-                return jsonify({"test_started": self.test_start})
-            elif request.method == "POST":
-                data = request.json
-                self.test_start = data.get("test_started", False)
-                return jsonify(
-                    {"message": f"Updated test_start status to {self.test_start}"}
-                )
+        @self.app.route("/get_participants_left", methods=["GET"])
+        def get_participants_left():
+            # The host polls this before ending the meeting for everyone.
+            remaining = self.clients_still_in_meeting()
+            logger.info(f"/get_participants_left GET -> still in the meeting: {remaining}")
+            return jsonify({"remaining": remaining})
 
         @self.app.route("/clients_disconnected", methods=["POST"])
         def client_disconnected():
@@ -1372,7 +1399,8 @@ class ZoomAutomation(Realm):
                 self.generic_endps_profile.created_endp[0], cmd
             )
         elif self.real_sta_os_type[0] == "macos":
-            cmd = "sudo bash %s/ctzoom.bash %s %s" % (self.mac_dir, self.upstream_port, "host")
+            # Run as lanforge, with its HOME, so Playwright finds lanforge's Chromium.
+            cmd = "sudo -u lanforge -H bash %s/ctzoom.bash %s %s" % (self.mac_dir, self.upstream_port, "host")
             self.generic_endps_profile.set_cmd(
                 self.generic_endps_profile.created_endp[0], cmd
             )
@@ -1425,31 +1453,29 @@ class ZoomAutomation(Realm):
     def wait_for_host_ready(self, timeout=600):
         """Wait for the host device to confirm login.
 
-        Returns True once confirmed, False if the host stops first or `timeout`
-        seconds pass.
+        The host reports both outcomes: /login_completed once the meeting is
+        ready, /login_failed when its run fails before that. Returns True once
+        it is ready, False if it failed or `timeout` seconds pass without word
+        (a host that dies without reporting, for example on a forced kill).
         """
         deadline = time.time() + timeout
+        host_endp = self.generic_endps_profile.created_endp[0]
         while not self.login_completed:
-            host_endp = self.generic_endps_profile.created_endp[0]
+            if self.login_failed_reason:
+                logger.error(
+                    f"The host device ({host_endp}) could not get the meeting ready: "
+                    f"{self.login_failed_reason}"
+                )
+                self.login_failed_reason = None
+                self.cleanup_generic_endpoints()
+                return False
             if time.time() >= deadline:
                 logger.error(
                     f"Timed out after {timeout}s waiting for host device ({host_endp}) to log in."
                 )
                 self.cleanup_generic_endpoints()
                 return False
-            try:
-                generic_endpoint = self.json_get(f"/generic/{host_endp}")
-                endp_status = generic_endpoint["endpoint"]["status"]
-                if endp_status == "Stopped":
-                    logger.error(f"Failed to start the host device ({host_endp}).")
-                    self.cleanup_generic_endpoints()
-                    return False
-                time.sleep(5)
-            except Exception as e:
-                logger.error(
-                    f"Error while checking login_completed status for host device ({host_endp}): {e}"
-                )
-                time.sleep(5)
+            time.sleep(2)
 
         self.meet_link = f"https://us04web.zoom.us/j/{self.remote_login_url}?pwd={self.remote_login_passwd}"
         logger.info(f"Meet link for android devices: {self.meet_link}")
@@ -1520,7 +1546,8 @@ class ZoomAutomation(Realm):
                     self.generic_endps_profile.created_endp[i], cmd
                 )
             elif self.real_sta_os_type[i] == "macos":
-                cmd = "sudo bash %s/ctzoom.bash %s %s" % (self.mac_dir, self.upstream_port, "client")
+                # Run as lanforge, with its HOME, so Playwright finds lanforge's Chromium.
+                cmd = "sudo -u lanforge -H bash %s/ctzoom.bash %s %s" % (self.mac_dir, self.upstream_port, "client")
                 self.generic_endps_profile.set_cmd(
                     self.generic_endps_profile.created_endp[i], cmd
                 )
@@ -1533,31 +1560,64 @@ class ZoomAutomation(Realm):
             )
             logger.info(f"Sending running state to.. {cx_name}")
 
-    def wait_for_test_start(self, timeout=180):
-        """Wait for the test-started signal.
+    @staticmethod
+    def short_hostname(name):
+        """Return a hostname without its domain, in lower case, for comparing."""
+        # A device may report its name with a domain or in another case.
+        return str(name).lower().split(".")[0]
 
-        Returns True once the test has started, False if it is not signalled
-        within `timeout` seconds.
+    def devices_not_joined(self):
+        """Return the hostnames of the selected devices that have not reported joining."""
+        joined = {self.short_hostname(name) for name in self.joined_device_names}
+        return [
+            name for name in self.real_sta_hostname
+            if self.short_hostname(name) not in joined
+        ]
+
+    def clients_still_in_meeting(self):
+        """Return the clients that reported joining but not yet leaving, sorted."""
+        host = self.short_hostname(self.real_sta_hostname[0]) if self.real_sta_hostname else None
+        left = {self.short_hostname(name) for name in self.left_device_names}
+        return sorted(
+            name for name in self.joined_device_names
+            if self.short_hostname(name) not in left and self.short_hostname(name) != host
+        )
+
+    def wait_for_test_start(self, timeout=120):
+        """Wait for the host and the participants to join the meeting.
+
+        Every device reports to /set_participants_joined once it is in the
+        meeting. Returns True once all selected devices have joined, or once
+        `timeout` seconds pass with the host joined; the test then starts with
+        the devices that did join. Returns False, after cleaning up this round's
+        CXs, when the host itself has not joined by then.
         """
+        expected = len(self.real_sta_list)
         deadline = time.time() + timeout
-        count = 0
-        while not self.test_start:
+        while self.participants_joined < expected:
             if time.time() >= deadline:
-                logger.error(
-                    f"Unable to get the start signal from the host device within {timeout}s. "
-                    "Giving up and cleaning up this round's CXs."
+                missing = self.devices_not_joined()
+                if self.real_sta_hostname and self.real_sta_hostname[0] in missing:
+                    logger.error(
+                        f"The host device {self.real_sta_hostname[0]} did not join the meeting "
+                        f"within {timeout}s. Giving up and cleaning up this round's CXs."
+                    )
+                    self.cleanup_generic_endpoints()
+                    return False
+                logger.warning(
+                    "Proceeding with the test with the participants that have joined. "
+                    f"Joined: {self.participants_joined}, Expected: {expected}"
                 )
-                self.cleanup_generic_endpoints()
-                return False
-            logger.info("WAITING FOR THE TEST TO BE STARTED")
+                if missing:
+                    logger.warning(f"Devices that did not join the meeting: {missing}")
+                break
+            logger.info(
+                "Waiting for all participants to join the meeting. "
+                f"Joined: {self.participants_joined}, Expected: {expected}"
+            )
             time.sleep(5)
-            count += 1
-            if count > 36:
-                logger.error(
-                    "Unable to get the Test Start signal Even after 3 minutes. Exiting."
-                )
-                sys.exit(1)
-        self.test_start = False
+        else:
+            logger.info("All participants have joined the meeting. Starting the test.")
         if self.continuous_robo:
             self.bs_coord_result = self.robo_obj.get_coordinates_list()
             logger.info(f"Total Coordinates to be Visited: {self.bs_coord_result}")
@@ -1669,6 +1729,9 @@ class ZoomAutomation(Realm):
                         time.sleep(20)
                         self.stop_signal = False
                         self.participants_joined = 0
+                        self.joined_device_names = set()
+                        self.left_device_names = set()
+                        self.login_failed_reason = None
                         if not self.create_host():
                             return self._handle_round_failure(
                                 "Host device generic endpoint creation failed after "
@@ -4456,6 +4519,9 @@ class ZoomAutomation(Realm):
                         )
                         return
                     self.participants_joined = 0
+                    self.joined_device_names = set()
+                    self.left_device_names = set()
+                    self.login_failed_reason = None
 
             else:
                 if not self.run():
@@ -4464,6 +4530,9 @@ class ZoomAutomation(Realm):
                     )
                     return
                 self.participants_joined = 0
+                self.joined_device_names = set()
+                self.left_device_names = set()
+                self.login_failed_reason = None
 
 
 def main():
@@ -4530,7 +4599,9 @@ def main():
             "--signin_passwd", type=str, required=True, help="Sign-in password"
         )
         parser.add_argument(
-            "--participants", type=int, required=True, help="Number of participants in the Zoom meeting"
+            "--participants", type=int, required=False,
+            help="No longer used: the test starts once every selected device has joined "
+                 "the meeting. Still accepted so that existing commands keep working.",
         )
         parser.add_argument("--audio", action="store_true")
         parser.add_argument("--video", action="store_true")
