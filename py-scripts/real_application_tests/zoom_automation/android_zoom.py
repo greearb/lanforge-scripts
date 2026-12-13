@@ -57,6 +57,8 @@ class ZoomAutomator:
         self.end_time = None
         self.adb_device = None
         self.stop_signal = False
+        # Whether the server has heard that this device left the meeting.
+        self.left_reported = False
         self.tz = pytz.timezone("Asia/Kolkata")
         self.participant_name = participant_name or "android_zoom"
         self.logger = self._create_logger()
@@ -337,6 +339,53 @@ class ZoomAutomator:
             self.logger.error(f"Error checking stop signal: {e}")
             return self.stop_signal
 
+    def update_participation(self, participant_name):
+        """Tell the Flask server this device is in the meeting.
+
+        The server counts these reports by device name and starts the test once
+        every selected device has joined; without one it waits its full timeout.
+        """
+        endpoint_url = f"{self.base_url}/set_participants_joined"
+        try:
+            response = requests.get(
+                endpoint_url, params={"device": participant_name}, timeout=10
+            )
+            if response.status_code == 200:
+                self.logger.info("Told the server that this device joined the meeting.")
+            else:
+                self.logger.error(
+                    "Could not tell the server that this device joined the meeting. "
+                    f"Status code: {response.status_code}"
+                )
+        except requests.RequestException as e:
+            self.logger.error(
+                f"Could not tell the server that this device joined the meeting: {e}"
+            )
+
+    def update_left(self, participant_name):
+        """Tell the Flask server this device is out of the meeting.
+
+        Sets left_reported once the server has the report. The host waits for
+        these reports before it ends the meeting for everyone.
+        """
+        endpoint_url = f"{self.base_url}/set_participants_left"
+        try:
+            response = requests.get(
+                endpoint_url, params={"device": participant_name}, timeout=10
+            )
+            if response.status_code == 200:
+                self.left_reported = True
+                self.logger.info("Told the server that this device left the meeting.")
+            else:
+                self.logger.error(
+                    "Could not tell the server that this device left the meeting. "
+                    f"Status code: {response.status_code}"
+                )
+        except requests.RequestException as e:
+            self.logger.error(
+                f"Could not tell the server that this device left the meeting: {e}"
+            )
+
     def open_meeting_link(self, d, meeting_url, attempt):
         """Cold-start Zoom and hand it the meeting link.
         Input: d (uiautomator2 device), meeting_url (Zoom join link), attempt (attempt number, used in the log).
@@ -352,7 +401,9 @@ class ZoomAutomator:
         self.adb_device.shell(
             f'am start -a android.intent.action.VIEW -d "{meeting_url}" {ZOOM_PACKAGE}'
         )
-        self.logger.info(f"Meeting link handed to Zoom: {meeting_url}")
+        # The pwd token lets anyone join, and this log is uploaded to the server.
+        masked_url = re.sub(r"(pwd=)[^&\s]+", r"\1<hidden>", meeting_url or "")
+        self.logger.info(f"Meeting link handed to Zoom: {masked_url}")
         time.sleep(8)
         return True
 
@@ -498,6 +549,7 @@ class ZoomAutomator:
             self.logger.warning("Leave button not found. Checking toolbar...")
             if d(resourceId="us.zoom.videomeetings:id/panelMeetingToolbar").exists:
                 self.logger.info("Found meeting toolbar - likely in meeting.")
+        self.update_participation(participant_name)
 
         time.sleep(2)
         self.enable_audio_video(d, tap_coords=(width // 2, height // 2))
@@ -554,6 +606,7 @@ class ZoomAutomator:
             self.logger.warning(
                 f"Leave operation not executed, meeting might be ended from host side: {e}"
             )
+        self.update_left(participant_name)
 
     def get_start_and_end_time(self):
         """Fetch the meeting's start and end time from the host and store them.
@@ -781,6 +834,9 @@ def main():
         automator.logger.error(f"Error: {e}")
     finally:
         try:
+            # However the run ended, this device is out of the meeting now.
+            if not automator.left_reported:
+                automator.update_left(args.participant_name)
             automator.upload_log()
             # automator.upload_ping_log()
             automator.start_interop_app()
