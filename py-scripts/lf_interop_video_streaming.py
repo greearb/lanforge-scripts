@@ -1587,12 +1587,12 @@ class VideoStreamingTest(Realm):
                     # If the status is 'Stopped', append 0 to the video rate dictionary and overall video rate
                     if self.data['status'][i] != 'Run':
 
-                        video_rate_dict[i].append(0)
-                        overall_video_rate.append(0)
+                        video_rate_dict[i].append(0.0)
+                        overall_video_rate.append(0.0)
                         min_value_video_rate = self.process_list(video_rate_dict[i])
                         quality_str = str(self.data['video_quality'][i]).replace(",", "")
                         resolution_label = quality_str.split("X")[1] + "p" if "X" in quality_str and quality_str.split("X")[1] not in ("", "0") else ""
-                        individual_df_data.extend([0, 0, self.data["total_urls"][i], rssi_data[i], link_speed_data[i], self.data["total_buffer"][i], self.data["total_err"][i],
+                        individual_df_data.extend([0.0, 0.0, self.data["total_urls"][i], rssi_data[i], link_speed_data[i], self.data["total_buffer"][i], self.data["total_err"][i],
                                                    min_value_video_rate, max(video_rate_dict[i]), sum(video_rate_dict[i]) / len(video_rate_dict[i]), self.data["bytes_rd"][i],
                                                    self.data["rx_rate"][i], self.data['frame_rate'][i], self.data['video_quality'][i], resolution_label, bssid_data[i], channel_data[i]])
 
@@ -1689,12 +1689,12 @@ class VideoStreamingTest(Realm):
             # Collecting data when test is stopped
             for i in range(len(self.data["total_wait_time"])):
                 if self.data['status'][i] != 'Run':
-                    video_rate_dict[i].append(0)
-                    overall_video_rate.append(0)
+                    video_rate_dict[i].append(0.0)
+                    overall_video_rate.append(0.0)
                     min_value_video_rate = self.process_list(video_rate_dict[i])
                     quality_str = str(self.data['video_quality'][i]).replace(",", "")
                     resolution_label = quality_str.split("X")[1] + "p" if "X" in quality_str and quality_str.split("X")[1] not in ("", "0") else ""
-                    individual_df_data.extend([0, 0, self.data["total_urls"][i], rssi_data[i], link_speed_data[i], self.data["total_buffer"][i], self.data["total_err"][i], min_value_video_rate,
+                    individual_df_data.extend([0.0, 0.0, self.data["total_urls"][i], rssi_data[i], link_speed_data[i], self.data["total_buffer"][i], self.data["total_err"][i], min_value_video_rate,
                                                max(video_rate_dict[i]), sum(video_rate_dict[i]) / len(video_rate_dict[i]), self.data["bytes_rd"][i], self.data["rx_rate"][i],
                                                self.data['frame_rate'][i], self.data['video_quality'][i], resolution_label, bssid_data[i], channel_data[i]])
                 else:
@@ -1723,7 +1723,7 @@ class VideoStreamingTest(Realm):
                                                bssid_data[i], channel_data[i]])
 
             if iteration + 1 == len(incremental_capacity_list):
-                individual_df_data.extend([sum(overall_video_rate), present_time, iteration + 1, actual_start_time.strftime('%Y-%m-%d %H:%M:%S'), self.data['end_time_webGUI'][0], 0, "Stopped"])
+                individual_df_data.extend([sum(overall_video_rate), present_time, iteration + 1, actual_start_time.strftime('%Y-%m-%d %H:%M:%S'), self.data['end_time_webGUI'][0], "0", "Stopped"])
             else:
                 individual_df_data.extend([sum(overall_video_rate), present_time, iteration + 1, actual_start_time.strftime('%Y-%m-%d %H:%M:%S'),
                                            self.data['end_time_webGUI'][0], self.data['remaining_time_webGUI'][0], "Stopped"])
@@ -1827,7 +1827,7 @@ class VideoStreamingTest(Realm):
         # This ensures only valid video rate data is processed.
 
         if all(item == 0 for item in lst):
-            return 0
+            return 0.0
         else:
             non_zero_values = [item for item in lst if item != 0]
             return min(non_zero_values)
@@ -4291,7 +4291,7 @@ def main():
                             terminal_row.extend([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, '', ''])
                         terminal_row.extend([0, datetime.now().strftime("%H:%M:%S"), i + 1,
                                              actual_start_time.strftime('%Y-%m-%d %H:%M:%S'),
-                                             obj.data['end_time_webGUI'][0], 0, "Stopped"])
+                                             obj.data['end_time_webGUI'][0], "0", "Stopped"])
                         individual_df.loc[len(individual_df)] = terminal_row
                         final_row_df = individual_df.tail(1)
                         if args.dowebgui:
