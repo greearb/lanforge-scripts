@@ -1412,7 +1412,7 @@ class Ping(Realm):
             'Packets Received': self.packets_received,
             'Packets Dropped': self.packets_dropped,
             'Packet Loss %': ['{:.2f}'.format(loss) for loss in scores['loss']],
-            'Average RTT (ms)': self.device_avg,
+            'Average RTT (ms)': [avg if avg == 'NA' else '{:.2f}'.format(float(avg)) for avg in self.device_avg],
             'Delivery Score': ['{:.2f}'.format(delivery) for delivery in scores['delivery']],
             'Latency Score': ['{:.2f}'.format(latency) for latency in scores['latency']],
             'Ping Score': ['{:.2f}'.format(ping_score) for ping_score in scores['ping']],
