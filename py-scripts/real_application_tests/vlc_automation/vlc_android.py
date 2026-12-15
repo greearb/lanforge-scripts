@@ -23,12 +23,16 @@ except Exception as _e:
 
 # Which copy of this file is running, since LANforge runs it on whatever
 # resource has the phone attached -- not necessarily the orchestrator host.
-SCRIPT_VERSION = "2026-09-11 (per-device logging, retries)"
+SCRIPT_VERSION = "2026-12-03 (per-device logging, retries, robot runs)"
 print(f"[VERSION] vlc_android.py {SCRIPT_VERSION}")
 print(f"[VERSION] running from: {os.path.abspath(__file__)}")
 print(f"[VERSION] python: {sys.executable}")
 print(f"[VERSION] uiautomator2 available: {U2_AVAILABLE}"
       + ("" if U2_AVAILABLE else f" ({U2_IMPORT_ERROR})"))
+
+
+# Duration lf_interop_vlc.py sends when it will say when to stop (robot runs).
+OPEN_ENDED_DURATION = 999999
 
 
 class VLCAndroidAutomation:
@@ -48,6 +52,7 @@ class VLCAndroidAutomation:
         self.client_id = client_id
         self.fserver = fserver
         self.no_stats = no_stats
+        self.server_stop = False
         self.uri = f"udp://@{mcast_ip}:{port}"
 
         self.simple = simple
@@ -282,6 +287,19 @@ class VLCAndroidAutomation:
                 return page[overlap:]
         return page
 
+    def wait_for_playback(self):
+        """Sleep through the run, returning early if the server ends an open-ended one."""
+        if self.duration < OPEN_ENDED_DURATION or not self.fserver:
+            time.sleep(self.duration)
+            return
+        end = time.time() + self.duration
+        while time.time() < end and not self.server_stop:
+            try:
+                self.server_stop = bool(requests.get(self.fserver + "/check_stop", timeout=5).json().get("stop"))
+            except Exception as e:
+                self.logger.warning(f"Could not ask the server whether to stop: {e}")
+            time.sleep(3)
+
     def collect_video_stats(self):
         self.logger.info("[STATS] Collecting video information stats")
         stats_list = []
@@ -294,7 +312,7 @@ class VLCAndroidAutomation:
         stall_count = 0
 
         start = time.time()
-        while time.time() - start < self.duration:
+        while time.time() - start < self.duration and not self.server_stop:
             try:
                 snap = self.extract_video_info_stats()
                 parsed = self.parse_video_info(snap["raw_text"])
@@ -347,6 +365,9 @@ class VLCAndroidAutomation:
             }
             res = requests.post(server_url, json=payload)
             self.logger.info(f"Sent stats: {res.status_code}")
+            if res.json().get("stop"):
+                self.logger.info("Server ended the test.")
+                self.server_stop = True
         except Exception as e:
             self.logger.error(f"Error sending stats to server: {e}")
 
@@ -467,7 +488,7 @@ class VLCAndroidAutomation:
         prev_time = time.time()
 
         start = time.time()
-        while time.time() - start < self.duration:
+        while time.time() - start < self.duration and not self.server_stop:
             time.sleep(self.STATS_INTERVAL)
             try:
                 now_bytes = self.read_wlan_rx_bytes()
@@ -558,7 +579,7 @@ class VLCAndroidAutomation:
 
         self.logger.info(f"[SIMPLE] Letting VLC play for {self.duration} seconds")
         if self.no_stats or not (self.client_id and self.fserver):
-            time.sleep(self.duration)
+            self.wait_for_playback()
         else:
             self.collect_simple_stats()
 
@@ -619,7 +640,7 @@ class VLCAndroidAutomation:
             else:
                 self.logger.info("Video Information never opened -- skipping stats scraping "
                                  "so the UI gestures don't disturb playback.")
-            time.sleep(self.duration)
+            self.wait_for_playback()
 
         # Post-cleanup
         self.cleanup_vlc()
