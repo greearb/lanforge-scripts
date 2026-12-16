@@ -301,40 +301,60 @@ class Adb:
         self.save_ui_xml(serial, "option_not_found")
         return False
 
-    def wait_for_video_ui(self, serial, timeout=40):
-        """Wait until YouTube video UI is ready and skip ads if present."""
+    def wait_for_video_ui(self, serial, timeout=120):
+        """Advance through the pre-roll ad sequence and wait for the player."""
         d = self.u2_sessions[serial]
-        start = time.time()
+        deadline = time.monotonic() + timeout
+        youtube_id = "com.google.android.youtube:id/"
+        skip_label = r"(?i)^skip(?:\s+ads?)?$"
+        next_label = r"(?i)^next(?:\s+ad)?(?:\s*[›❯»>⏭▶]\ufe0f?)?$"
+        skip_controls = (
+            d(resourceIdMatches=youtube_id + r"(?:modern_)?skip_ad_button(?:_container)?"),
+            d(textMatches=skip_label),
+            d(descriptionMatches=skip_label),
+        )
+        next_controls = (
+            d(resourceId=youtube_id + "ad_next_button"),
+            d(textMatches=next_label),
+            d(descriptionMatches=next_label),
+            d(textMatches=r"^[›❯»>⏭▶]\ufe0f?$", clickable=True),
+        )
+        ad_label = r"(?i)^(?:ad(?:\s+\d+\s+of\s+\d+)?|sponsored)(?:\s*[·•].*)?$"
+        ad_markers = (
+            d(textMatches=ad_label),
+            d(descriptionMatches=ad_label),
+            d(textMatches=r"(?i)^visit advertiser$"),
+        )
+        overflow = d(resourceId=youtube_id + "player_overflow_button")
+        ready_samples = 0
 
-        while time.time() - start < timeout:
+        while time.monotonic() < deadline:
             if self.check_stop_signal():
                 logger.info("[%s] Stop requested while waiting for video UI", serial)
                 return False
 
-            # If skip button exists, click it
-            if d(textContains="Skip").exists:
-                d(textContains="Skip").click()
-                time.sleep(1)
-                continue
-
-            # If Ad label present, wait
-            if (
-                d(descriptionContains="Ad").exists
-                or d(text="Ad").exists
-                or d(textContains="Sponsored").exists
-            ):
-                logger.debug("[%s] Ad playing; waiting", serial)
-                time.sleep(1)
-                continue
-
-            # Check if overflow button exists (means real video UI is ready)
-            if d(resourceId="com.google.android.youtube:id/player_overflow_button").exists:
-                logger.info("[%s] Video UI ready", serial)
-                return True
+            ad_playing = any(marker.exists for marker in ad_markers)
+            # The regular player also has a Next control.
+            controls = skip_controls + next_controls if ad_playing else skip_controls
+            for control in controls:
+                if control.click_exists(timeout=0):
+                    logger.info("[%s] Clicked ad advance control: %s", serial, control.selector)
+                    ready_samples = 0
+                    break
+            else:
+                if not ad_playing and overflow.exists:
+                    # Require a stable player across brief gaps between ads.
+                    ready_samples += 1
+                    if ready_samples >= 3:
+                        logger.info("[%s] Video UI ready", serial)
+                        return True
+                else:
+                    ready_samples = 0
 
             time.sleep(1)
 
         logger.warning("[%s] Timed out waiting for video UI", serial)
+        self.save_ui_xml(serial, "video_ui_timeout")
         return False
 
     def send_stats_to_server(self, device_serial, stats):
