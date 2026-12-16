@@ -160,28 +160,33 @@ class Adb:
         """
         d = self.u2_sessions[serial]
         sheet = d(resourceId="com.google.android.youtube:id/design_bottom_sheet")
-        d.click(0.2, 0.2)
+
+        def scroll_player_menu():
+            """Scroll inside the YouTube sheet, including in landscape."""
+            menu_list = sheet.child(scrollable=True)
+            if menu_list.exists:
+                menu_list.swipe("up", steps=20)
+            elif sheet.exists:
+                sheet.swipe("up", steps=20)
+            else:
+                d.swipe_ext("up", scale=0.5)
 
         def find_and_click_stats(allow_scroll=True):
             """Find and select Stats for nerds."""
             attempts = 6 if allow_scroll else 1
+            label = r"(?i)^\s*stats\s+for\s+nerds\s*$"
+            stats_row = d(descriptionMatches=label, clickable=True)
+            stats_text = d(textMatches=label)
             for attempt in range(attempts):
-                # Try text match
-                stats_btn = d(textMatches="(?i).*stats.*nerds.*")
-                if stats_btn.exists:
-                    stats_btn.click()
+                # After a swipe, give the newly visible row time to attach.
+                if stats_row.click_exists(timeout=0.4 if attempt else 0):
                     return True
-
-                # Try content description match
-                stats_btn_desc = d(descriptionMatches="(?i).*stats.*nerds.*")
-                if stats_btn_desc.exists:
-                    stats_btn_desc.click()
+                if stats_text.click_exists(timeout=0):
                     return True
 
                 # Scroll only inside submenus.
                 if allow_scroll and attempt < attempts - 1:
-                    d.swipe_ext("up", scale=0.7)
-                    time.sleep(0.8)
+                    scroll_player_menu()
 
             return False
 
@@ -217,13 +222,14 @@ class Adb:
             return tapped
 
         # Step 1: Make sure player controls are visible
+        overflow = d(resourceId="com.google.android.youtube:id/player_overflow_button")
         for _ in range(2):
-            if d(resourceId="com.google.android.youtube:id/player_overflow_button").exists:
+            if overflow.exists:
                 break
             d.click(0.5, 0.5)
-            time.sleep(1)
+            if overflow.wait(timeout=0.5):
+                break
 
-        overflow = d(resourceId="com.google.android.youtube:id/player_overflow_button")
         settings_icon = d(descriptionMatches="(?i).*settings.*")
 
         if overflow.exists:
@@ -236,16 +242,23 @@ class Adb:
             self.save_ui_xml(serial, "player_menu_button_not_found")
             return False
 
-        # Step 2: Try finding Stats immediately (some versions show it directly)
-        if find_and_click_stats(allow_scroll=False):
-            logger.info("[%s] Stats for nerds enabled (direct path)", serial)
-            return True
+        # Check both options on each screen before scrolling the player menu.
+        max_menu_swipes = 3
+        for attempt in range(max_menu_swipes + 1):
+            if find_and_click_stats(allow_scroll=False):
+                logger.info("[%s] Stats for nerds enabled (direct path)", serial)
+                return True
 
-        # Step 3: Try clicking "More" if present (bottom sheet case)
-        more_btn = d(textMatches=r"(?i)^\s*more\s*$")
-        if not more_btn.exists:
-            # Avoid matching "More options".
-            more_btn = d(descriptionMatches=r"(?i)^\s*more\s*$")
+            more_btn = d(textMatches=r"(?i)^\s*more\s*$")
+            if not more_btn.exists:
+                # Avoid matching "More options".
+                more_btn = d(descriptionMatches=r"(?i)^\s*more\s*$")
+            if more_btn.exists:
+                break
+            if attempt < max_menu_swipes:
+                logger.debug("[%s] Scrolling player menu for More", serial)
+                scroll_player_menu()
+                time.sleep(0.4)
 
         if more_btn.exists:
             more_btn.click()
