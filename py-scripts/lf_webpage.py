@@ -2324,16 +2324,6 @@ class HttpDownload(Realm):
             elif active:
                 summary.append("HTTP performance {} across clients, with successful downloads ranging from {} to {} per client.".format(
                     "varied significantly" if min(active) < 0.5 * max(active) else "was consistent", min(active), max(active)))
-            if background_ping and background_ping.bg_stats:
-                rows = [row for row in background_ping.bg_stats.values() if row['sent']]
-                if rows:
-                    total_sent = sum(row['sent'] for row in rows)
-                    total_lost = sum(row['sent'] - row['recv'] for row in rows)
-                    loss_percent = (total_lost / total_sent) * 100 if total_sent else 0
-                    if total_lost <= 0:
-                        summary.append("No packet loss was observed across any of the clients during the test.")
-                    else:
-                        summary.append("Overall packet loss across all clients during the test was {:.2f}%.".format(loss_percent))
             items = "".join("<li style='font-size:14px; line-height:1.5;'>{}</li>".format(point) for point in summary)
             report.set_custom_html("<div class='info-card'><div class='info-card-header'>Key Findings</div>"
                                    "<ul style='margin:0; padding-left:20px;'>{}</ul></div>".format(items))
