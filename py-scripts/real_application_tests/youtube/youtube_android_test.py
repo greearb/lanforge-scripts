@@ -143,7 +143,7 @@ class Adb:
             )
         logger.info("[%s] Interop app opened", d.serial)
 
-    def enable_stats_for_nerds(self, serial):
+    def enable_stats_for_nerds(self, serial, try_loop_video=True):
         """
         Enable "Stats for nerds" in YouTube player on the given device.
 
@@ -153,11 +153,13 @@ class Adb:
 
         Args:
             serial (str): Device serial number.
+            try_loop_video (bool): Attempt to enable looping in the More menu.
 
         Returns:
             bool: True if enabled successfully, else False.
         """
         d = self.u2_sessions[serial]
+        sheet = d(resourceId="com.google.android.youtube:id/design_bottom_sheet")
         d.click(0.2, 0.2)
 
         def find_and_click_stats(allow_scroll=True):
@@ -182,6 +184,37 @@ class Adb:
                     time.sleep(0.8)
 
             return False
+
+        def enable_loop_video():
+            """Return whether a tap on Loop video was attempted."""
+            loop_label = r"(?i)^\s*loop\s+video\b"
+            tapped = False
+            try:
+                for state in ("on", "off"):
+                    loop_row = d(
+                        descriptionMatches=loop_label + rf".*\bis\s+{state}\s*$",
+                        clickable=True,
+                    )
+                    if loop_row.exists:
+                        if state == "off":
+                            tapped = True
+                            loop_row.click()
+                        return tapped
+
+                # Some versions expose the state as a native checkable control.
+                loop_switch = d(descriptionMatches=loop_label + ".*", checkable=True)
+                if not loop_switch.exists:
+                    loop_switch = d(textMatches=loop_label + r"\s*$", checkable=True)
+                if loop_switch.exists:
+                    if not loop_switch.info["checked"]:
+                        tapped = True
+                        loop_switch.click()
+                    return tapped
+
+                logger.warning("[%s] Loop video switch or its state not found", serial)
+            except Exception:
+                logger.exception("[%s] Could not enable Loop video", serial)
+            return tapped
 
         # Step 1: Make sure player controls are visible
         for _ in range(2):
@@ -218,9 +251,16 @@ class Adb:
             more_btn.click()
             # Confirm that the submenu opened.
             if more_btn.wait_gone(timeout=3):
+                loop_tapped = try_loop_video and enable_loop_video()
+                if loop_tapped and sheet.wait_gone(timeout=1):
+                    logger.info("[%s] Loop video closed More; reopening for Stats for nerds", serial)
+                    return self.enable_stats_for_nerds(serial, try_loop_video=False)
                 if find_and_click_stats(allow_scroll=True):
                     logger.info("[%s] Stats for nerds enabled (More path)", serial)
                     return True
+                if loop_tapped:
+                    logger.info("[%s] Reopening player menu to find Stats for nerds after Loop video", serial)
+                    return self.enable_stats_for_nerds(serial, try_loop_video=False)
             else:
                 logger.warning("[%s] More menu did not open", serial)
 
