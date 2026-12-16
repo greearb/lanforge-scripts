@@ -88,12 +88,16 @@ class RobotClass:
         if not os.path.exists(file_path):
             return False
 
-        with open(file_path, 'r') as f:
-            run_status = json.load(f)
+        try:
+            with open(file_path, 'r') as f:
+                run_status = json.load(f)
+        except (OSError, ValueError):
+            # webGUI rewrites this file on Stop; a partial read isn't a decision
+            return False
 
-            if 'status' in run_status.keys() and run_status["status"] != "Running":
-                logging.info("Test is stopped by the user")
-                return True
+        if 'status' in run_status.keys() and run_status["status"] != "Running":
+            logging.info("Test is stopped by the user")
+            return True
 
         return False
 
