@@ -99,6 +99,12 @@
     python3 lf_interop_video_streaming.py --mgr 192.168.206.99 --url "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" --media_source hls
     --media_quality 1080P --duration 1m --debug --test_name video_streaming_test --enable_bg_ping --wifi_analysis --upstream eth1
 
+    Example-19:
+    Command Line Interface to run Video Streaming test while the Robot moves through the points (continuous robot run, no band steering)
+    python3 lf_interop_video_streaming.py --mgr 192.168.207.78 --url "https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd" --media_source dash
+    --media_quality 1080P --test_name video_streaming_test --robot_test --robot_ip 192.168.204.76 --coordinate 3,4
+    --measurement_mode continuous --total_cycles 2
+
     SCRIPT CLASSIFICATION: Test
 
     SCRIPT_CATEGORIES:   Performance,  Functional, Report Generation
@@ -186,7 +192,8 @@ class VideoStreamingTest(Realm):
                  coordinate=None,
                  rotation=None,
                  rotation_enabled=None,
-                 angle_list=None, do_bandsteering=False, total_cycles=1, bssids=None, duration_to_skip=None):
+                 angle_list=None, do_bandsteering=False, total_cycles=1, bssids=None, duration_to_skip=None,
+                 measurement_mode="per_point"):
         super().__init__(lfclient_host=host, lfclient_port=8080)
         self.adb_device_list = None
         self.host = host
@@ -255,12 +262,20 @@ class VideoStreamingTest(Realm):
         # Initializing robot test parameters
         self.robot_test = robot_test
         self.vs_data = {}
+        # per-point cycles with at least one sample (only these get a webGUI heatmap)
+        self.vs_measured_cycles = set()
+        # per-point cwd CSV: its current cycle, and earlier cycles' ..._cycle<N>.csv copies
+        self.point_csv_cycle = {}
+        self.point_cycle_csvs = {}
         self.test_stopped = False
         self.do_bandsteering = do_bandsteering
+        # 'per_point' plays the video at each point (and angle), 'continuous' keeps it playing while the robot moves
+        self.measurement_mode = measurement_mode
+        self.is_continuous_run = do_bandsteering or (robot_test and measurement_mode == "continuous")
+        self.total_cycles = max(1, int(total_cycles or 1))
         if robot_test:
             self.robot_ip = robot_ip
             if self.do_bandsteering:
-                self.total_cycles = total_cycles
                 self.bssids = bssids if bssids else []
             self.coordinate = coordinate
             self.rotation = rotation
@@ -451,6 +466,11 @@ class VideoStreamingTest(Realm):
                     continue
         except Exception as e:
             logger.info(f"Exception Occured {e}")
+
+    def clear_counters(self, cx_list):
+        """Zero the CXs' counters before a point / angle, so it doesn't start with the previous one's values"""
+        for cx_name in cx_list:
+            self.json_post("/cli-json/clear_cx_counters", {"cx_name": self.http_profile.created_cx[cx_name]}, debug_=self.debug)
 
     def start_specific(self, cx_start_list):
         logging.info("Setting Cx State to Runnning")
@@ -1341,11 +1361,18 @@ class VideoStreamingTest(Realm):
         except KeyError:
             logger.error("Error: 'interfaces' key not found in port data")
             exit(1)
-        for alias in eid_data["interfaces"]:
+        # json_get returns None when LANforge doesn't answer (e.g. a timeout): use the defaults for this tick
+        if not eid_data:
+            logger.warning("No port data from LANforge, using default signal values for this tick")
+            eid_data = {"interfaces": []}
+        for alias in eid_data.get("interfaces", []):
             for i in alias:
                 # alias[i]['mac'] alias[i]['ssid'] alias[i]['mode'] resource_hw_data['resource']['user']
                 if int(i.split(".")[1]) > 1 and alias[i]["alias"] == 'wlan0':
                     resource_hw_data = self.json_get("/resource/" + i.split(".")[0] + "/" + i.split(".")[1])
+                    if not resource_hw_data:
+                        logger.warning("No resource data for %s from LANforge, using default signal values for it", i)
+                        continue
                     hw_version = resource_hw_data['resource']['hw version']
                     resource_id = int(resource_hw_data['resource']['eid'].split('.')[1])
                     if not hw_version.startswith(('Win', 'Linux', 'Apple')) and resource_id in resource_ids:
@@ -1400,8 +1427,13 @@ class VideoStreamingTest(Realm):
 
         return rssi, tx_rate, bssid, channel
 
+    def robot_stop_requested(self):
+        """True when the webGUI Stop was pressed; always False in standalone runs (no running json)"""
+        return self.robot.runtime_dir is not None and self.robot.check_test_status()
+
     def monitor_for_runtime_csv(self, duration, file_path, individual_df, iteration, actual_start_time, cx_list=None, curr_coordinate=None, curr_rotation=None, monitor_charge_time=None):
         starttime = None
+        eid_data = None
         try:
             if cx_list is None:
                 cx_list = []
@@ -1410,8 +1442,8 @@ class VideoStreamingTest(Realm):
             resource_ids = list(map(int, self.resource_ids.split(',')))
             self.data_for_webui['resources'] = resource_ids
             starttime = datetime.now()
-            if self.do_bandsteering:
-                # bandsteering runs one continuous session, so only set this once
+            if self.is_continuous_run:
+                # a continuous run is one session, so only set this once
                 if self.monitor_start_time is None:
                     self.monitor_start_time = starttime
             else:
@@ -1501,8 +1533,8 @@ class VideoStreamingTest(Realm):
             # Loop until the current time is less than the end time
             while current_time < endtime_check or self.background_run:
                 if self.test_stopped:
-                    # bandsteering re-enters this function per tick, so return now instead of falling through to code that assumes a loop iteration ran
-                    if self.do_bandsteering:
+                    # a continuous run re-enters this function per tick, so return now instead of falling through to code that assumes a loop iteration ran
+                    if self.is_continuous_run:
                         return test_stopped_by_user
                     break
                 if self.robot_test:
@@ -1516,20 +1548,23 @@ class VideoStreamingTest(Realm):
                             # Check battery level: if below 20% robot charges fully before resuming
                             pause, test_stopped_by_user = self.robot.wait_for_battery(stop=self.stop)
                             if test_stopped_by_user:
+                                self.test_stopped = True
                                 break
                             if pause:
                                 # Return robot to the last saved coordinate after charging
-                                reached = self.robot.move_to_coordinate(curr_coordinate)
+                                reached = self.robot.move_to_coordinate(curr_coordinate)[0]
                                 if not reached:
+                                    self.test_stopped = self.test_stopped or self.robot_stop_requested()
                                     test_stopped_by_user = True
                                     break
                                 if self.rotation_enabled:
                                     # Restore robot's previous orientation before resuming the test
                                     rotation_moni = self.robot.rotate_angle(curr_rotation)
                                     if not rotation_moni:
+                                        self.test_stopped = self.test_stopped or self.robot_stop_requested()
                                         test_stopped_by_user = True
                                         break
-                                self.start(False, False)
+                                self.start_specific(cx_list)
                                 pause_end = datetime.now()
                                 charge_pause = pause_end - pause_start
                                 endtime_check = endtime_check + charge_pause
@@ -1556,7 +1591,7 @@ class VideoStreamingTest(Realm):
                     self.data['remaining_time_webGUI'] = ["< 1 min"]
                 else:
                     self.data['remaining_time_webGUI'] = [str(datetime.strptime(self.data['end_time_webGUI'][0], "%Y-%m-%d %H:%M:%S") - datetime.strptime(curr_time, "%Y-%m-%d %H:%M:%S"))]
-                if self.do_bandsteering:
+                if self.is_continuous_run:
                     self.data['remaining_time_webGUI'] = [""]
                 # Get the present time
                 present_time = datetime.now().strftime("%H:%M:%S")
@@ -1625,7 +1660,7 @@ class VideoStreamingTest(Realm):
 
                 individual_df_data.extend([sum(overall_video_rate), present_time, iteration + 1, actual_start_time.strftime('%Y-%m-%d %H:%M:%S'),
                                            self.data['end_time_webGUI'][0], self.data['remaining_time_webGUI'][0], "Running"])
-                if self.robot_test and self.do_bandsteering:
+                if self.robot_test and self.is_continuous_run:
                     robot_x, robot_y, from_coordinate, to_coordinate = self.robot.get_robot_pose()
                     if from_coordinate == to_coordinate:
                         return test_stopped_by_user
@@ -1634,9 +1669,11 @@ class VideoStreamingTest(Realm):
                     individual_df_data.append(self.current_angle)
                 individual_df.loc[len(individual_df)] = individual_df_data
                 new_row_df = individual_df.tail(1)
+                if self.robot_test and not self.is_continuous_run:
+                    self.vs_measured_cycles.add(self.current_cycle)
 
                 # Use a separate CSV file per coordinate for robot test
-                if self.robot_test and not self.do_bandsteering:
+                if self.robot_test and not self.is_continuous_run:
                     csv_filename = f'video_streaming_realtime_data_{self.current_coordinate}.csv'
                 else:
                     csv_filename = 'video_streaming_realtime_data.csv'
@@ -1645,20 +1682,24 @@ class VideoStreamingTest(Realm):
                 new_row_df.to_csv(csv_filename, index=False, mode='a', header=write_header)
 
                 if self.dowebgui:
-                    with open(self.result_dir + "/../../Running_instances/{}_{}_running.json".format(self.host,
-                                                                                                     self.test_name), 'r') as file:
-                        data = json.load(file)
-                        if data["status"] != "Running":
-                            logging.info('Test is stopped by the user')
-                            self.test_stopped = True
-                            test_stopped_by_user = True
-                            if self.do_bandsteering:
-                                return test_stopped_by_user
-                            break
+                    try:
+                        with open(self.result_dir + "/../../Running_instances/{}_{}_running.json".format(self.host,
+                                                                                                         self.test_name), 'r') as file:
+                            data = json.load(file)
+                    except ValueError:
+                        # file is rewritten in place on Stop; partial read -> check again next tick
+                        data = {"status": "Running"}
+                    if data["status"] != "Running":
+                        logging.info('Test is stopped by the user')
+                        self.test_stopped = True
+                        test_stopped_by_user = True
+                        if self.is_continuous_run:
+                            return test_stopped_by_user
+                        break
 
                 if self.dowebgui:
                     # Use a separate CSV file per coordinate for robot test
-                    if self.robot_test and not self.do_bandsteering:
+                    if self.robot_test and not self.is_continuous_run:
                         webgui_csv = '{}/video_streaming_realtime_data_{}.csv'.format(self.result_dir, self.current_coordinate)
                     else:
                         webgui_csv = '{}/video_streaming_realtime_data.csv'.format(self.result_dir)
@@ -1676,8 +1717,11 @@ class VideoStreamingTest(Realm):
                     break
                 if not self.background_run and self.background_run is not None:
                     break
-                if self.do_bandsteering:
+                if self.is_continuous_run:
                     return test_stopped_by_user
+            # continuous run: the route loop writes the single final Stopped row
+            if self.is_continuous_run:
+                return test_stopped_by_user
             present_time = datetime.now().strftime("%H:%M:%S")
             individual_df_data = []
             overall_video_rate = []
@@ -1728,7 +1772,7 @@ class VideoStreamingTest(Realm):
                 individual_df_data.extend([sum(overall_video_rate), present_time, iteration + 1, actual_start_time.strftime('%Y-%m-%d %H:%M:%S'),
                                            self.data['end_time_webGUI'][0], self.data['remaining_time_webGUI'][0], "Stopped"])
 
-            if self.robot_test and self.do_bandsteering:
+            if self.robot_test and self.is_continuous_run:
                 robot_x, robot_y, from_coordinate, to_coordinate = self.robot.get_robot_pose()
                 individual_df_data.extend([robot_x, robot_y, from_coordinate, to_coordinate])
             elif self.robot_test and self.rotation_enabled:
@@ -1740,7 +1784,9 @@ class VideoStreamingTest(Realm):
             if self.dowebgui:
                 if self.robot_test:
                     # Use a separate CSV file per coordinate for robot test
-                    final_row_df.to_csv('{}/video_streaming_realtime_data_{}.csv'.format(self.result_dir, self.current_coordinate), index=False, mode='a', header=False)
+                    webgui_csv = '{}/video_streaming_realtime_data_{}.csv'.format(self.result_dir, self.current_coordinate)
+                    final_row_df.to_csv(webgui_csv, index=False, mode='a',
+                                        header=not (os.path.exists(webgui_csv) and os.path.getsize(webgui_csv) > 0))
                 else:
                     individual_df.to_csv('{}/video_streaming_realtime_data.csv'.format(self.result_dir), index=False)
             else:
@@ -1750,7 +1796,8 @@ class VideoStreamingTest(Realm):
                 else:
                     csv_filename = 'video_streaming_realtime_data.csv'
 
-                final_row_df.to_csv(csv_filename, index=False, mode='a', header=False)
+                final_row_df.to_csv(csv_filename, index=False, mode='a',
+                                    header=not (os.path.exists(csv_filename) and os.path.getsize(csv_filename) > 0))
 
             if self.data['end_time_webGUI'][0] < current_time.strftime('%Y-%m-%d %H:%M:%S'):
                 self.data['end_time_webGUI'] = [current_time.strftime('%Y-%m-%d %H:%M:%S')]
@@ -1923,7 +1970,7 @@ class VideoStreamingTest(Realm):
                 " Total URLs ": total_urls[:ci],
                 " Expected URLs ": test_input_list,
                 " Total Errors ": total_err[:ci],
-                " RSSI (dbm)": ['' if n == 0 else '-' + str(n) + " dbm" for n in rssi_data[:ci]],
+                " RSSI (dbm)": ['' if n == 0 else str(-abs(n)) + " dbm" for n in rssi_data[:ci]],
                 " Link Speed ": tx_rate[:ci],
                 " Status ": pass_fail_list,
                 "Bytes Read (bytes)": max_bytes_rd_list,
@@ -1944,7 +1991,7 @@ class VideoStreamingTest(Realm):
             " Max Video Rate(Mbps) ": max_video_rate[:ci],
             " Total URLs ": total_urls[:ci],
             " Total Errors ": total_err[:ci],
-            " RSSI (dbm)": ['' if n == 0 else '-' + str(n) + " dbm" for n in rssi_data[:ci]],
+            " RSSI (dbm)": ['' if n == 0 else str(-abs(n)) + " dbm" for n in rssi_data[:ci]],
             " Link Speed ": tx_rate[:ci],
             "Bytes Read (bytes)": max_bytes_rd_list,
             'Average Rx Rate (Mbps)': avg_rx_rate_list
@@ -2159,7 +2206,7 @@ class VideoStreamingTest(Realm):
                                                 wait_time_values=wait_time_data[:ci],
                                                 bitrate_values=avg_video_rate[:ci], buffer_values=total_buffer[:ci],
                                                 overall_rating=rating)
-                if self.dowebgui and self.get_live_view and not self.do_bandsteering:
+                if self.dowebgui and self.get_live_view and not self.is_continuous_run:
                     self.add_buffer_and_wait_time_images(report=report)
 
             report.set_obj_html(
@@ -2506,35 +2553,98 @@ class VideoStreamingTest(Realm):
             logging.error("Please provide ssid password and security for configuration of devices")
             exit(1)
 
+    @staticmethod
+    def embedded_image_html(image_path):
+        """A heatmap image embedded in the report (base64), so it shows wherever the report is opened"""
+        with open(image_path, "rb") as image_file:
+            image_base64 = base64.b64encode(image_file.read()).decode("ascii")
+        return (f'<div class="chart-card" style="text-align:center;"><img src="data:image/png;base64,{image_base64}" alt="" '
+                f'style="display:block; margin:0 auto;" /></div>')
+
     def add_buffer_and_wait_time_images(self, report):
         """
         Adds VS buffer and wait time heatmap images to the report for each floor.
         Waits for image generation and inserts them into the report if available.
         """
         if self.dowebgui and self.get_live_view:
-            report.set_custom_html("<h2>No of Buffers and Wait Time %</h2>")
-            report.build_custom()
+            section_title = "No of Buffers and Wait Time %"
+            multi_cycle = self.robot_test and self.total_cycles > 1
+            if not multi_cycle:
+                report.set_custom_html(f"<h2>{section_title}</h2>")
+                report.build_custom()
 
-            for floor in range(int(self.floors)):
-                vs_buffer_image = os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_vs_buffer_{floor + 1}.png")
-                vs_wait_time_image = os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_vs_wait_time_{floor + 1}.png")
+            if not self.robot_test:
+                for floor in range(int(self.floors)):
+                    vs_buffer_image = os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_vs_buffer_{floor + 1}.png")
+                    vs_wait_time_image = os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_vs_wait_time_{floor + 1}.png")
 
-                timeout = 60  # seconds
+                    timeout = 60  # seconds
+                    start_time = time.time()
+
+                    while not (os.path.exists(vs_buffer_image) and os.path.exists(vs_wait_time_image)):
+                        if time.time() - start_time > timeout:
+                            print(f"Timeout: Heatmap images for floor {floor + 1} not found within {timeout} seconds.")
+                            break
+                        time.sleep(1)
+
+                    for image_path in [vs_buffer_image, vs_wait_time_image]:
+                        if os.path.exists(image_path):
+                            report.set_custom_html(self.embedded_image_html(image_path))
+                            report.build_custom()
+                return
+
+            timeout = 60  # seconds, only hit when no capture happened at all
+            grace = 20  # seconds to wait for the other images once the first one lands
+            completed_cycles = set(self.vs_measured_cycles)
+            have_data = bool(completed_cycles)
+
+            def embed_or_placeholder(label, image_path, cycle_ran):
+                if have_data and not cycle_ran:
+                    report.set_custom_html(f'<p><i>{label} is not available - no coordinate was measured in this cycle.</i></p>')
+                elif os.path.exists(image_path):
+                    report.set_custom_html(self.embedded_image_html(image_path))
+                elif not have_data:
+                    report.set_custom_html(f'<p><i>{label} is not available - the test did not complete coordinate measurements.</i></p>')
+                else:
+                    report.set_custom_html(f'<p><i>{label} is not available - the capture may have failed or the browser was closed before it was uploaded.</i></p>')
+                report.build_custom()
+
+            def image_paths(floor, cycle):
+                suffix = f"_cycle{cycle}" if cycle else ""
+                return (os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_vs_buffer_{floor + 1}{suffix}.png"),
+                        os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_vs_wait_time_{floor + 1}{suffix}.png"))
+
+            if have_data:
+                last_cycle = max(completed_cycles) if multi_cycle and completed_cycles else None
+                pending = [p for floor in range(int(self.floors)) for p in image_paths(floor, last_cycle)]
                 start_time = time.time()
-
-                while not (os.path.exists(vs_buffer_image) and os.path.exists(vs_wait_time_image)):
+                while not any(os.path.exists(p) for p in pending):
                     if time.time() - start_time > timeout:
-                        print(f"Timeout: Heatmap images for floor {floor + 1} not found within {timeout} seconds.")
+                        print(f"Timeout: heatmap images not found within {timeout} seconds: {pending}")
                         break
                     time.sleep(1)
+                if any(os.path.exists(p) for p in pending):
+                    grace_end = time.time() + grace
+                    while not all(os.path.exists(p) for p in pending) and time.time() < grace_end:
+                        time.sleep(1)
+                    missing = [p for p in pending if not os.path.exists(p)]
+                    if missing:
+                        print(f"Heatmap: only a partial capture arrived, embedding what exists (missing: {missing})")
+            else:
+                print("No coordinate data - skipping heatmap wait, nothing was ever captured")
 
-                for image_path in [vs_buffer_image, vs_wait_time_image]:
-                    if os.path.exists(image_path):
-                        with open(image_path, "rb") as image_file:
-                            image_base64 = base64.b64encode(image_file.read()).decode("ascii")
-                        report.set_custom_html(
-                            f'<div class="chart-card" style="text-align:center;"><img src="data:image/png;base64,{image_base64}" alt="" style="display:block; margin:0 auto;" /></div>')
+            for floor in range(int(self.floors)):
+                # 1..last cycle that measured something - no empty "Cycle N" sections after a stop
+                last_ran = max(completed_cycles) if completed_cycles else 1
+                for cycle in (range(1, last_ran + 1) if multi_cycle else [None]):
+                    vs_buffer_image, vs_wait_time_image = image_paths(floor, cycle)
+
+                    if multi_cycle:
+                        report.set_custom_html(f"<h2>Cycle {cycle} | {section_title}</h2>")
                         report.build_custom()
+                    cycle_ran = cycle is None or cycle in completed_cycles
+                    embed_or_placeholder("Buffer count", vs_buffer_image, cycle_ran)
+                    embed_or_placeholder("Wait time %", vs_wait_time_image, cycle_ran)
 
     def handle_groups_profiles_config(self):
         config_devices = {}
@@ -2591,7 +2701,7 @@ class VideoStreamingTest(Realm):
     def process_incremental_capacity(self, incremental_capacity_list_values, available_resources, gave_incremental):
         if incremental_capacity_list_values[-1] != len(available_resources):
             logger.error("Incremental capacity doesnt match available devices")
-            if self.postcleanup:
+            if self.postCleanUp:
                 self.postcleanup()
             exit(1)
         # Process resource IDs and incremental values if specified
@@ -2665,9 +2775,11 @@ class VideoStreamingTest(Realm):
             if self.robot_test:
                 test_setup_info["Robot Ip"] = self.robot_ip
                 test_setup_info["Coordinates"] = self.coordinate
-                if self.do_bandsteering:
+                if not self.do_bandsteering:
+                    test_setup_info["Measurement Mode"] = "Continuous" if self.is_continuous_run else "Per point"
+                if self.is_continuous_run or self.total_cycles > 1:
                     test_setup_info["Total Cycles"] = self.total_cycles
-                else:
+                if not self.is_continuous_run:
                     test_setup_info["Duration (min)"] = self.duration
             else:
                 test_setup_info["Duration (min)"] = self.duration
@@ -2829,20 +2941,36 @@ class VideoStreamingTest(Realm):
                 continue
             self.current_coordinate = self.coordinate_list[coordinate]
             csv_suffix = "_{}".format(self.current_coordinate)
-            if self.rotation_enabled:
-                for angle in range(len(self.rotation_list)):
-                    self.current_angle = self.rotation_list[angle]
-                    coord, ang = self.coordinate_list[coordinate], self.rotation_list[angle]
-                    # a stopped test may not have reached every configured angle, so skip missing ones
-                    if ang not in self.vs_data[int(coord)]:
+            for cycle in range(1, self.total_cycles + 1):
+                self.current_cycle = cycle
+                if self.rotation_enabled:
+                    if cycle not in self.vs_data[int(self.current_coordinate)]:
                         continue
-                    self.data = self.vs_data[int(coord)][ang]["self_data"]
+                    for angle in range(len(self.rotation_list)):
+                        self.current_angle = self.rotation_list[angle]
+                        coord, ang = self.coordinate_list[coordinate], self.rotation_list[angle]
+                        # a stopped test may not have reached every configured angle, so skip missing ones
+                        if ang not in self.vs_data[int(coord)][cycle]:
+                            continue
+                        self.data = self.vs_data[int(coord)][cycle][ang]["self_data"]
+                        self.generate_individual_coordinate(report, device_type, username, ssid, mac, channel, mode, rssi, tx_rate, created_incremental_values, keys)
+                else:
+                    if cycle not in self.vs_data[self.coordinate_list[coordinate]]:
+                        continue
+                    self.data = self.vs_data[self.coordinate_list[coordinate]][cycle]["self_data"]
                     self.generate_individual_coordinate(report, device_type, username, ssid, mac, channel, mode, rssi, tx_rate, created_incremental_values, keys)
-                shutil.move('video_streaming_realtime_data{}.csv'.format(csv_suffix), report_path_date_time)
-            else:
-                self.data = self.vs_data[self.coordinate_list[coordinate]]["self_data"]
-                shutil.move('video_streaming_realtime_data{}.csv'.format(csv_suffix), report_path_date_time)
-                self.generate_individual_coordinate(report, device_type, username, ssid, mac, channel, mode, rssi, tx_rate, created_incremental_values, keys)
+
+            # earlier cycles' copies, then the last visit's file (named with its cycle in a multi-cycle run)
+            for cycle_csv in self.point_cycle_csvs.get(str(self.current_coordinate), []):
+                if os.path.exists(cycle_csv):
+                    shutil.move(cycle_csv, report_path_date_time)
+            point_csv = 'video_streaming_realtime_data{}.csv'.format(csv_suffix)
+            if os.path.exists(point_csv):
+                last_cycle = self.point_csv_cycle.get(str(self.current_coordinate))
+                if self.total_cycles > 1 and last_cycle is not None:
+                    shutil.move(point_csv, os.path.join(report_path_date_time, 'video_streaming_realtime_data{}_cycle{}.csv'.format(csv_suffix, last_cycle)))
+                else:
+                    shutil.move(point_csv, report_path_date_time)
         if self.device_issue_log:
             issues_df = pd.DataFrame(self.device_issue_log)
             issues_df.to_csv(os.path.join(report_path_date_time, "clients_issue.csv"), index=False)
@@ -2859,14 +2987,22 @@ class VideoStreamingTest(Realm):
         Returns:
             None
         """
+        multi_cycle = self.total_cycles > 1
         if self.rotation_enabled:
-            data_dict = self.vs_data[int(self.current_coordinate)][self.current_angle].copy()
+            data_dict = self.vs_data[int(self.current_coordinate)][self.current_cycle][self.current_angle].copy()
         else:
-            data_dict = self.vs_data[self.current_coordinate].copy()
+            data_dict = self.vs_data[self.current_coordinate][self.current_cycle].copy()
         if self.rotation_enabled:
             graph_suffix = "_{}_{}".format(self.current_coordinate, self.current_angle)
         else:
             graph_suffix = "_{}".format(self.current_coordinate)
+        if multi_cycle:
+            graph_suffix += "_cycle{}".format(self.current_cycle)
+            visit_heading = f"Coordinate {self.current_coordinate} - Cycle {self.current_cycle}"
+            if self.rotation_enabled:
+                visit_heading += f" - Angle {self.current_angle}°"
+            report.set_custom_html(f"<h2><u>{visit_heading}</u></h2>")
+            report.build_custom()
 
         iterations_before_test_stopped_by_user = data_dict["iterations_before_test_stopped_by_user"]
         realtime_dataset = data_dict["realtime_dataset"]
@@ -2946,10 +3082,12 @@ class VideoStreamingTest(Realm):
             if len(created_incremental_values) > 1:
                 report.set_custom_html(f"<h2><u>Iteration-{iter + 1}</u></h2>")
                 report.build_custom()
+            cycle_text = f" | Cycle: {self.current_cycle}" if multi_cycle else ""
             if self.rotation_enabled:
-                obj_title = f"Realtime Video Rate on Coordinate: {self.current_coordinate} | Rotation Angle: {self.current_angle}°: Number of devices running: {len(device_names_on_running)}"
+                obj_title = (f"Realtime Video Rate on Coordinate: {self.current_coordinate}{cycle_text} | Rotation Angle: {self.current_angle}°: "
+                             f"Number of devices running: {len(device_names_on_running)}")
             else:
-                obj_title = f"Realtime Video Rate on Coordinate: {self.current_coordinate} : Number of devices running: {len(device_names_on_running)}"
+                obj_title = f"Realtime Video Rate on Coordinate: {self.current_coordinate}{cycle_text} : Number of devices running: {len(device_names_on_running)}"
 
             report.set_obj_html(
                 _obj_title=obj_title,
@@ -3051,7 +3189,7 @@ class VideoStreamingTest(Realm):
                 self.add_buffer_and_wait_time_images(report=report)
 
             # Table 1
-            report.set_obj_html("Overall - Detailed Result Table", "The below tables provides detailed information for the Video Streaming test.")
+            report.set_obj_html(f"Overall - Detailed Result Table{cycle_text}", "The below tables provides detailed information for the Video Streaming test.")
             report.build_objective()
             test_data = {
                 "iter": iter,
@@ -3115,13 +3253,15 @@ class VideoStreamingTest(Realm):
                 self.robot.testname = self.test_name
             passed_coord_list = []
             abort = False
-        if self.do_bandsteering:
+        if self.is_continuous_run:
             curr_cycle = 1
             pause_coord, test_stopped_by_user = self.robot.wait_for_battery()
             self.robot.total_cycles = self.total_cycles
             self.robot.coordinate_list = self.coordinate_list
             # To get the coordinates list of the robot  for number of cycles specified by user in bandsteering mode
             coordinate_list_with_robo = self.robot.get_coordinates_list()
+            logger.info("Starting cycle {} of {}".format(curr_cycle, self.total_cycles))
+            # the robot's continuous-move mode
             self.robot.do_bandsteering = True
             self.data = {}
             self.data["start_time_webGUI"] = [datetime.now().strftime('%Y-%m-%d %H:%M:%S')]
@@ -3134,33 +3274,47 @@ class VideoStreamingTest(Realm):
                 logging.info("Test started on Devices with resource Ids : {selected}".format(selected=cx_order_list[i]))
             self.start_specific(cx_order_list[i])
             individual_df = pd.DataFrame(columns=individual_dataframe_columns)
-            for coord in coordinate_list_with_robo:
+            for coord_index, coord in enumerate(coordinate_list_with_robo):
+                # all CXs lost (monitor sets test_stopped): stop driving the route
+                if self.test_stopped:
+                    logger.info("Stopping continuous robot run because all CXs are missing or the test was stopped.")
+                    break
                 try:
                     #  To check for battery level before moving to next coordinate and also monitor cx while moving to next coordinate in bandsteering mode
                     pause, stopped, all_data_frames = self.robot.wait_for_battery(
                         monitor_function=lambda: self.monitor_for_runtime_csv(
                             args.duration, file_path, individual_df, i, actual_start_time, cx_order_list[i]))
-                    if stopped:
+                    if stopped or self.test_stopped:
                         break
                     # Moving to next coordinate and also monitor cx while moving to next coordinate in bandsteering mode
                     matched, abort, all_data_frames = self.robot.move_to_coordinate(
                         coord, monitor_function=lambda: self.monitor_for_runtime_csv(
                             args.duration, file_path, individual_df, i, actual_start_time, cx_order_list[i]))
                 except RuntimeError as e:
-                    logger.debug("Stopping bandsteering test: %s", e)
+                    logger.debug("Stopping continuous robot run: %s", e)
                     # no devices ever responded; stop the test and report with the data collected so far
                     self.test_stopped = True
                     if self.robot_test:
                         self.robot.update_nav_data_for_all_cxs_stopped()
                     break
-                if coord == self.coordinate_list[0]:
+                if abort or self.test_stopped:
+                    break
+                if coord == self.coordinate_list[0] and coord_index > 0:
+                    logger.info("Completed cycle {} of {}".format(curr_cycle, self.total_cycles))
                     curr_cycle += 1
+                    # nav current_cycle for the webGUI's "Cycle X of Y" (move_to_coordinate writes it on every move)
+                    self.robot.current_cycle = min(curr_cycle, self.total_cycles)
                     if curr_cycle > int(self.total_cycles):
                         logger.info("Completed all {} cycles".format(self.total_cycles))
                     else:
-                        logger.info("current cycle {}".format(curr_cycle))
-                if abort:
-                    break
+                        logger.info("Starting cycle {} of {}".format(curr_cycle, self.total_cycles))
+            # no sample collected (no reachable point, or stopped / all CXs lost before the first tick):
+            # clean up and fail like throughput instead of crashing inside generate_report
+            if len(individual_df) == 0:
+                self.stop()
+                if self.postCleanUp:
+                    self.postcleanup()
+                raise RuntimeError("No continuous robot run monitoring data was collected.")
             # add last entry in the csv, skipping if no data was ever collected
             if len(individual_df) > 0:
                 last_idx = individual_df.index[-1]
@@ -3175,13 +3329,18 @@ class VideoStreamingTest(Realm):
             test_setup_info = self.create_test_setup_info(media_source=self.media_source_name, media_quality=self.media_quality_name)
             date = str(datetime.now()).split(",")[0].replace(" ", "-").split(".")[0]
             self.generate_report(date, [0], test_setup_info=test_setup_info, realtime_dataset=individual_df, iot_summary=None)
-            if self.postcleanup:
+            if self.postCleanUp:
                 self.postcleanup()
 
             if args.dowebgui:
                 self.copy_reports_to_home_dir()
             exit()
-        for coordinate in coord_list:
+        self.robot.total_cycles = self.total_cycles
+        for visit_index, coordinate in enumerate(coord_list * self.total_cycles):
+            self.current_cycle = (visit_index // len(coord_list)) + 1
+            self.robot.current_cycle = self.current_cycle
+            if self.total_cycles > 1 and visit_index % len(coord_list) == 0:
+                logger.info("Starting cycle {} of {}".format(self.current_cycle, self.total_cycles))
             if self.test_stopped:
                 break
             if self.robot_ip:
@@ -3200,6 +3359,24 @@ class VideoStreamingTest(Realm):
                 if not matched:
                     continue
                 passed_coord_list.append(coordinate)
+
+                # cwd copy of this point's CSV: a file left by an earlier run that never built its report is deleted;
+                # on a revisit the previous cycle's rows are set aside as ..._<coord>_cycle<N>.csv
+                point_csv = 'video_streaming_realtime_data_{}.csv'.format(coordinate)
+                if os.path.exists(point_csv):
+                    prev_cycle = self.point_csv_cycle.get(str(coordinate))
+                    if prev_cycle is None:
+                        os.remove(point_csv)
+                    else:
+                        cycle_csv = 'video_streaming_realtime_data_{}_cycle{}.csv'.format(coordinate, prev_cycle)
+                        os.replace(point_csv, cycle_csv)
+                        self.point_cycle_csvs.setdefault(str(coordinate), []).append(cycle_csv)
+                self.point_csv_cycle[str(coordinate)] = self.current_cycle
+
+                if self.total_cycles > 1 and self.dowebgui:
+                    webgui_csv = '{}/video_streaming_realtime_data_{}.csv'.format(self.result_dir, coordinate)
+                    # header only: the webGUI's pd.read_csv fails on a 0-byte file until the first row
+                    pd.DataFrame(columns=individual_dataframe_columns).to_csv(webgui_csv, index=False)
                 coordinate_df = pd.DataFrame(columns=individual_dataframe_columns)
                 if matched:
                     self.current_coordinate = coordinate
@@ -3209,6 +3386,7 @@ class VideoStreamingTest(Realm):
                         self.data["start_time_webGUI"] = [datetime.now().strftime('%Y-%m-%d %H:%M:%S')]
                         end_time_webGUI = (datetime.now() + timedelta(minutes=int(args.duration))).strftime('%Y-%m-%d %H:%M:%S')
                         self.data['end_time_webGUI'] = [end_time_webGUI]
+                        self.clear_counters(cx_order_list[i])
                         self.start_specific(cx_order_list[i])
                         if cx_order_list[i]:
                             logging.info("Test started on Devices with resource Ids : {selected}".format(selected=cx_order_list[i]))
@@ -3255,12 +3433,12 @@ class VideoStreamingTest(Realm):
                             iterations_before_test_stopped_by_user.append(i)
                             params = self.build_report_params_for_robo(args, cx_order_list, coordinate_df, iterations_before_test_stopped_by_user)
                             params["self_data"] = self.data.copy()
-                            self.vs_data[self.current_coordinate] = params
+                            self.vs_data.setdefault(self.current_coordinate, {})[self.current_cycle] = params
                             break
                         self.stop()
                         params = self.build_report_params_for_robo(args, cx_order_list, coordinate_df, iterations_before_test_stopped_by_user)
                         params["self_data"] = self.data.copy()
-                        self.vs_data[self.current_coordinate] = params
+                        self.vs_data.setdefault(self.current_coordinate, {})[self.current_cycle] = params
 
                     # if rotation mode
                     else:
@@ -3272,22 +3450,26 @@ class VideoStreamingTest(Realm):
                             # Check battery level: if below 20% robot charges fully before resuming
                             pause_angle, test_stopped_by_user = self.robot.wait_for_battery(stop=self.stop)
                             if test_stopped_by_user:
+                                self.test_stopped = True
                                 break
                             if pause_angle:
                                 # Return robot to the last saved coordinate after charging
-                                reached = self.robot.move_to_coordinate(coordinate)
+                                reached = self.robot.move_to_coordinate(coordinate)[0]
                                 if not reached:
+                                    self.test_stopped = self.robot_stop_requested()
                                     test_stopped_by_user = True
                                     break
                             final_angle = angle
                             # Rotate the robot to the given rotation
                             rotation = self.robot.rotate_angle(self.rotation_list[angle])
                             if not rotation:
+                                self.test_stopped = self.robot_stop_requested()
                                 exit_from_monitor = True
                             if exit_from_monitor:
                                 break
                             if final_angle not in self.last_rotated_angles:
                                 self.last_rotated_angles.append(final_angle)
+                            self.clear_counters(cx_order_list[i])
                             self.start_specific(cx_order_list[i])
                             monitor_charge_time = datetime.now()
                             if cx_order_list[i]:
@@ -3362,28 +3544,44 @@ class VideoStreamingTest(Realm):
                                 iterations_before_test_stopped_by_user.append(i)
                                 params = self.build_report_params_for_robo(args, cx_order_list, individual_df, iterations_before_test_stopped_by_user)
                                 params["self_data"] = self.data.copy()
-                                if int(coordinate) not in self.vs_data:
-                                    self.vs_data[int(coordinate)] = {}
-                                self.vs_data[int(coordinate)][self.rotation_list[angle]] = params
+                                self.vs_data.setdefault(int(coordinate), {}).setdefault(self.current_cycle, {})[self.rotation_list[angle]] = params
                                 break
                             self.stop()
                             params = self.build_report_params_for_robo(args, cx_order_list, individual_df, iterations_before_test_stopped_by_user)
                             params["self_data"] = self.data.copy()
-                            if int(coordinate) not in self.vs_data:
-                                self.vs_data[int(coordinate)] = {}
-                            self.vs_data[int(coordinate)][self.rotation_list[angle]] = params
+                            self.vs_data.setdefault(int(coordinate), {}).setdefault(self.current_cycle, {})[self.rotation_list[angle]] = params
+        # a Stop breaks out before the visit's self.stop(); clean up before the webGUI frees the devices
+        self.stop()
+        if self.postCleanUp:
+            self.postcleanup()
         test_setup_info = self.create_test_setup_info(media_source=self.media_source_name, media_quality=self.media_quality_name)
         if self.dowebgui:
-            self.copy_reports_to_home_dir()
             with open(nav_data, 'r') as x:
                 navdata = json.load(x)
                 navdata['status'] = ''
                 navdata['Canbee_location'] = ''
                 navdata['Canbee_angle'] = ''
                 navdata['Test_status'] = 'Completed'
+                # last cycle that measured a point (a stop at a cycle boundary must not count the next one)
+                navdata['current_cycle'] = max(self.vs_measured_cycles, default=1)
+                navdata['total_cycles'] = self.total_cycles
             with open(nav_data, 'w') as x:
                 json.dump(navdata, x, indent=4)
-        self.generate_report_for_robo(test_setup_info, passed_coordinates=passed_coord_list)
+        # report_generated tells the webGUI when the report is on disk (Test_status=Completed is only "measurements done")
+        report_generated = False
+        try:
+            self.generate_report_for_robo(test_setup_info, passed_coordinates=passed_coord_list)
+            if self.dowebgui:
+                # copying to home directory i.e home/user_name
+                self.copy_reports_to_home_dir()
+            report_generated = True
+        finally:
+            if self.dowebgui:
+                with open(nav_data, 'r') as x:
+                    navdata = json.load(x)
+                navdata['report_generated'] = report_generated
+                with open(nav_data, 'w') as x:
+                    json.dump(navdata, x, indent=4)
 
     def build_iot_report_section(self, report, iot_summary):
         """
@@ -3715,6 +3913,12 @@ def main():
         python3 lf_interop_video_streaming.py --mgr 192.168.206.99 --url "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" --media_source hls
         --media_quality 1080P --duration 1m --debug --test_name video_streaming_test --enable_bg_ping --wifi_analysis --upstream eth1
 
+    Example-19:
+    Command Line Interface to run Video Streaming test while the Robot moves through the points (continuous robot run, no band steering)
+    python3 lf_interop_video_streaming.py --mgr 192.168.207.78 --url "https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd" --media_source dash
+    --media_quality 1080P --test_name video_streaming_test --robot_test --robot_ip 192.168.204.76 --coordinate 3,4
+    --measurement_mode continuous --total_cycles 2
+
         SCRIPT CLASSIFICATION: Test
 
         SCRIPT_CATEGORIES:   Performance,  Functional, Report Generation
@@ -3842,7 +4046,11 @@ def main():
                           help='Comma-separated list of device counts to incrementally test (e.g., "1,3,5")')
     optional.add_argument('--do_bandsteering', help='Enable bandsteering', action='store_true')
     optional.add_argument('--bssids', type=str, help='Comma separated list of BSSIDs to be used for the test', default="")
-    optional.add_argument('--total_cycles', help='Enable bandsteering', default="1")
+    optional.add_argument('--measurement_mode', choices=['per_point', 'continuous'], default='per_point',
+                          help="Robot measurement mode: 'per_point' plays the video at each point (and angle) for --duration, "
+                               "'continuous' keeps it playing while the robot moves through the points --total_cycles times "
+                               "(no rotation; --duration is not used)")
+    optional.add_argument('--total_cycles', help='No of cycles: how many times a robot test repeats the coordinate list', default="1")
     optional.add_argument('--wifi_analysis',
                           action='store_true',
                           help='Analyze real-client wifi-msgs (connects/disconnects/scans/association rejections) '
@@ -3924,11 +4132,19 @@ def main():
     test_stopped_by_user = False
     angle_list = []
 
+    # a continuous robot run keeps playing while the robot moves: it never rotates
+    if args.robot_test and args.rotation and (args.do_bandsteering or args.measurement_mode == "continuous"):
+        logging.warning("--rotation is ignored in a continuous robot run")
+        args.rotation = ""
+
     if args.rotation:
         angle_list = args.rotation.split(',')
         rotation_enabled = True
 
     logger = logging.getLogger(__name__)
+    # a continuous robot run lasts until the robot finishes its cycles, so --duration is optional (default 1m)
+    if not args.duration and args.robot_test and (args.do_bandsteering or args.measurement_mode == "continuous"):
+        args.duration = "1m"
     # Parsing test_duration
     if args.duration.endswith('s') or args.duration.endswith('S'):
         args.duration = round(int(args.duration[0:-1]) / 60, 2)
@@ -3964,7 +4180,8 @@ def main():
                              do_bandsteering=args.do_bandsteering,
                              total_cycles=args.total_cycles,
                              bssids=args.bssids.split(",") if args.bssids else [],
-                             duration_to_skip=args.duration_to_skip
+                             duration_to_skip=args.duration_to_skip,
+                             measurement_mode=args.measurement_mode
                              )
     # preserve the human-readable names so the report shows e.g. "Hls" instead of the numeric code "3"
     obj.media_source_name = media_source
@@ -4182,7 +4399,7 @@ def main():
 
     individual_dataframe_columns.extend(['overall_video_format_bitrate', 'timestamp', 'iteration', 'start_time', 'end_time', 'remaining_Time', 'status'])
     # Add Robot related columns if robot testing is enabled
-    if args.robot_test and args.do_bandsteering:
+    if args.robot_test and (args.do_bandsteering or args.measurement_mode == "continuous"):
         individual_dataframe_columns.extend(['Robot X', 'Robot Y', 'From Coordinate', 'To Coordinate'])
     elif args.robot_test and args.rotation:
         individual_dataframe_columns.append('angle')
