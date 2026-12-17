@@ -15,6 +15,12 @@
   - [Multicast](#multicast)
   - [Generic commands](#generic-commands)
   - [Port reset](#port-reset)
+- [L4 Toolbox](#l4-toolbox)
+  - [L4 subcommands](#l4-subcommands)
+  - [HTTP](#http)
+  - [FTP](#ftp)
+  - [L4 example script](#l4-example-script)
+- [Supported Functionality](#supported-functionality)
 
 **NOTE:** These examples require the environment variable `LF_SCRIPTS` to exist and point to the LANforge scripts base directory.
 
@@ -26,17 +32,19 @@ LF_SCRIPTS=/home/lanforge/scripts ./query_all_ports.py
 
 ## Example Scripts
 
-| Script                                                             | Purpose                                                                   |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------- |
-| [`lf_l3_toolbox.py`](./lf_l3_toolbox.py)                           | Modular L3 toolbox: create stations/CXs, run, collect CSV (CLI + module). |
-| [`lf_l3_toolbox_example.sh`](./lf_l3_toolbox_example.sh)           | Example shell script chaining `lf_l3_toolbox.py` steps into a test.       |
-| [`lf_l3_toolbox_ping_example.sh`](./lf_l3_toolbox_ping_example.sh) | Example ping test: create stations, ping, gather stats to CSV, clean up.  |
-| [`query_all_ports.py`](./query_all_ports.py)                       | Query and display basic port data for all ports.                          |
-| [`query_json_endpoint.py`](./query_json_endpoint.py)               | Query and display data for arbitrary LANforge API JSON endpoints.         |
-| [`query_metrics.py`](./query_metrics/query_metrics.py)             | Query and display data for LANforge ports, CXs, and vAP stations.         |
-| [`query_specific_port.py`](./query_specific_port.py)               | Query and display variable data for a specific port.                      |
-| [`query_vap_stations.py`](./query_all_vap_stations.py)             | Query and display stations associated to all LANforge vAPs.               |
-| [`visualize_latency.py`](./visualize_latency.py)                   | Query and visualize latency for a specific endpoint.                      |
+| Script                                                             | Purpose                                                                           |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
+| [`lf_l3_toolbox.py`](./lf_l3_toolbox.py)                           | Modular L3 toolbox: create stations/CXs, run, collect CSV (CLI + module).         |
+| [`lf_l3_toolbox_example.sh`](./lf_l3_toolbox_example.sh)           | Example shell script chaining `lf_l3_toolbox.py` steps into a test.               |
+| [`lf_l3_toolbox_ping_example.sh`](./lf_l3_toolbox_ping_example.sh) | Example ping test: create stations, ping, gather stats to CSV, clean up.          |
+| [`lf_l4_toolbox.py`](./lf_l4_toolbox.py)                           | Modular L4 toolbox: HTTP and FTP tests from stations, collect CSV (CLI + module). |
+| [`lf_l4_toolbox_example.sh`](./lf_l4_toolbox_example.sh)           | Example L4 test: create a station, HTTP (and optionally FTP) test, CSV, clean up. |
+| [`query_all_ports.py`](./query_all_ports.py)                       | Query and display basic port data for all ports.                                  |
+| [`query_json_endpoint.py`](./query_json_endpoint.py)               | Query and display data for arbitrary LANforge API JSON endpoints.                 |
+| [`query_metrics.py`](./query_metrics/query_metrics.py)             | Query and display data for LANforge ports, CXs, and vAP stations.                 |
+| [`query_specific_port.py`](./query_specific_port.py)               | Query and display variable data for a specific port.                              |
+| [`query_vap_stations.py`](./query_all_vap_stations.py)             | Query and display stations associated to all LANforge vAPs.                       |
+| [`visualize_latency.py`](./visualize_latency.py)                   | Query and visualize latency for a specific endpoint.                              |
 
 ## L3 Toolbox
 
@@ -302,3 +310,142 @@ and re-associates. `--wait_ip` waits until each has an IP address again.
 ```Bash
 $TB reset_ports --stations @stations.txt --wait_ip
 ```
+
+## L4 Toolbox
+
+[`lf_l4_toolbox.py`](./lf_l4_toolbox.py) provides Layer-4 (HTTP and FTP) building blocks in the
+same style as the L3 toolbox: each subcommand performs one step and exits with 0 or 1, names
+are passed between steps with `--out_file` and `@file`, and the same steps are available from
+Python through the `L4Toolbox` class (which extends `L3Toolbox`). It needs
+`lf_l3_toolbox.py` in the same directory.
+
+The station commands (`create_stations`, `get_stations`, `del_stations`, `stations_up`,
+`stations_down`, `reset_ports`) are the same as in the L3 toolbox and can be run from
+`lf_l4_toolbox.py` too. Browser and video tests are not included yet.
+
+The server is usually a LANforge port such as `1.1.eth2`. HTTP is served by LANforge's nginx
+(`/usr/local/lanforge/nginx/html`, which has test files such as `10m.bin`) and FTP by vsftpd
+(user `lanforge` / `lanforge` sees `/home/lanforge`). When `--server` is a port EID,
+`create_http` / `create_ftp` turn that port's HTTP or FTP service on first; use
+`--no_enable_server` to skip this, or `server_services` to turn the services on or off as a
+separate step:
+
+```Bash
+$TB server_services --port 1.1.eth2 --http on --ftp on
+$TB server_services --port 1.1.eth2 --ftp off
+```
+
+### L4 subcommands
+
+| Subcommand        | Purpose                                                                                  |
+| ----------------- | ---------------------------------------------------------------------------------------- |
+| `server_services` | Turn the HTTP (nginx) and/or FTP (vsftpd) service on or off on a LANforge port           |
+| `create_http`     | Create one HTTP cross-connect per station (download or upload)                           |
+| `create_ftp`      | Create one FTP cross-connect per station (download or upload)                            |
+| `start_cx`        | Start L4 cross-connects                                                                  |
+| `monitor`         | Sample L4 stats to `<tag>_l4.csv` (and station stats to `<tag>_port.csv`) for a duration |
+| `stop_cx`         | Stop L4 cross-connects                                                                   |
+| `del_cx`          | Delete L4 cross-connects and their endpoints                                             |
+| `list_l4`         | List L4 endpoints with their status, URLs completed and errors                           |
+
+Common options for `create_http` / `create_ftp`: `--server` (port EID, IP or hostname),
+`--path`, `--direction dl|ul`, `--requests_per_ten` (URLs per station per 10 minutes; 600 =
+one per second), `--max_speed` (rate cap per station, e.g. `5M`), `--timeout_ms`,
+`--l4_prefix`, `--cx_names`, `--replace` and `--out_file`. `--url` takes a full LANforge URL
+spec instead, e.g. `'dl http://192.168.50.217/10m.bin /dev/null'`.
+
+`monitor` writes one row per sample per CX with `total-urls`, `urls/s`, `bytes-rd`, `bytes-wr`,
+`rx rate`, `tx rate`, URL completion time (`uc-avg`, `uc-min`, `uc-max`), `dns-avg`, `fb-avg`
+and the error counters (`total-err`, `!conn`, `timeout`, `nf (4xx)`, `bad-url`, ...). At the end
+it logs URLs completed, bytes, average rates, URL time and errors for each CX, as a warning if
+there were errors or no URLs completed.
+
+### HTTP
+
+```Bash
+TB="./lf_l4_toolbox.py --mgr 192.168.50.103"
+$TB create_stations --radio 1.1.wiphy3 --num_stations 1 --ssid ax1800_2g \
+    --passwd lf_ax1800_2g --security wpa2 --replace --out_file stations.txt
+$TB create_http --stations @stations.txt --server 1.1.eth2 --path /10m.bin --replace --out_file http.txt
+# http.txt:
+#   http-sta0000
+$TB start_cx --cx @http.txt
+$TB monitor --cx @http.txt --stations @stations.txt --duration 30 --csv_dir ./out --tag http
+$TB stop_cx --cx @http.txt
+$TB del_cx --cx @http.txt
+```
+
+### FTP
+
+Download a file from the server's FTP service, or upload a file that is on the LANforge. The
+FTP service on `--server` is turned on automatically:
+
+```Bash
+# download /home/lanforge/large-file.bin (create it first, e.g.
+#   dd if=/dev/urandom of=/home/lanforge/large-file.bin bs=1k count=10240)
+$TB create_ftp --stations @stations.txt --server 1.1.eth2 --path /large-file.bin --replace --out_file ftp.txt
+
+# upload: send /home/lanforge/large-file.bin to the server as /tmp/upload.bin
+$TB create_ftp --stations @stations.txt --server 1.1.eth2 --direction ul \
+    --path /tmp/upload.bin --local_file /home/lanforge/large-file.bin --replace --out_file ftp_ul.txt
+```
+
+Then `start_cx`, `monitor`, `stop_cx` and `del_cx` with `--cx @ftp.txt` as for HTTP.
+
+### L4 example script
+
+[`lf_l4_toolbox_example.sh`](./lf_l4_toolbox_example.sh) runs a complete L4 test: create a
+station, run an HTTP download test, optionally an FTP download test, write CSV results to
+`./l4tb_results`, and clean up.
+
+```Bash
+./lf_l4_toolbox_example.sh [mgr] [server] [radio] [duration] [ftp] [cleanup]
+
+# Example: BE200 station, HTTP only, 30 seconds, clean up
+./lf_l4_toolbox_example.sh 192.168.50.103 1.1.eth2 1.1.wiphy3 30 no yes 2>&1 | tee l4.txt
+```
+
+## Supported Functionality
+
+Status as of 2026-12-13. "Tested" means run against a LANforge system (5.5.4) with a BE200
+station on an AX1800 AP.
+
+### lf_l3_toolbox.py (Layer 3)
+
+| Area            | Commands                                                                                                  | Tested                        |
+| --------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| Stations        | `create_stations`, `get_stations` (use existing), `del_stations`                                          | Yes                           |
+| Admin up / down | `stations_up`, `stations_down` (aliases `ports_up`, `ports_down`)                                         | Not yet                       |
+| Port reset      | `reset_ports` (re-associate, optionally wait for IP)                                                      | Yes                           |
+| UDP / TCP       | `create_cx` with `lf_udp`, `lf_tcp`, `lf_udp6`, `lf_tcp6`                                                 | UDP yes; TCP and IPv6 not yet |
+| QoS             | `create_cx --tos BK,BE,VI,VO,Voice,Video` or a number (one CX per ToS)                                    | Yes                           |
+| Multicast       | `create_mcast` (one transmitter, one receiver per station)                                                | Yes                           |
+| Ping            | `create_ping` (`lfping` to an IP or port)                                                                 | Yes                           |
+| Generic         | `create_generic --cmd '...'` (any command on each station)                                                | Yes                           |
+| Run and collect | `start_cx`, `stop_cx`, `del_cx`, `list_cx`, `monitor` (`_cx`, `_endp`, `_ping`, `_port` CSVs and summary) | Yes                           |
+
+Example scripts: `lf_l3_toolbox_example.sh` (UDP then TCP), `lf_l3_toolbox_ping_example.sh`.
+
+### lf_l4_toolbox.py (Layer 4)
+
+| Area            | Commands                                                                                                       | Tested  |
+| --------------- | -------------------------------------------------------------------------------------------------------------- | ------- |
+| Stations        | Same as L3 (handled by `lf_l3_toolbox.py`)                                                                     | As L3   |
+| Server services | `server_services` (HTTP / FTP on or off on a port); also done automatically by `create_http` / `create_ftp`    | Not yet |
+| HTTP            | `create_http` (download or upload, request rate, speed cap, https)                                             | Not yet |
+| FTP             | `create_ftp` (download or upload, user and password)                                                           | Not yet |
+| Run and collect | `start_cx`, `stop_cx`, `del_cx`, `list_l4`, `monitor` (`_l4` CSV with URLs, bytes, rates, URL time and errors) | Not yet |
+
+Example script: `lf_l4_toolbox_example.sh`.
+
+### Common to both
+
+- Each command performs one step and exits with 0 on success or 1 on failure.
+- Names are passed between steps with `--out_file` and `@file`.
+- `--replace` deletes and recreates stations, CXs or endpoints that already exist.
+- Every command has `--help` with a description of each option, plus `--help_summary`.
+- The same steps are available from Python (`L3Toolbox`, `L4Toolbox`).
+
+### Not supported yet
+
+- Browser and video tests (Layer 4).

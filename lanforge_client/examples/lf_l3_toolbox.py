@@ -649,7 +649,7 @@ class L3Toolbox:
         ip = port.get("ip")
         if not ip or ip == "0.0.0.0":
             raise ToolboxError(f"destination port {eid} has no IP")
-        logger.info(f"ping destination {eid} -> {ip}")
+        logger.info(f"destination {eid} -> {ip}")
         return ip
 
     def create_ping(self, stations: list, dest: str, interval: float = 1.0,
