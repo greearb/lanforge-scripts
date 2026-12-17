@@ -4952,6 +4952,8 @@ def main():
             exit(0)
 
         account_id = client_id = client_secret = None  # resolved first: no point reaching LANforge without them
+        if args.do_webUI:
+            args.api_stats_collection = True
         if args.api_stats_collection:
             if args.env_file:
                 if not os.path.exists(args.env_file):
