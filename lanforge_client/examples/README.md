@@ -378,11 +378,17 @@ $TB del_cx --cx @http.txt
 ### FTP
 
 Download a file from the server's FTP service, or upload a file that is on the LANforge. The
-FTP service on `--server` is turned on automatically:
+FTP service on `--server` is turned on automatically, but the file to transfer must already
+exist on the LANforge. Create a 10 MB test file there first (run this on the LANforge):
 
 ```Bash
-# download /home/lanforge/large-file.bin (create it first, e.g.
-#   dd if=/dev/urandom of=/home/lanforge/large-file.bin bs=1k count=10240)
+dd if=/dev/urandom of=/home/lanforge/large-file.bin bs=1k count=10240
+```
+
+Then create the FTP CXs:
+
+```Bash
+# download /home/lanforge/large-file.bin
 $TB create_ftp --stations @stations.txt --server 1.1.eth2 --path /large-file.bin --replace --out_file ftp.txt
 
 # upload: send /home/lanforge/large-file.bin to the server as /tmp/upload.bin
@@ -403,6 +409,16 @@ station, run an HTTP download test, optionally an FTP download test, write CSV r
 
 # Example: BE200 station, HTTP only, 30 seconds, clean up
 ./lf_l4_toolbox_example.sh 192.168.50.103 1.1.eth2 1.1.wiphy3 30 no yes 2>&1 | tee l4.txt
+
+# Example: HTTP and FTP
+./lf_l4_toolbox_example.sh 192.168.50.103 1.1.eth2 1.1.wiphy3 30 yes yes 2>&1 | tee l4.txt
+```
+
+The FTP test (`[ftp]` = `yes`, default `no`) downloads `/home/lanforge/large-file.bin`, so
+create that file on the LANforge first:
+
+```Bash
+dd if=/dev/urandom of=/home/lanforge/large-file.bin bs=1k count=10240
 ```
 
 ## Supported Functionality

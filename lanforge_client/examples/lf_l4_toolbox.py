@@ -494,6 +494,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     _sub(sub, "list_l4", "list L4 endpoints and their status",
          "List every L4 endpoint on the system with its status, URLs completed and errors.", ["list_l4"])
+
+    l3_sub = next(a for a in l3.build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    overrides = {n: l3_sub.choices[n] for n in STATION_COMMANDS if n in l3_sub.choices}
+    parser.epilog = l3.command_options_text(parser, overrides) + parser.epilog
     return parser
 
 

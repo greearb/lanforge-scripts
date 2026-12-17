@@ -1175,6 +1175,30 @@ def _sub(sub, name, help_text, description, examples, aliases=()):
                           description=description, epilog=epilog)
 
 
+def command_options_text(parser: argparse.ArgumentParser, overrides: dict = None) -> str:
+    """Every subcommand's options, formatted like --help, for the main --help.
+
+    overrides maps a subcommand name to another parser to describe it (used by
+    lf_l4_toolbox.py for the station commands it hands to this script)."""
+    overrides = overrides or {}
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    out, seen = ["command options (also shown by '<command> --help'):"], set()
+    for name, sp in sub.choices.items():
+        sp = overrides.get(name, sp)
+        if id(sp) in seen:
+            continue  # alias, e.g. ports_up
+        seen.add(id(sp))
+        actions = [a for a in sp._actions if not isinstance(a, argparse._HelpAction)]
+        fmt = argparse.HelpFormatter(prog=name, width=100, max_help_position=30)
+        if actions:
+            fmt.add_arguments(actions)
+            body = fmt.format_help().rstrip("\n")
+        else:
+            body = "(no options)"
+        out.append(f"\n  {name}:\n" + "\n".join("    " + ln if ln else ln for ln in body.split("\n")))
+    return "\n".join(out) + "\n\n"
+
+
 def _doc_examples() -> str:
     """The EXAMPLE section of the module docstring, evenly indented, for --help."""
     text = __doc__.split("EXAMPLE:")[1].split("EXIT CODE:")[0]
@@ -1418,6 +1442,7 @@ def build_parser() -> argparse.ArgumentParser:
     _sub(sub, "list_cx", "list existing CXs and their state",
          "List every cross-connect on the system with its state and type.", ["list_cx"])
 
+    parser.epilog = command_options_text(parser) + parser.epilog
     return parser
 
 
