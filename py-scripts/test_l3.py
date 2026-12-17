@@ -7578,9 +7578,9 @@ class L3VariableTime(Realm):
         report.set_table_dataframe(dataframe)
         report.rating_build_table("Rating", {label: color for _, label, color in self.SCORE_RATING_BANDS})
 
-    def _finish_multicast_report(self, report, client_rows, unique_clients, add_heatmaps=False):
-        """Add Wi-Fi analysis, background ping results, the WebGUI heatmaps (add_heatmaps),
-        test configuration, and the device summary, then write the multicast HTML and PDF reports.
+    def _finish_multicast_report(self, report, client_rows, unique_clients):
+        """Add Wi-Fi analysis, background ping results, test configuration, and
+        the device summary, then write the multicast HTML and PDF reports.
         """
         intended_dl_list = [row['intended_dl_mbps'] for row in client_rows]
 
@@ -7590,10 +7590,6 @@ class L3VariableTime(Realm):
         # Connectivity-vs-time graph + ping stats table
         if self.background_ping:
             self.background_ping.add_background_ping_to_report(report)
-
-        # Heatmaps from the WebGUI, last before Test Configuration
-        if add_heatmaps:
-            self.add_live_view_images_to_report(report)
 
         # Test Configuration
         report_test_duration = self.actual_test_duration_display if self.need_endps_stopped else self.test_duration
@@ -7662,6 +7658,10 @@ class L3VariableTime(Realm):
         client_rows = self._multicast_client_rows()
         unique_clients = self._unique_multicast_clients(client_rows)
 
+        # Heatmaps from the WebGUI (Testhouse scenario run)
+        if self.dowebgui and self.get_live_view:
+            self.add_live_view_images_to_report(report)
+
         self._add_multicast_results_section(report, client_rows, unique_clients)
 
         # Band steering (BSSID changes while the robot moves)
@@ -7672,9 +7672,7 @@ class L3VariableTime(Realm):
         if iot_summary:
             self.build_iot_report_section(report, iot_summary)
 
-        # Heatmaps from the WebGUI (Testhouse scenario run) go last, just before Test Configuration
-        self._finish_multicast_report(report, client_rows, unique_clients,
-                                      add_heatmaps=self.dowebgui and self.get_live_view)
+        self._finish_multicast_report(report, client_rows, unique_clients)
 
     def _robot_position_rows(self, result, client_rows):
         """Build client rows for one robot coordinate and angle.
@@ -7704,9 +7702,9 @@ class L3VariableTime(Realm):
     def generate_multicast_report_robo(self, iot_summary=None):
         """Generate the modern multicast HTML and PDF report for robot coordinate/angle runs.
 
-        Include separate results for each coordinate and angle: verdict, key findings,
-        throughput and RSSI graphs, and client tables. Finish with shared Wi-Fi analysis,
-        background ping results, the available WebGUI heatmaps, test configuration,
+        Include available WebGUI heatmaps and separate results for each coordinate
+        and angle: verdict, key findings, throughput and RSSI graphs, and client tables.
+        Finish with shared Wi-Fi analysis, background ping results, test configuration,
         and the device summary.
         """
         self.evaluate_qos()
@@ -7716,6 +7714,10 @@ class L3VariableTime(Realm):
         report = self._prepare_multicast_report("LANforge Interop<br>Multicast Test with Robot")
         client_rows = self._multicast_client_rows()
         unique_clients = self._unique_multicast_clients(client_rows)
+
+        # Heatmaps from the WebGUI
+        if self.dowebgui:
+            self.add_live_view_images_to_report(report)
 
         robot_results = getattr(self, "multicast_robot_results", None) or {}
         if not robot_results:
@@ -7743,8 +7745,7 @@ class L3VariableTime(Realm):
         if iot_summary:
             self.build_iot_report_section(report, iot_summary)
 
-        # Heatmaps from the WebGUI go last, just before Test Configuration
-        self._finish_multicast_report(report, client_rows, unique_clients, add_heatmaps=self.dowebgui)
+        self._finish_multicast_report(report, client_rows, unique_clients)
 
     def generate_report(self, config_devices=None, group_device_map=None, iot_summary=None):
         if iot_summary:
