@@ -917,7 +917,8 @@ class L3VariableTime(Realm):
                  do_bandsteering=False,
                  cycles=None,
                  bssids=None,
-                 duration_to_skip=60):
+                 duration_to_skip=60,
+                 measurement_mode="per_point"):
 
         self.eth_endps = []
         self.cx_names = []
@@ -1506,6 +1507,10 @@ class L3VariableTime(Realm):
         self.robo_test = robot_test
         # Band steering parameters
         self.do_bandsteering = do_bandsteering
+        # measurement mode: 'per_point' runs traffic at each point, 'continuous' keeps it running while the robot moves.
+        # Band steering always moves continuously; do_bandsteering only adds the BSSID tracking report.
+        self.measurement_mode = measurement_mode
+        self.is_continuous_run = do_bandsteering or (robot_test and measurement_mode == "continuous")
         self.cycles = cycles
         self.bssids = bssids.split(",") if bssids else []
         if self.robo_test:
@@ -2375,7 +2380,13 @@ class L3VariableTime(Realm):
                 break
 
             # Move robot to coordinate
-            robo_moved = self.robot_obj.move_to_coordinate(coordinate)
+            robo_moved, abort = self.robot_obj.move_to_coordinate(coordinate)
+            # stopped by the user (or the robot stopped responding) while driving
+            if abort:
+                logger.info("Robot move aborted, exiting without moving to the other coordinates ...")
+                # tell the WebGUI the robot run is over (Test_status Aborted in nav_data.json)
+                self.robot_obj.update_nav_data_for_all_cxs_stopped()
+                break
 
             if robo_moved:
                 logger.info(f"Successfully moved to coordinate {coordinate}")
@@ -2448,7 +2459,7 @@ class L3VariableTime(Realm):
         """
         Execute the band steering test workflow.
 
-        This method is invoked when band steering is enabled on the robot system.
+        This method is invoked for a continuous robot run (band steering or measurement mode 'continuous').
         It retrieves a list of predefined coordinates and iteratively moves the robot
         through each coordinate while continuously monitoring network performance
         metrics (uplink/downlink throughput, PDU stats, attenuation, etc.).
@@ -2466,6 +2477,8 @@ class L3VariableTime(Realm):
         cycle_coords = self.robot_obj.get_coordinates_list()
         if (len(cycle_coords) == 0):
             logger.info("Exiting test")
+            # tell the WebGUI the robot run is over (Test_status Aborted in nav_data.json)
+            self.robot_obj.update_nav_data_for_all_cxs_stopped()
             exit(1)
         self.robot_obj.do_bandsteering = True
         available, ul, dl, ul_pdu_str, dl_pdu_str, atten_val, ul_pdu, dl_pdu, passes, expected_passes, coordinate, rotation = self.start()
@@ -3055,7 +3068,7 @@ class L3VariableTime(Realm):
                     self.client_rssi_A = {}
                     self.client_drop_A = {}
                     # monitor stats
-                    if self.do_bandsteering:
+                    if self.is_continuous_run:
                         return available, ul, dl, ul_pdu_str, dl_pdu_str, atten_val, ul_pdu, dl_pdu, passes, expected_passes, coordinate, rotation
                     if not available:
                         logger.warning("Endpoint data not available, skipping monitoring.")
@@ -3086,7 +3099,7 @@ class L3VariableTime(Realm):
 
         Returns:
             dict or tuple:
-                - If band steering is enabled (`self.do_bandsteering`):
+                - If it is a continuous robot run (`self.is_continuous_run`):
                     Returns a dictionary containing total DL/UL and low-latency throughput.
                 - Otherwise:
                     Returns a tuple:
@@ -3113,7 +3126,7 @@ class L3VariableTime(Realm):
         # individual_device_data = {}
         # Monitor loop
         bandsteering_data = None
-        if self.need_endps_stopped and self.do_bandsteering:
+        if self.need_endps_stopped and self.is_continuous_run:
             logger.info("Required endpoints stopped, moving to the respective coordinate..")
             data = {
                 "total_dl_bps": total_dl_bps,
@@ -3145,7 +3158,7 @@ class L3VariableTime(Realm):
                 logger.warning("Endpoint data not available, exiting monitoring loop early.")
                 self.actual_test_duration_display = self.format_duration(cur_time - start_time)
                 self.need_endps_stopped = True
-                if self.do_bandsteering:
+                if self.is_continuous_run:
                     self.total_dl_bps = total_dl_bps
                     self.total_ul_bps = total_ul_bps
                     self.total_dl_ll_bps = total_dl_ll_bps
@@ -3240,7 +3253,7 @@ class L3VariableTime(Realm):
                     })
 
                 df1 = pd.DataFrame(self.overall)
-                if coordinate is not None and not self.do_bandsteering:
+                if coordinate is not None and not self.is_continuous_run:
                     df1['coordinate'] = coordinate
                     if rotation is not None:
                         df1['rotation'] = rotation
@@ -3343,7 +3356,7 @@ class L3VariableTime(Realm):
 
                             ap_row_tx_dl.append(ap_row_chanim)
 
-                            if self.do_bandsteering:
+                            if self.is_continuous_run:
                                 robot_x, robot_y, from_coordinate, to_coordinate = self.robot_obj.get_robot_pose()
                                 bandsteering_data = [robot_x, robot_y, from_coordinate, to_coordinate]
 
@@ -3432,7 +3445,7 @@ class L3VariableTime(Realm):
                             total_ul_rate_ll, total_ul_pkts_ll, ul_rx_drop_percent) = self.get_endp_stats_for_port(
                             port_data["port"], endps)
 
-                        if self.do_bandsteering:
+                        if self.is_continuous_run:
                             robot_x, robot_y, from_coordinate, to_coordinate = self.robot_obj.get_robot_pose()
                             bandsteering_data = [robot_x, robot_y, from_coordinate, to_coordinate]
 
@@ -3456,7 +3469,7 @@ class L3VariableTime(Realm):
                             total_dl_pkts_ll,
                             dl_rx_drop_percent,
                             bandsteering_data=bandsteering_data)
-            if self.do_bandsteering:
+            if self.is_continuous_run:
                 self.total_dl_bps = total_dl_bps
                 self.total_ul_bps = total_ul_bps
                 self.total_dl_ll_bps = total_dl_ll_bps
@@ -3537,8 +3550,8 @@ class L3VariableTime(Realm):
                      total_dl_pkts_ll,
                      dl_rx_drop_percent]
 
-        # Append band steering (robot movement/position) data when enabled
-        if self.do_bandsteering:
+        # Append robot movement/position data in a continuous robot run (band steering or measurement mode 'continuous')
+        if self.is_continuous_run:
             row.extend(bandsteering_data)
 
         # Add in info queried from AP.
@@ -6532,9 +6545,9 @@ class L3VariableTime(Realm):
             'Dl-Rx-Pkts-ll',
             'DL-Rx-Drop-Percent']
 
-        # If band steering feature is enabled, include additional fields
+        # In a continuous robot run (band steering or measurement mode 'continuous'), include additional fields
         # related to robot positioning and movement in the CSV headers
-        if self.do_bandsteering:
+        if self.is_continuous_run:
             csv_rx_headers.extend([
                 'Robot X',
                 'Robot Y',
@@ -7565,9 +7578,9 @@ class L3VariableTime(Realm):
         report.set_table_dataframe(dataframe)
         report.rating_build_table("Rating", {label: color for _, label, color in self.SCORE_RATING_BANDS})
 
-    def _finish_multicast_report(self, report, client_rows, unique_clients):
-        """Add Wi-Fi analysis, background ping results, test configuration, and
-        the device summary, then write the multicast HTML and PDF reports.
+    def _finish_multicast_report(self, report, client_rows, unique_clients, add_heatmaps=False):
+        """Add Wi-Fi analysis, background ping results, the WebGUI heatmaps (add_heatmaps),
+        test configuration, and the device summary, then write the multicast HTML and PDF reports.
         """
         intended_dl_list = [row['intended_dl_mbps'] for row in client_rows]
 
@@ -7578,6 +7591,10 @@ class L3VariableTime(Realm):
         if self.background_ping:
             self.background_ping.add_background_ping_to_report(report)
 
+        # Heatmaps from the WebGUI, last before Test Configuration
+        if add_heatmaps:
+            self.add_live_view_images_to_report(report)
+
         # Test Configuration
         report_test_duration = self.actual_test_duration_display if self.need_endps_stopped else self.test_duration
         configuration_items = [
@@ -7586,8 +7603,8 @@ class L3VariableTime(Realm):
             {"label": "Download Rate (Mbps)", "value": "{} Mbps".format(intended_dl_list[0])
              if intended_dl_list else "NA"},
         ]
-        # Band steering moves continuously, so it has no fixed test duration
-        if not (self.robo_test and self.do_bandsteering):
+        # A continuous robot run (band steering or measurement mode 'continuous') ends on its cycles, so it has no fixed test duration
+        if not self.is_continuous_run:
             configuration_items.append({"label": "Test Duration", "value": report_test_duration})
         configuration_items += [
             {"label": "Polling Interval", "value": self.polling_interval},
@@ -7596,9 +7613,12 @@ class L3VariableTime(Realm):
         if self.robo_test:
             configuration_items.append({"label": "Robot IP", "value": self.robo_ip})
             configuration_items.append({"label": "Coordinates", "value": ", ".join(self.coordinate_list)})
-            if self.do_bandsteering:
+            if not self.do_bandsteering:
+                configuration_items.append({"label": "Measurement Mode",
+                                            "value": "Continuous" if self.is_continuous_run else "Per point"})
+            if self.is_continuous_run:
                 configuration_items.append({"label": "Total Cycles", "value": self.cycles})
-                if self.bssids:
+                if self.do_bandsteering and self.bssids:
                     configuration_items.append({"label": "BSSIDs", "value": ", ".join(self.bssids)})
             elif self.rotation_list:
                 configuration_items.append({"label": "Rotations", "value": ", ".join(self.rotation_list)})
@@ -7642,10 +7662,6 @@ class L3VariableTime(Realm):
         client_rows = self._multicast_client_rows()
         unique_clients = self._unique_multicast_clients(client_rows)
 
-        # Heatmaps from the WebGUI (Testhouse scenario run)
-        if self.dowebgui and self.get_live_view:
-            self.add_live_view_images_to_report(report)
-
         self._add_multicast_results_section(report, client_rows, unique_clients)
 
         # Band steering (BSSID changes while the robot moves)
@@ -7656,7 +7672,9 @@ class L3VariableTime(Realm):
         if iot_summary:
             self.build_iot_report_section(report, iot_summary)
 
-        self._finish_multicast_report(report, client_rows, unique_clients)
+        # Heatmaps from the WebGUI (Testhouse scenario run) go last, just before Test Configuration
+        self._finish_multicast_report(report, client_rows, unique_clients,
+                                      add_heatmaps=self.dowebgui and self.get_live_view)
 
     def _robot_position_rows(self, result, client_rows):
         """Build client rows for one robot coordinate and angle.
@@ -7686,9 +7704,9 @@ class L3VariableTime(Realm):
     def generate_multicast_report_robo(self, iot_summary=None):
         """Generate the modern multicast HTML and PDF report for robot coordinate/angle runs.
 
-        Include available WebGUI heatmaps and separate results for each coordinate
-        and angle: verdict, key findings, throughput and RSSI graphs, and client tables.
-        Finish with shared Wi-Fi analysis, background ping results, test configuration,
+        Include separate results for each coordinate and angle: verdict, key findings,
+        throughput and RSSI graphs, and client tables. Finish with shared Wi-Fi analysis,
+        background ping results, the available WebGUI heatmaps, test configuration,
         and the device summary.
         """
         self.evaluate_qos()
@@ -7698,10 +7716,6 @@ class L3VariableTime(Realm):
         report = self._prepare_multicast_report("LANforge Interop<br>Multicast Test with Robot")
         client_rows = self._multicast_client_rows()
         unique_clients = self._unique_multicast_clients(client_rows)
-
-        # Heatmaps from the WebGUI
-        if self.dowebgui:
-            self.add_live_view_images_to_report(report)
 
         robot_results = getattr(self, "multicast_robot_results", None) or {}
         if not robot_results:
@@ -7729,7 +7743,8 @@ class L3VariableTime(Realm):
         if iot_summary:
             self.build_iot_report_section(report, iot_summary)
 
-        self._finish_multicast_report(report, client_rows, unique_clients)
+        # Heatmaps from the WebGUI go last, just before Test Configuration
+        self._finish_multicast_report(report, client_rows, unique_clients, add_heatmaps=self.dowebgui)
 
     def generate_report(self, config_devices=None, group_device_map=None, iot_summary=None):
         if iot_summary:
@@ -8313,7 +8328,9 @@ class L3VariableTime(Realm):
         logger.debug("Result directory: %s", self.result_dir)
         logger.debug("Coordinate: %s, rotation: %s", coord, rot)
 
-        if not self.overall:
+        # no monitoring ran yet (e.g. robot run stopped while driving to the first point)
+        if not getattr(self, "overall", None):
+            self.overall = []
             logger.warning("webgui_finalize() called but self.overall is empty. Creating default entry.")
             last_entry = {
                 "status": "Stopped",
@@ -9590,6 +9607,10 @@ wifi_settings==wifi_settings,wifi_mode==0,enable_flags==8021x_radius&&80211r_pms
              --bg_ping_target 192.168.1.1
              --bg_ping_interval 1
 
+        # Example : Command Line Interface to run Multicast robo test while the robot moves through the points (continuous, no band steering)
+        python3 test_l3.py  --lfmgr 192.168.207.78 --polling_interval 1s --upstream_port eth1 --endp_type mc_udp --rates_are_totals --side_b_min_bps=10000000 --test_tag test_l3 --cleanup_cx --tos BE --real
+        --robot_test --coordinate 10,29 --robot_ip 192.168.200.179 --measurement_mode continuous --cycles 2
+
 SCRIPT_CLASSIFICATION:  Creation & Runs Traffic
 
 SCRIPT_CATEGORIES:  Performance, Functional,  KPI Generation,  Report Generation
@@ -10256,7 +10277,10 @@ INCLUDE_IN_README: False
     test_l3_parser.add_argument('--coordinate', type=str, default=None, help="Provide the coordinates to be placed on heatmap")
     test_l3_parser.add_argument('--rotation', type=str, default=None, help="Provide the rotations involved for each coordinate")
     test_l3_parser.add_argument('--do_bandsteering', help='Enable bandsteering', action='store_true')
-    test_l3_parser.add_argument('--cycles', type=int, default=1, help='No of cycles to perform band steering')
+    test_l3_parser.add_argument('--measurement_mode', choices=['per_point', 'continuous'], default='per_point',
+                                help="Robot measurement mode: 'per_point' runs traffic at each point (and rotation) for --test_duration, "
+                                     "'continuous' keeps it running while the robot moves through the points --cycles times (no rotation)")
+    test_l3_parser.add_argument('--cycles', type=int, default=1, help='No of times the robot goes through the points in a continuous or band steering run')
     test_l3_parser.add_argument('--bssids', type=str, default='', help='hostname for where Robot server is running')
     test_l3_parser.add_argument("--duration_to_skip", type=int, help='Specify the maximum time in seconds to skip a point if there is an obstacle', default=60)
 
@@ -11712,6 +11736,11 @@ Examples:
     logger.info("Configuring report")
     report, kpi_csv, csv_outfile = configure_reporting(is_multicast_mode=is_multicast_mode, **vars(args))
 
+    # a continuous robot run keeps the traffic running while the robot moves: it never rotates
+    if args.robot_test and args.rotation and (args.do_bandsteering or args.measurement_mode == "continuous"):
+        logger.warning("--rotation is ignored in a continuous robot run")
+        args.rotation = None
+
     logger.debug("Configure test object")
     ip_var_test = L3VariableTime(
         endp_types=endp_types,
@@ -11786,6 +11815,7 @@ Examples:
         rotation=args.rotation,
 
         do_bandsteering=args.do_bandsteering,
+        measurement_mode=args.measurement_mode,
         duration_to_skip=args.duration_to_skip,
         cycles=args.cycles,
         bssids=args.bssids,
@@ -11855,8 +11885,8 @@ Examples:
         logger.info("Starting test")
         # Check if this is a robot-based test AND involves multicast traffic types
         if args.robot_test and is_multicast_mode:
-            # If band steering is enabled
-            if ip_var_test.do_bandsteering:
+            # Continuous robot run (band steering or measurement mode 'continuous')
+            if ip_var_test.is_continuous_run:
                 ip_var_test.perform_bandsteering()
             else:
                 # Otherwise, run standard multicast robot test
@@ -11908,11 +11938,11 @@ Examples:
         # Generate and write out test report. Multicast mode gets the modernized report; throughput
         # and unicast modes keep using the existing generic report.
         logger.info("Generating test report")
-        if is_multicast_mode and args.robot_test and not ip_var_test.do_bandsteering:
+        if is_multicast_mode and args.robot_test and not ip_var_test.is_continuous_run:
             # Robot per-point run: one results section per coordinate / rotation
             ip_var_test.generate_multicast_report_robo(iot_summary=iot_summary)
         elif is_multicast_mode:
-            # Normal and band steering multicast runs
+            # Normal and continuous robot (band steering / measurement mode continuous) multicast runs
             ip_var_test.generate_multicast_report(iot_summary=iot_summary)
         elif args.real:
             ip_var_test.generate_report(config_devices, group_device_map, iot_summary=iot_summary)
