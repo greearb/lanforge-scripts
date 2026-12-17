@@ -2923,6 +2923,40 @@ class Throughput(Realm):
             rating_colors.append(color)
         return dl_scores, ul_scores, overall_scores, ratings, rating_colors
 
+    # Interoperability test only: each client is rated against its own link rate, not against the offered load.
+    # (minimum efficiency %, rating label, rating color), highest band first
+    INTEROPERABILITY_RATING_BANDS = [(90, "Excellent", "#1e7e34"), (75, "Good", "#28a745"),
+                                     (50, "Average", "#f1c40f"), (0, "Poor", "#e74c3c")]
+    # Share of the link rate a client is expected to achieve over Wi-Fi, used for both TCP and UDP traffic
+    INTEROPERABILITY_EFFICIENCY_FACTOR = 0.65
+    # Points per client rating, averaged to get the overall rating: an average within 0.5 of a rating's points
+    # gives that rating, i.e. Excellent (>= 3.5), Good (>= 2.5), Average (>= 1.5) or Poor
+    INTEROPERABILITY_RATING_POINTS = {"Excellent": 4, "Good": 3, "Average": 2, "Poor": 1}
+
+    def get_interoperability_efficiency(self, client_df, rate_column_prefix, achieved_throughput):
+        """Compares one direction of a client's throughput with the link rate it used during its own run.
+
+        The link rate is the rate the client reported most often ("Rx-Rate" for download, "Tx-Rate" for upload),
+        ignoring zero values and converting Gbps to Mbps, or 0.0 if no rate was reported.
+        Expected throughput = link rate x 0.65 and efficiency = achieved / expected x 100.
+        Returns (link rate in Mbps, expected throughput in Mbps, efficiency %).
+        """
+        rate_columns = [column for column in client_df.columns if column.startswith(rate_column_prefix)]
+        rate_texts = [str(rate_value) for rate_value in client_df[rate_columns[0]].values.tolist()] if rate_columns else []
+        link_rates_mbps = [round(rate_mbps, 1) for rate_mbps in (self._parse_mbps(rate_text.replace("Gbps", "")) * (1000 if "Gbps" in rate_text else 1)
+                                                                 for rate_text in rate_texts) if rate_mbps > 0]
+        link_rate = max(set(link_rates_mbps), key=link_rates_mbps.count) if link_rates_mbps else 0.0
+        expected_throughput = round(link_rate * self.INTEROPERABILITY_EFFICIENCY_FACTOR, 1)
+        efficiency_percent = round(self._parse_mbps(achieved_throughput) / expected_throughput * 100, 1) if expected_throughput else 0.0
+        return link_rate, expected_throughput, efficiency_percent
+
+    @staticmethod
+    def get_interoperability_achieved_throughput(client_row):
+        """Returns a client's achieved throughput (Mbps) from its table row: the one direction that ran,
+        or download + upload in a bidirectional test.
+        """
+        return round(sum(value for column, value in client_row.items() if column.startswith("Achieved Throughput")), 2)
+
     def build_overall_test_verdict(self, report, download_data, upload_data, download_list, upload_list, devices):
         """Adds the "Overall Test Verdict" card: devices tested, intended vs. achieved load,
         load achievement percentage, and an overall rating. The rating is also kept in
@@ -3094,6 +3128,178 @@ class Throughput(Realm):
             report.build_custom()
         except Exception as error:
             logger.warning("Test summary could not be added to the report: %s", error)
+
+    def add_interoperability_verdict_and_key_findings(self, report, client_rows):
+        """Adds the "Overall Test Verdict" and "Key Findings" cards of the interoperability report.
+
+        The verdict shows the devices tested per OS, the highest and lowest throughput and the overall rating
+        (see INTEROPERABILITY_RATING_POINTS). Key Findings are worded for one client or many and cover:
+          - traffic completion, with the throughput of each band, bands with the most clients first, e.g. "Clients on
+            5 GHz achieved 140–361 Mbps, while the 3 clients on 2.4 GHz achieved 22–65 Mbps"
+          - receive drop: a client's drop is the higher of its download and upload drop; at or below 1% is minimal,
+            up to 3% is still reliable, and above 3% counts as high
+          - signal quality, when any client reported an RSSI: below -65 dBm counts as weak, as in RSSI_BUCKET_ORDER
+          - the outlier, when it is rated Average or Poor: among the clients that passed traffic (at least two), the one with
+            the lowest efficiency and a good signal (-65 dBm or stronger), or else the one with the lowest throughput
+          - the overall result
+        Throughput is download + upload in a bidirectional test.
+        """
+        get_achieved_throughput = self.get_interoperability_achieved_throughput
+        total_clients = len(client_rows)
+
+        def format_mbps(throughput_mbps):
+            """Formats a throughput for a key finding: 10 Mbps or more without decimals (361), smaller values with one decimal (7.5)."""
+            return "{:.0f}".format(throughput_mbps) if throughput_mbps >= 10 else "{:.1f}".format(throughput_mbps)
+
+        def all_clients_text(client_count):
+            """Returns "Both clients" for two clients, otherwise "All <client_count> clients", to start a key finding."""
+            return "Both clients" if client_count == 2 else "All {} clients".format(client_count)
+
+        highest_client = max(client_rows, key=get_achieved_throughput)
+        lowest_client = min(client_rows, key=get_achieved_throughput)
+        average_points = sum(self.INTEROPERABILITY_RATING_POINTS[client["Rating"]] for client in client_rows) / total_clients
+        overall_rating = next((label for label, points in self.INTEROPERABILITY_RATING_POINTS.items() if average_points >= points - 0.5), "Poor")
+        rating_colors = {label: color for _, label, color in self.INTEROPERABILITY_RATING_BANDS}
+        device_count_per_os = Counter(client["Device Type"] for client in client_rows)
+        report.build_info_card(title="Overall Test Verdict", items=[
+            {"label": "Total Devices Tested",
+             "value": "{} ({})".format(total_clients, ", ".join("{}: {}".format(os_name, count) for os_name, count in device_count_per_os.items()))},
+            {"label": "Highest Peak Throughput", "value": "{} Mbps ({})".format(get_achieved_throughput(highest_client), highest_client["Device Name"])},
+            {"label": "Lowest Peak Throughput", "value": "{} Mbps ({})".format(get_achieved_throughput(lowest_client), lowest_client["Device Name"])},
+            {"label": "Overall Rating",
+             "value": "<span style='color:{}; font-weight:800;'>{}</span>".format(rating_colors[overall_rating], overall_rating)},
+        ])
+
+        # Traffic completion. A band with one client, or whose clients all achieved the same throughput, shows a single value.
+        clients_without_traffic = [client["Device Name"] for client in client_rows if get_achieved_throughput(client) <= 0]
+        throughput_by_band = {}
+        for client in client_rows:
+            if get_achieved_throughput(client) > 0:
+                throughput_by_band.setdefault(client["Band"] if client["Band"] != "-" else "an unknown band", []).append(get_achieved_throughput(client))
+        band_phrases = []
+        for band_index, (band, throughputs) in enumerate(sorted(throughput_by_band.items(), key=lambda item: -len(item[1]))):
+            lowest_text, highest_text = format_mbps(min(throughputs)), format_mbps(max(throughputs))
+            if len(throughputs) == 1:
+                band_phrases.append("the client on {} achieved {} Mbps".format(band, highest_text))
+            else:
+                # The first band reads "clients on 5 GHz", the next ones "the 3 clients on 2.4 GHz"
+                band_phrases.append("{} on {} {}".format(
+                    "clients" if band_index == 0 else "the {} clients".format(len(throughputs)), band,
+                    "each achieved {} Mbps".format(highest_text) if lowest_text == highest_text else "achieved {}–{} Mbps".format(lowest_text, highest_text)))
+        band_ranges_text = ", while ".join(band_phrases)
+        if total_clients == 1 and clients_without_traffic:
+            key_findings = ["The client passed no traffic during its test run."]
+        elif total_clients == 1:
+            band, throughputs = next(iter(throughput_by_band.items()))
+            key_findings = ["The client completed its test run and passed traffic, achieving {} Mbps on {}.".format(format_mbps(throughputs[0]), band)]
+        elif not clients_without_traffic:
+            key_findings = ["{} completed their test run and passed traffic. {}.".format(
+                all_clients_text(total_clients), band_ranges_text[0].upper() + band_ranges_text[1:])]
+        elif len(clients_without_traffic) == total_clients:
+            key_findings = ["Neither client passed traffic during its test run." if total_clients == 2
+                            else "None of the {} clients passed traffic during their test run.".format(total_clients)]
+        else:
+            key_findings = ["{} of {} clients passed no traffic during {} test run ({}). Of the rest, {}.".format(
+                len(clients_without_traffic), total_clients, "its" if len(clients_without_traffic) == 1 else "their",
+                ", ".join(clients_without_traffic), band_ranges_text)]
+
+        # Receive drop: at or below 1% is minimal, up to 3% is still reliable, and only above 3% is high (an issue)
+        rx_drop_per_client = [max(value for column, value in client.items() if column.startswith("Avg Rx Drop")) for client in client_rows]
+        high_drop_clients = [(client["Device Name"], rx_drop) for client, rx_drop in zip(client_rows, rx_drop_per_client) if rx_drop > 3]
+        minimal_drop_count = sum(1 for rx_drop in rx_drop_per_client if rx_drop <= 1)
+        if total_clients == 1:
+            if rx_drop_per_client[0] > 3:
+                key_findings.append("Receive drop was {}%, above 3%, indicating less reliable data delivery under load.".format(rx_drop_per_client[0]))
+            elif rx_drop_per_client[0] > 1:
+                key_findings.append("Receive drop was {}%, at or below 3%, indicating reliable data delivery under load.".format(rx_drop_per_client[0]))
+            else:
+                key_findings.append("Receive drop was minimal at {}%, indicating reliable data delivery under load.".format(rx_drop_per_client[0]))
+        elif minimal_drop_count == total_clients:
+            key_findings.append("Receive drop was minimal, with {} at or below 1%, indicating reliable data delivery "
+                                "under load.".format(all_clients_text(total_clients).lower()))
+        elif not high_drop_clients and minimal_drop_count:
+            # e.g. "Receive drop was minimal, with 13 of 17 clients at or below 1% and none above 3%, ..."
+            key_findings.append("Receive drop was minimal, with {} of {} clients at or below 1% and none above 3%, indicating reliable "
+                                "data delivery under load.".format(minimal_drop_count, total_clients))
+        elif not high_drop_clients:
+            key_findings.append("Receive drop stayed at or below 3%, with {} between 1% and 3%, indicating reliable data delivery "
+                                "under load.".format(all_clients_text(total_clients).lower()))
+        elif len(high_drop_clients) == total_clients:
+            lowest_drop, highest_drop = min(rx_drop_per_client), max(rx_drop_per_client)
+            key_findings.append("{} had receive drop above 3% ({}), indicating less reliable data delivery under load.".format(
+                all_clients_text(total_clients),
+                "{}%".format(highest_drop) if lowest_drop == highest_drop else "{}–{}%".format(lowest_drop, highest_drop)))
+        else:
+            other_client_count = total_clients - len(high_drop_clients)
+            key_findings.append("{} of {} clients had receive drop above 3% ({}), indicating less reliable data delivery under load; "
+                                "the other {} stayed at or below 3%.".format(
+                                    len(high_drop_clients), total_clients,
+                                    ", ".join("{} {}%".format(device_name, rx_drop) for device_name, rx_drop in high_drop_clients),
+                                    "client" if other_client_count == 1 else "{} clients".format(other_client_count)))
+
+        # Signal quality, shown as one RSSI when all clients had the same signal, otherwise strongest to weakest, e.g. "-35 to -46 dBm"
+        rssi_values = [client["RSSI (dBm)"] for client in client_rows if client["RSSI (dBm)"] != ""]
+        if rssi_values:
+            weak_rssi_values = [rssi for rssi in rssi_values if rssi < -65]
+            strongest_rssi, weakest_rssi = max(rssi_values), min(rssi_values)
+            rssi_range_text = ("{} dBm".format(strongest_rssi) if strongest_rssi == weakest_rssi
+                               else "{} to {} dBm".format(strongest_rssi, weakest_rssi))
+            if not weak_rssi_values:
+                key_findings.append("Signal quality remained strong for {} ({}), ensuring throughput results were not impacted by poor "
+                                    "wireless conditions.".format({1: "the client", 2: "both clients"}.get(total_clients, "all clients"), rssi_range_text))
+            elif total_clients == 1:
+                key_findings.append("The client had a weak signal ({}), which may have impacted its throughput results.".format(rssi_range_text))
+            elif len(weak_rssi_values) == len(rssi_values):
+                key_findings.append("{} had a weak signal ({}), which may have impacted their throughput results.".format(
+                    all_clients_text(len(rssi_values)), rssi_range_text))
+            else:
+                key_findings.append("{} of {} clients had a weak signal (below -65 dBm), which may have impacted {} throughput results.".format(
+                    len(weak_rssi_values), len(rssi_values), "its" if len(weak_rssi_values) == 1 else "their"))
+
+        # Outlier. Clients that passed no traffic are already named in the traffic point, so they are not compared.
+        clients_with_traffic = [client for client in client_rows if get_achieved_throughput(client) > 0]
+        good_signal_clients = [client for client in clients_with_traffic if client["RSSI (dBm)"] != "" and client["RSSI (dBm)"] >= -65]
+        outlier = None
+        if len(clients_with_traffic) >= 2:
+            outlier = (min(good_signal_clients, key=lambda client: client["Efficiency (%)"]) if good_signal_clients
+                       else min(clients_with_traffic, key=get_achieved_throughput))
+        if outlier is not None and outlier["Rating"] in ("Average", "Poor") and good_signal_clients:
+            # "the strongest Windows signal" when no other client of the same OS had a stronger signal
+            same_os_rssi_values = [client["RSSI (dBm)"] for client in client_rows
+                                   if client["Device Type"] == outlier["Device Type"] and client["RSSI (dBm)"] != ""]
+            key_findings.append("{} was the one outlier, reaching {} Mbps ({}% efficiency) despite {}, and should be rechecked.".format(
+                outlier["Device Name"], format_mbps(get_achieved_throughput(outlier)), outlier["Efficiency (%)"],
+                "the strongest {} signal".format(outlier["Device Type"])
+                if len(same_os_rssi_values) > 1 and outlier["RSSI (dBm)"] == max(same_os_rssi_values)
+                else "a strong signal ({} dBm)".format(outlier["RSSI (dBm)"])))
+        elif outlier is not None and outlier["Rating"] in ("Average", "Poor"):
+            key_findings.append("{} was the one outlier, with the lowest throughput of {} Mbps ({}% efficiency){}, and should be rechecked.".format(
+                outlier["Device Name"], format_mbps(get_achieved_throughput(outlier)), outlier["Efficiency (%)"],
+                " on a weak signal ({} dBm)".format(outlier["RSSI (dBm)"]) if outlier["RSSI (dBm)"] != "" else ""))
+
+        # Overall result: worded by the Overall Rating of the verdict card, e.g. "average throughput efficiency". One client's
+        # efficiency is shown with it. With several clients that rating averages their rating points, so no percentage is shown:
+        # the mean efficiency can fall in another band (68.5% Average and 120.1% Excellent rate Good, but average 94.3%).
+        # Only a client that passed no traffic counts here; receive drop above 3% is already reported in the receive drop point
+        has_issue = bool(clients_without_traffic)
+        if total_clients == 1:
+            efficiency_text = " ({}% against the client's link rate)".format(client_rows[0]["Efficiency (%)"])
+            operation_text = ", but the client did not pass traffic reliably" if has_issue else " and stable operation for the client"
+        else:
+            efficiency_text = ""
+            operation_text = (", but not all clients passed traffic reliably" if has_issue
+                              else " and stable operation across {} clients".format("both" if total_clients == 2 else "all"))
+        key_findings.append("Overall, the AP demonstrated {} throughput efficiency{}{}.".format(
+            overall_rating.lower(), efficiency_text, operation_text))
+        # Same card as the throughput report's Key Findings
+        try:
+            report.set_custom_html(
+                "<div class='info-card'><div class='info-card-header'>Key Findings</div>"
+                "<ul style='margin:0; padding-left:20px; display:flex; flex-direction:column; gap:10px;'>{}</ul></div>".format(
+                    "".join("<li style='font-size:14px; color:var(--ink); line-height:1.5;'>{}</li>".format(key_finding) for key_finding in key_findings)))
+            report.build_custom()
+        except Exception as error:
+            logger.warning("Key Findings could not be added to the report: %s", error)
 
     def add_bandsteering_summary_to_report(self, report, df):
         """Adds the "Overall Band Steer Events Occurred Per Client" pie chart to the report,
