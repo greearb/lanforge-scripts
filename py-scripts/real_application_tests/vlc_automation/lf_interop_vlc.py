@@ -115,12 +115,12 @@ def _add_repo_root_to_path():
     script lives deeper (py-scripts/real_application_tests/vlc_automation/), so
     walk up from this file until py-json is found. That makes the script run
     from any shell without PYTHONPATH being set. py-scripts/ is added as well,
-    for the report_v2 package.
+    for the report_v2 package, and py-json for the modules the background ping uses.
     """
     folder = os.path.dirname(os.path.abspath(__file__))
     while True:
         if os.path.isdir(os.path.join(folder, "py-json")):
-            for path in (folder, os.path.join(folder, "py-scripts")):
+            for path in (folder, os.path.join(folder, "py-scripts"), os.path.join(folder, "py-json")):
                 if path not in sys.path:
                     sys.path.append(path)
             return
@@ -244,20 +244,20 @@ def unique_text(values):
     return ", ".join(seen) if seen else "NA"
 
 
-def whole_seconds(value):
-    """A time for a report table, without fractions of a second."""
-    return value.strftime("%Y-%m-%d %H:%M:%S") if isinstance(value, datetime) else str(value)
-
-
 def show_number(value):
     return "n/a" if value is None else f"{value:g}"
 
 
-def leading_number(value):
-    try:
-        return float(str(value).split()[0])
-    except (ValueError, IndexError):
-        return None
+LOG_FORMAT = "%(asctime)s %(levelname)-8s %(message)s  [%(filename)s:%(lineno)d]"
+LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def use_readable_log_times():
+    """Show the console log lines with a date and time instead of the epoch seconds the shared
+    logger setup prints."""
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler):
+            handler.setFormatter(logging.Formatter(LOG_FORMAT, LOG_DATE_FORMAT))
 
 
 def setup_run_log():
@@ -268,8 +268,7 @@ def setup_run_log():
         path = os.path.join(tempfile.gettempdir(),
                             f"vlc_run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}.log")
         handler = logging.FileHandler(path, encoding="utf-8")
-        handler.setFormatter(logging.Formatter(
-            "%(asctime)s %(levelname)-8s %(message)s  [%(filename)s:%(lineno)d]"))
+        handler.setFormatter(logging.Formatter(LOG_FORMAT, LOG_DATE_FORMAT))
         logging.getLogger().addHandler(handler)
         if not logger.propagate:
             logger.addHandler(handler)
@@ -323,11 +322,25 @@ class VLCStream(Realm):
                  robo_coordinates_json=None,
                  do_roaming=False,
                  roaming_bssids=None,
+                 wifi_analysis=False,
+                 enable_bg_ping=False,
+                 bg_ping_target=None,
+                 bg_ping_interval=1.0,
                  _debug_on=False):
         super().__init__(lfclient_host=manager_ip,
                          debug_=_debug_on)
         self.manager_ip = manager_ip
         self.manager_port = port
+        # Wi-Fi message analysis and a ping from the clients, both running next to the stream
+        self.wifi_analysis_enabled = wifi_analysis
+        self.wifi_analysis = None
+        self.wifi_analysis_stats = {}
+        self.wifi_analysis_log = None
+        self.enable_bg_ping = enable_bg_ping
+        self.bg_ping_target = bg_ping_target
+        self.bg_ping_interval = bg_ping_interval
+        self.background_ping = None
+        self.background_ping_stopped = False
         self.devices_data = {}
         self.generic_endps_profile = self.new_generic_endp_profile()
         self.generic_endps_profile.type = 'generic'
@@ -452,13 +465,9 @@ class VLCStream(Realm):
         """Seconds hosts and clients are told to play. A robot run ends when the robot is done."""
         return ROBOT_CLIENT_DURATION if self.do_robo else self.duration
 
-    def webui_running_json_path(self):
-        return os.path.join(self.report_dir, "..", "..", "Running_instances",
-                            f"{self.manager_ip}_{self.test_name}_running.json")
-
     def update_webui_running_json(self, values):
         """Merge `values` into the web UI's running JSON of this test instance."""
-        path = self.webui_running_json_path()
+        path = os.path.join(self.report_dir, "..", "..", "Running_instances", f"{self.manager_ip}_{self.test_name}_running.json")
         try:
             with open(path) as fh:
                 data = json.load(fh)
@@ -487,7 +496,7 @@ class VLCStream(Realm):
         if not self.do_webui:
             return False
         try:
-            with open(self.webui_running_json_path()) as fh:
+            with open(os.path.join(self.report_dir, "..", "..", "Running_instances", f"{self.manager_ip}_{self.test_name}_running.json")) as fh:
                 status = json.load(fh).get("status", "Running")
         except (OSError, ValueError):
             # Missing or half-written file is not a stop request.
@@ -515,7 +524,7 @@ class VLCStream(Realm):
             }
             if wifi:
                 data[name].update({
-                    "rssi": leading_number(wifi.get(eid, {}).get("RSSI")),
+                    "rssi": self._to_num(wifi.get(eid, {}).get("RSSI")),
                     "current_cord": self.robo_coordinate if self.robo_measuring else "",
                     "current_angle": self.robo_angle if self.robo_angle != "" else 0,
                     "rotations_enabled": bool(self.rotations),
@@ -1600,13 +1609,13 @@ class VLCStream(Realm):
 
     @staticmethod
     def _fmt_change(pre, post, unit=""):
-        """'355 -> 410 (+55)' -- missing pieces shown as n/a rather than as a false zero."""
+        """'355 -> 410' -- missing pieces shown as n/a rather than as a false zero."""
         if pre is None and post is None:
             return "n/a"
         if pre is None or post is None:
             return f"{'n/a' if pre is None else format(pre, 'g')} -> " \
                    f"{'n/a' if post is None else format(post, 'g')}{unit}"
-        return f"{pre:g} -> {post:g}{unit} ({post - pre:+g})"
+        return f"{pre:g} -> {post:g}{unit}"
 
     @staticmethod
     def _clock(t):
@@ -1787,6 +1796,22 @@ class VLCStream(Realm):
             logger.error(f"Error starting Flask server: {e}")
             sys.exit(0)
 
+    def check_external_streams(self):
+        """Report which of the configured external streams carry traffic. Returns the ones that do not."""
+        iface = self.host_ifaces[0] if self.host_ifaces else None
+        iface_ip = self.local_ip_for_iface(iface) if iface else None
+        silent = []
+        for ip, port in self.all_stream_targets():
+            total = self.multicast_has_traffic(ip, port, iface_ip)
+            if total:
+                logger.info(f"[PREFLIGHT] External stream {ip}:{port} is transmitting ({total / 1024:.0f} KiB sampled)")
+            else:
+                silent.append(f"{ip}:{port}")
+                logger.warning(f"[PREFLIGHT] No traffic seen on external stream {ip}:{port}. Clients that switch to it "
+                               f"will receive nothing. Check that the source is running, or that this machine is on "
+                               f"the same multicast network as the clients.")
+        return silent
+
     def preflight_checks(self):
         """Fail fast, loudly, and with a fix -- before launching anything. Every one of
         these has silently produced a "ran but collected nothing" result at least once."""
@@ -1865,6 +1890,11 @@ class VLCStream(Realm):
                     f"configured. Add --extra_streams, or use --host_rotate to play them "
                     f"in turn on one group."
                 )
+
+        # 4. External streams that clients will switch between must all be on the network.
+        #    A warning only: this machine may not be on the clients' multicast network.
+        if self.external_source and self.extra_streams and not self.host_media:
+            self.check_external_streams()
 
         if problems:
             logger.error("\n" + "=" * 70)
@@ -1983,6 +2013,270 @@ class VLCStream(Realm):
         value = stats.get("active_stream", "-")
         return self._stream_label(value) if value != "-" else value
 
+    def start_analysis(self):
+        """Start the Wi-Fi analysis and the background ping on the clients, if they were asked for.
+        Neither stops the test when it can't be started."""
+        clients = self.robo_client_ids()
+        if self.wifi_analysis_enabled and clients:
+            try:
+                ClientAnalysis = importlib.import_module("lf_wifi_msgs").ClientAnalysis
+                resources = list(dict.fromkeys(".".join(eid.split(".")[:2]) for eid in clients))
+                self.wifi_analysis = ClientAnalysis(host=self.manager_ip, port=self.manager_port, device_list=resources)
+                if self.wifi_analysis.setup_device_entries():
+                    self.wifi_analysis.start_monitoring()
+                else:
+                    logger.warning("[WIFI] None of the devices resolved to one LANforge knows, so there is no Wi-Fi analysis")
+                    self.wifi_analysis = None
+            except (Exception, SystemExit) as e:
+                logger.warning(f"[WIFI] Wi-Fi analysis could not be started: {e}")
+                self.wifi_analysis = None
+        if self.enable_bg_ping and clients:
+            try:
+                ping = importlib.import_module("py-scripts.lf_interop_ping")
+                self.background_ping = ping.Ping(host=self.manager_ip, port=self.manager_port,
+                                                 target=self.bg_ping_target or self.fserver,
+                                                 interval=self.bg_ping_interval,
+                                                 sta_list=[], real=True, virtual=False, duration=0)
+                if not self.background_ping.start_background_ping(clients):
+                    self.background_ping = None
+            except (Exception, SystemExit) as e:
+                logger.warning(f"[PING] Background ping could not be started: {e}")
+                self.background_ping = None
+
+    def stop_analysis(self):
+        """Stop what start_analysis started and keep the results for the report."""
+        if self.wifi_analysis:
+            try:
+                name = getattr(self.wifi_analysis, "_monitor_file_name", None)
+                if name:
+                    self.wifi_analysis_log = os.path.join("Wifi_Messages", name)
+                self.wifi_analysis_stats = self.wifi_analysis.stop_monitoring()
+            except (Exception, SystemExit) as e:
+                logger.warning(f"[WIFI] Wi-Fi analysis results could not be collected: {e}")
+            self.wifi_analysis = None
+        if self.background_ping and not self.background_ping_stopped:
+            self.background_ping_stopped = True
+            try:
+                self.background_ping.stop_background_ping()
+            except Exception as e:
+                logger.warning(f"[PING] Background ping could not be stopped cleanly: {e}")
+
+    def cleanup_analysis(self):
+        if self.background_ping:
+            try:
+                self.background_ping.cleanup()
+            except Exception as e:
+                logger.warning(f"[PING] Background ping cleanup failed: {e}")
+
+    def add_analysis_to_report(self, report):
+        """Wi-Fi connectivity analysis and background ping sections."""
+        if self.wifi_analysis_log and os.path.exists(self.wifi_analysis_log):
+            try:
+                shutil.copy(self.wifi_analysis_log, os.path.join(report.path_date_time, "wifi_analysis_messages.json"))
+            except OSError as e:
+                logger.warning(f"[WIFI] The Wi-Fi messages could not be copied to the report folder: {e}")
+        if self.wifi_analysis_stats:
+            try:
+                ClientAnalysis = importlib.import_module("lf_wifi_msgs").ClientAnalysis
+                devices, attempts, disconnected, scanning, rejected, connected, _, _ = \
+                    ClientAnalysis.stats_to_lists(self.wifi_analysis_stats)
+                names = [self.devices_data.get(d, {}).get("hostname") or d for d in devices]
+                categories = ["Disconnected", "Scans", "Association Attempts", "Association Rejected", "Connected"]
+                totals = [sum(disconnected), sum(scanning), sum(attempts), sum(rejected), sum(connected)]
+                report.set_obj_html(_obj_title="Client Connectivity Event Summary",
+                                    _obj="Connection-related events seen on the clients' Wi-Fi during the test. They show how "
+                                         "stable the clients' connection was while the stream played.")
+                report.build_objective()
+                colors = ['#e74c3c', '#f1c40f', '#e67e22', '#95a5a6', '#27ae60']
+                graph = lf_bar_graph(
+                    _data_set=[[value if index == series else 0 for index, value in enumerate(totals)]
+                               for series in range(len(categories))],
+                    _xaxis_name="", _yaxis_name="Count", _xaxis_categories=categories, _label=categories,
+                    _graph_image_name="vlc_wifi_connectivity_status", _graph_title="Client Connectivity Status",
+                    _stacked=True, _color=colors, _color_name=colors)
+                report.set_graph_image(graph.build_bar_graph())
+                report.move_graph_image()
+                report.build_graph()
+                report.set_table_title("Wifi Connectivity Analysis")
+                report.build_table_title()
+                self.robo_table(report, [{"Device": name, "Association Attempts": a, "Disconnected": d, "Scanning": sc,
+                                          "Association Rejection": r, "Connected": c}
+                                         for name, a, d, sc, r, c in zip(names, attempts, disconnected, scanning, rejected, connected)])
+            except Exception as e:
+                logger.warning(f"[WIFI] The Wi-Fi analysis could not be added to the report: {e}")
+        if self.background_ping:
+            self.background_ping.add_background_ping_to_report(report)
+
+    def connectivity_findings(self):
+        """Findings from the Wi-Fi analysis and the background ping."""
+        findings = []
+        if self.wifi_analysis_stats:
+            try:
+                ClientAnalysis = importlib.import_module("lf_wifi_msgs").ClientAnalysis
+                devices, _, disconnected, _, _, connected, _, _ = ClientAnalysis.stats_to_lists(self.wifi_analysis_stats)
+                total, drops = len(devices), sum(disconnected)
+                gone = sum(1 for count in connected if count == 0)
+                if total and drops and not gone:
+                    findings.append(("warning", f"Clients disconnected {drops} time(s) during the test, but all {total} reconnected."))
+                elif total and drops:
+                    findings.append(("critical", f"Clients disconnected {drops} time(s); {gone} of {total} did not reconnect."))
+            except Exception as e:
+                logger.warning(f"[WIFI] Connectivity findings could not be computed: {e}")
+        if self.background_ping and self.background_ping.bg_stats:
+            rows = list(self.background_ping.bg_stats.values())
+            losses = [row["loss_percent"] for row in rows if row.get("sent")]
+            silent = sum(1 for row in rows if not row.get("sent"))
+            if losses:
+                average = sum(losses) / len(losses)
+                if average <= 0:
+                    findings.append(("positive", "No packet loss on the background ping."))
+                elif average < 2:
+                    findings.append(("positive", f"Packet loss on the background ping was minimal ({average:.1f}% on average)."))
+                elif average < 10:
+                    findings.append(("warning", f"Packet loss on the background ping was moderate ({average:.1f}% on average)."))
+                else:
+                    findings.append(("critical", f"Packet loss on the background ping was high ({average:.1f}% on average)."))
+            if silent:
+                findings.append(("warning", f"{silent} client(s) never sent a ping, so their connectivity could not be verified."))
+        return findings
+
+    def client_name(self, eid):
+        return html_lib.escape(str(self.devices_data.get(eid, {}).get("hostname") or eid))
+
+    def playback_findings(self):
+        """Findings about how the clients played the stream."""
+        findings = []
+        clients = self.robo_client_ids()
+        reporting = [eid for eid in clients if self.stats.get(eid)]
+        if clients and not reporting:
+            findings.append(("critical", "No client reported playback statistics, so the stream quality could not be assessed."))
+        elif len(reporting) < len(clients):
+            silent = ", ".join(self.client_name(e) for e in clients if e not in reporting)
+            findings.append(("warning", f"{len(clients) - len(reporting)} of {len(clients)} client(s) never reported "
+                                        f"playback statistics: {silent}."))
+        for client, error in self.android_errors.items():
+            findings.append(("critical", f"Android client {html_lib.escape(str(client))} could not run VLC: {html_lib.escape(str(error))}."))
+
+        losses = []
+        stalls = []
+        for eid in reporting:
+            stats = self.stats[eid]
+            shown, lost = self._to_num(stats.get("frames_displayed")), self._to_num(stats.get("frames_lost"))
+            if shown is not None and lost is not None and shown + lost > 0:
+                losses.append((self.client_name(eid), 100.0 * lost / (shown + lost), lost))
+            parsed = stats.get("parsed") if isinstance(stats.get("parsed"), dict) else {}
+            count = self._to_num(parsed.get("stall_events_so_far"))
+            if count is not None:
+                stalls.append((self.client_name(eid), count))
+        lossy = sorted((entry for entry in losses if entry[1] >= 1), key=lambda entry: -entry[1])
+        if losses and not lossy:
+            findings.append(("positive", f"Frame loss stayed under 1% on every laptop client (average {sum(entry[1] for entry in losses) / len(losses):.2f}%)."))
+        for name, percent, lost in lossy[:3]:
+            findings.append(("critical" if percent >= 5 else "warning", f"{name} lost {percent:.1f}% of its video frames ({lost:g} frames)."))
+        if len(lossy) > 3:
+            findings.append(("warning", f"{len(lossy) - 3} more client(s) lost 1% or more of their frames."))
+        buffering = [entry for entry in stalls if entry[1] > 0]
+        if stalls and not buffering:
+            findings.append(("positive", "No possible buffering events on any Android client."))
+        for name, count in buffering:
+            findings.append(("warning", f"Android client {name} had {count:g} possible buffering event(s)."))
+
+        events = self.transitions.get("host_rotation", [])
+        if events:
+            outages = [e["outage_s"] for e in events if e.get("outage_s") is not None]
+            text = f"The hosted stream was switched {len(events)} time(s)"
+            if outages:
+                text += f"; it was down for {max(outages):.1f} s at most ({sum(outages) / len(outages):.1f} s on average) during a switch"
+            findings.append(("neutral", text + "."))
+            unconfirmed = [e for e in events if not e.get("up_time")]
+            if unconfirmed:
+                findings.append(("warning", f"The new stream was not confirmed after {len(unconfirmed)} switch(es)."))
+        return findings
+
+    def signal_findings(self):
+        """Findings about the clients' signal strength, from the robot samples when there are any."""
+        readings = {}
+        for row in self.robo_rows:
+            value = self._to_num(row.get("RSSI"))
+            if value is not None and is_associated(row.get("BSSID", "")):
+                readings.setdefault(row["Port"], []).append(abs(value))
+        if not readings:
+            for eid in self.robo_client_ids():
+                value = self._to_num(self.devices_data[eid].get("rssi"))
+                if value is not None:
+                    readings[eid] = [abs(value)]
+        if not readings:
+            return []
+        averages = {eid: sum(values) / len(values) for eid, values in readings.items()}
+        weak = [eid for eid, value in averages.items() if value > 65]
+        if not weak:
+            return []
+        names = ", ".join(self.client_name(e) for e in weak)
+        return [("warning", f"{len(weak)} of {len(averages)} client(s) had weak signal (average RSSI below -65 dBm), "
+                            f"which may have affected their playback: {names}.")]
+
+    def robot_findings(self):
+        """Findings about the robot run, roaming and band steering."""
+        if not self.do_robo:
+            return []
+        findings = []
+        if self.robo_unreachable:
+            findings.append(("warning", f"The robot could not reach point(s) {', '.join(self.robo_unreachable)}, so they were skipped."))
+        if self.robo_reached:
+            findings.append(("neutral", f"The robot reached {len(self.robo_reached)} point(s) in the run ({self.robo_mode_name})."))
+        if self.continuous and self.cycle_log:
+            findings.append(("neutral" if len(self.cycle_log) >= self.cycles else "warning",
+                             f"Completed {len(self.cycle_log)} of {self.cycles} cycle(s)."))
+        if self.robo and self.robo.charging_timestamps:
+            findings.append(("neutral", f"The robot went to charge {len(self.robo.charging_timestamps)} time(s) during the test."))
+        if not self.robo_rows and self.continuous:
+            findings.append(("critical", "No samples were collected while the robot moved."))
+            return findings
+
+        per_client = {}
+        for port in self.robo_client_ids():
+            per_client[port] = [r for r in self.robo_rows if r["Port"] == port]
+        if self.do_roaming:
+            roams, steers, gaps, lost = 0, 0, [], 0
+            for rows in per_client.values():
+                for previous, row in self.robo_roaming_events(rows):
+                    if previous["Node"] != row["Node"]:
+                        roams += 1
+                        gaps.append(row["Epoch"] - previous["Epoch"])
+                        window = [r for r in rows if previous["Epoch"] <= r["Epoch"] <= row["Epoch"]]
+                        lost += counter_increase(r["Frames_Lost"] for r in window) or 0
+                    else:
+                        steers += 1
+            if not roams:
+                seen = unique_text(r["BSSID"] for r in self.robo_rows if is_associated(r["BSSID"]))
+                findings.append(("warning", f"No roam between the listed APs was observed. The clients were on: {seen}."))
+            else:
+                findings.append(("positive", f"{roams} roam(s) between APs were observed across {len(per_client)} client(s)"
+                                             + (f", plus {steers} band steer(s)." if steers else ".")))
+                longest = max(gaps)
+                findings.append(("warning" if longest > 5 else "positive",
+                                 f"The longest roam took {longest:.1f} s; {lost:g} video frame(s) were lost during roams."))
+        if self.do_bandsteering:
+            steered = 0
+            for rows in per_client.values():
+                changes = self.robo_bssid_changes(rows)
+                steered += len([1 for _, row in changes if not self.bssids or row["BSSID"] in self.bssids])
+            if steered:
+                findings.append(("positive", f"{steered} band steering event(s) were observed across {len(per_client)} client(s)."))
+            else:
+                seen = unique_text(r["BSSID"] for r in self.robo_rows if is_associated(r["BSSID"]))
+                findings.append(("warning", f"No band steering was observed; the clients stayed on {seen}."))
+        return findings
+
+    def add_key_findings(self, report):
+        """A short, plain-English summary of what the test showed, most important first."""
+        findings = (self.playback_findings() + self.signal_findings() + self.robot_findings()
+                    + self.connectivity_findings())
+        order = {"critical": 0, "warning": 1, "neutral": 2, "positive": 3}
+        findings.sort(key=lambda finding: order[finding[0]])
+        if findings:
+            report.build_findings_card("Key Findings", [{"type": kind, "text": text} for kind, text in findings])
+
     def write_stats_csvs(self, folder):
         """One CSV per client with every playback sample the test collected. Returns the file names."""
         names = []
@@ -2029,15 +2323,6 @@ class VLCStream(Realm):
             except OSError as e:
                 logger.warning(f"[CSV] Could not write {name}: {e}")
         return names
-
-    @staticmethod
-    def add_csv_links(report, names):
-        """A list of the CSV files kept next to the report."""
-        if not names:
-            return
-        items = "".join(f"<li><a href='{html_lib.escape(n)}' target='_blank'>{html_lib.escape(n)}</a></li>" for n in names)
-        report.set_custom_html(f"<div class='chart-card' style='text-align:left;'><h3>Test Data (CSV)</h3><ul>{items}</ul></div>")
-        report.build_custom()
 
     def extract_data_for_reporting_for_laptop_clients(self):
 
@@ -2379,6 +2664,11 @@ class VLCStream(Realm):
             report.set_obj_html(_obj_title="Test Overview", _obj=self.report_overview())
             report.build_objective()
 
+            try:
+                self.add_key_findings(report)
+            except Exception as e:
+                logger.warning(f"[REPORT] Key findings could not be added: {e}", exc_info=True)
+
             final_data = self.extract_data_for_reporting_for_laptop_clients()
             android_data = self.extract_data_for_reporting_for_android_clients()
             if len(final_data["hostnames"]) == 0:
@@ -2532,16 +2822,15 @@ class VLCStream(Realm):
                 report.set_table_dataframe(transitions_df)
                 report.build_table()
 
-            csv_names = self.write_stats_csvs(report.path_date_time)
-            csv_names += [os.path.basename(p) for p in self.robo_csv_files]
-            self.add_csv_links(report, csv_names)
+            self.write_stats_csvs(report.path_date_time)
 
             if self.do_robo:
                 self.add_robo_report_sections(report)
 
+            self.add_analysis_to_report(report)
+
             self.build_configuration_cards(report, self.generate_test_setup_info())
 
-            report.build_custom()
             report.build_footer()
             report.write_html()
             report.write_pdf(_page_width="420mm", _page_height="420mm")
@@ -2596,6 +2885,7 @@ class VLCStream(Realm):
                 self.robo_coordinate = self.robo.from_coordinate
                 self.robo_leg = (self.robo_coordinate, self.robo_coordinate)
 
+            self.start_analysis()
             self.start_generic()
             started = True
             self.begin_rotation_clock()
@@ -2614,6 +2904,7 @@ class VLCStream(Realm):
             self.robo_stop_sampler()
             if started:
                 self.robo_release_clients()
+                self.stop_analysis()
             self.robo_finished = True
 
     def robo_run_per_point(self):
@@ -2886,15 +3177,14 @@ class VLCStream(Realm):
                         f"{', '.join(self.robo_reached) or 'none'}. Points not reached: "
                         f"{', '.join(self.robo_unreachable) or 'none'}.")
 
-    @staticmethod
-    def robo_summarise(rows, previous=None):
+    def robo_summarise(self, rows, previous=None):
         """Table columns describing one device over a set of samples. `previous` is the
         sample before them, so counter growth between two sets is not lost."""
         counted = ([previous] if previous else []) + rows
         return {
             "BSSID": unique_text(r["BSSID"] for r in rows),
             "Channel": unique_text(r["Channel"] for r in rows),
-            "Avg RSSI (dBm)": show_number(mean_of(leading_number(r["RSSI"]) for r in rows)),
+            "Avg RSSI (dBm)": show_number(mean_of(self._to_num(r["RSSI"]) for r in rows)),
             "Frames Displayed": show_number(counter_increase(r["Frames_Displayed"] for r in counted)),
             "Frames Lost": show_number(counter_increase(r["Frames_Lost"] for r in counted)),
             "Buffers Lost": show_number(counter_increase(r["Buffers_Lost"] for r in counted)),
@@ -3029,7 +3319,7 @@ class VLCStream(Realm):
                     "Visits": len(node_visits),
                     "Time On Node (s)": show_number(round(seconds.get(label, 0))),
                     "BSSIDs": unique_text(r["BSSID"] for r in every),
-                    "Avg RSSI (dBm)": show_number(mean_of(leading_number(r["RSSI"]) for r in every)),
+                    "Avg RSSI (dBm)": show_number(mean_of(self._to_num(r["RSSI"]) for r in every)),
                     "Avg Bitrate (kb/s)": show_number(mean_of(r["Bitrate_kbps"] for r in every)),
                     "Frames Lost": show_number(sum(x for x in lost if x is not None) if any(x is not None for x in lost) else None),
                     "Buffers Lost": show_number(sum(x for x in buffers if x is not None) if any(x is not None for x in buffers) else None),
@@ -3205,7 +3495,7 @@ class VLCStream(Realm):
             if not changes:
                 seen = unique_text(r["BSSID"] for r in rows if is_associated(r["BSSID"]))
                 channels = unique_text(r["Channel"] for r in rows)
-                rssi = [leading_number(r["RSSI"]) for r in rows]
+                rssi = [self._to_num(r["RSSI"]) for r in rows]
                 rssi = [v for v in rssi if v is not None]
                 never = [b for b in self.bssids if b not in seen.split(", ")]
                 text = (f"No band steering events observed. The client stayed on BSSID {seen} "
@@ -3235,8 +3525,8 @@ class VLCStream(Realm):
             self.robo_title(report, "Charging Timestamps", "Robot did not go to charge during this test.")
             return
         self.robo_title(report, "Charging Timestamps")
-        self.robo_table(report, [{"S.No": i, "Charge Dock Arrival": whole_seconds(arrival),
-                                  "Charging Completed": whole_seconds(completed)}
+        self.robo_table(report, [{"S.No": i, "Charge Dock Arrival": arrival.strftime("%Y-%m-%d %H:%M:%S"),
+                                  "Charging Completed": completed.strftime("%Y-%m-%d %H:%M:%S")}
                                  for i, (arrival, completed) in enumerate(self.robo.charging_timestamps, 1)])
 
     @staticmethod
@@ -3559,6 +3849,16 @@ NOTES:
                       default=None,
                       help='Path to a JSON file (or an inline JSON string) with floor and robot point '
                            'data, used to draw the points on the floor plan in the report')
+    extras = parser.add_argument_group('Wi-Fi analysis and background ping')
+    extras.add_argument('--wifi_analysis', action='store_true',
+                        help='Analyze the Wi-Fi messages of the clients (connects, disconnects, scans, association '
+                             'rejections) during the test and add the result to the report')
+    extras.add_argument('--enable_bg_ping', action='store_true',
+                        help='Ping from the clients in the background while the test runs and add the statistics to the report')
+    extras.add_argument('--bg_ping_target', type=str, default=None,
+                        help='IP, domain name or LANforge port the background ping targets. Defaults to --server_ip')
+    extras.add_argument('--bg_ping_interval', type=float, default=1,
+                        help='Seconds between two background pings. Defaults to 1')
     parser.add_argument('--help_summary', default=None, action="store_true", help='Show summary of what this script does')
     parser.add_argument('--lf_logger_config_json', help='--lf_logger_config_json <json file>, json configuration of logger')
 
@@ -3597,6 +3897,8 @@ NOTES:
     if args.lf_logger_config_json:
         logger_config.lf_logger_config_json = args.lf_logger_config_json
         logger_config.load_lf_logger_config()
+    else:
+        use_readable_log_times()
 
     # After the logger config is loaded, so the run-log handler is not discarded by it.
     setup_run_log()
@@ -3657,7 +3959,9 @@ NOTES:
         do_bandsteering=args.do_bandsteering, bssids=bssids,
         do_roaming=args.do_roaming, roaming_bssids=roaming_bssids,
         robot_wait_duration=args.robot_wait_duration, get_live_view=args.get_live_view,
-        total_floors=args.total_floors, robo_coordinates_json=args.robo_coordinates_json)
+        total_floors=args.total_floors, robo_coordinates_json=args.robo_coordinates_json,
+        wifi_analysis=args.wifi_analysis, enable_bg_ping=args.enable_bg_ping,
+        bg_ping_target=args.bg_ping_target, bg_ping_interval=args.bg_ping_interval)
     vlc_stream_obj.preflight_checks()
     if use_robot:
         try:
@@ -3688,6 +3992,7 @@ NOTES:
             # Starts and stops the clients itself, around the robot's movement.
             vlc_stream_obj.robo_run()
         else:
+            vlc_stream_obj.start_analysis()
             vlc_stream_obj.start_generic()
             vlc_stream_obj.begin_rotation_clock()
             logger.info("starting test")
@@ -3706,6 +4011,7 @@ NOTES:
                 time.sleep(20)
 
             vlc_stream_obj.stop_generic()
+            vlc_stream_obj.stop_analysis()
 
         vlc_stream_obj.print_run_summary()
         vlc_stream_obj.create_report()
@@ -3713,6 +4019,8 @@ NOTES:
         # Always stop the hosts we started, including on Ctrl+C or an error --
         # otherwise stale VLC processes hold the RC ports for the next run.
         vlc_stream_obj.stop_local_hosts()
+        vlc_stream_obj.stop_analysis()
+        vlc_stream_obj.cleanup_analysis()
         # Last, so the saved log includes the shutdown lines.
         vlc_stream_obj.save_run_artifacts()
 
