@@ -154,6 +154,11 @@
         python3 lf_interop_throughput.py --mgr 192.168.204.74 --mgr_port 8080 --upstream_port eth0 --test_duration 30s --traffic_type lf_udp --ssid NETGEAR_2G_wpa2
         --passwd Password@123 --security wpa2 --do_interopability --device_list 1.15,1.400 --download 10000000 --interopability_config
 
+        EXAMPLE-10:
+        Command Line Interface to run interoperability test with Wi-Fi analysis and background ping
+        python3 lf_interop_throughput.py --mgr 192.168.220.125 --mgr_port 8080 --upstream_port eth2 --test_duration 1m --download 2000000000 --traffic_type lf_udp
+        --do_interopability --wifi_analysis --enable_bg_ping
+
     TO PERFORM TEST WITH IOT:
         EXAMPLE-1:
         Command Line Interface to run the Test along with IOT without device list
@@ -2923,6 +2928,36 @@ class Throughput(Realm):
             rating_colors.append(color)
         return dl_scores, ul_scores, overall_scores, ratings, rating_colors
 
+    # Interoperability test only: each client is rated against its own link rate, not against the offered load.
+    # (minimum efficiency %, rating label, rating color), highest band first
+    INTEROPERABILITY_RATING_BANDS = [(90, "Excellent", "#1e7e34"), (75, "Good", "#28a745"),
+                                     (50, "Average", "#f1c40f"), (0, "Poor", "#e74c3c")]
+    # Share of the link rate a client is expected to achieve over Wi-Fi, used for both TCP and UDP traffic
+    INTEROPERABILITY_EFFICIENCY_FACTOR = 0.65
+    # Points per client rating, averaged to get the overall rating: an average within 0.5 of a rating's points
+    # gives that rating, i.e. Excellent (>= 3.5), Good (>= 2.5), Average (>= 1.5) or Poor
+    INTEROPERABILITY_RATING_POINTS = {"Excellent": 4, "Good": 3, "Average": 2, "Poor": 1}
+
+    def get_interoperability_efficiency(self, client_df, rate_column_prefix, achieved_throughput):
+        """Calculates link rate, expected throughput, and efficiency % for download or upload.
+        Returns (link_rate_mbps, expected_throughput_mbps, efficiency_percent).
+        """
+        rate_columns = [column for column in client_df.columns if column.startswith(rate_column_prefix)]
+        rate_texts = [str(rate_value) for rate_value in client_df[rate_columns[0]].values.tolist()] if rate_columns else []
+        link_rates_mbps = [round(rate_mbps, 1) for rate_mbps in (self._parse_mbps(rate_text.replace("Gbps", "")) * (1000 if "Gbps" in rate_text else 1)
+                                                                 for rate_text in rate_texts) if rate_mbps > 0]
+        link_rate = max(set(link_rates_mbps), key=link_rates_mbps.count) if link_rates_mbps else 0.0
+        expected_throughput = round(link_rate * self.INTEROPERABILITY_EFFICIENCY_FACTOR, 1)
+        efficiency_percent = round(self._parse_mbps(achieved_throughput) / expected_throughput * 100, 1) if expected_throughput else 0.0
+        return link_rate, expected_throughput, efficiency_percent
+
+    @staticmethod
+    def get_interoperability_achieved_throughput(client_row):
+        """Returns a client's achieved throughput (Mbps) from its table row: the one direction that ran,
+        or download + upload in a bidirectional test.
+        """
+        return round(sum(value for column, value in client_row.items() if column.startswith("Achieved Throughput")), 2)
+
     def build_overall_test_verdict(self, report, download_data, upload_data, download_list, upload_list, devices):
         """Adds the "Overall Test Verdict" card: devices tested, intended vs. achieved load,
         load achievement percentage, and an overall rating. The rating is also kept in
@@ -3094,6 +3129,164 @@ class Throughput(Realm):
             report.build_custom()
         except Exception as error:
             logger.warning("Test summary could not be added to the report: %s", error)
+
+    def add_interoperability_verdict_and_key_findings(self, report, client_rows):
+        """Adds the Overall Test Verdict and Key Findings cards for the interoperability report.
+        Summarizes per-band throughput, receive drop, RSSI, any low-efficiency outlier, and overall rating.
+        """
+        get_achieved_throughput = self.get_interoperability_achieved_throughput
+        total_clients = len(client_rows)
+
+        def format_mbps(throughput_mbps):
+            """Formats a throughput for a key finding: 10 Mbps or more without decimals (361), smaller values with one decimal (7.5)."""
+            return "{:.0f}".format(throughput_mbps) if throughput_mbps >= 10 else "{:.1f}".format(throughput_mbps)
+
+        def all_clients_text(client_count):
+            """Returns "Both clients" for two clients, otherwise "All <client_count> clients", to start a key finding."""
+            return "Both clients" if client_count == 2 else "All {} clients".format(client_count)
+
+        highest_client = max(client_rows, key=get_achieved_throughput)
+        lowest_client = min(client_rows, key=get_achieved_throughput)
+        average_points = sum(self.INTEROPERABILITY_RATING_POINTS[client["Rating"]] for client in client_rows) / total_clients
+        overall_rating = next((label for label, points in self.INTEROPERABILITY_RATING_POINTS.items() if average_points >= points - 0.5), "Poor")
+        rating_colors = {label: color for _, label, color in self.INTEROPERABILITY_RATING_BANDS}
+        device_count_per_os = Counter(client["Device Type"] for client in client_rows)
+        report.build_info_card(title="Overall Test Verdict", items=[
+            {"label": "Total Devices Tested",
+             "value": "{} ({})".format(total_clients, ", ".join("{}: {}".format(os_name, count) for os_name, count in device_count_per_os.items()))},
+            {"label": "Highest Peak Throughput", "value": "{} Mbps ({})".format(get_achieved_throughput(highest_client), highest_client["Device Name"])},
+            {"label": "Lowest Peak Throughput", "value": "{} Mbps ({})".format(get_achieved_throughput(lowest_client), lowest_client["Device Name"])},
+            {"label": "Overall Rating",
+             "value": "<span style='color:{}; font-weight:800;'>{}</span>".format(rating_colors[overall_rating], overall_rating)},
+        ])
+
+        # Traffic completion. A band with one client, or whose clients all achieved the same throughput, shows a single value.
+        clients_without_traffic = [client["Device Name"] for client in client_rows if get_achieved_throughput(client) <= 0]
+        throughput_by_band = {}
+        for client in client_rows:
+            if get_achieved_throughput(client) > 0:
+                throughput_by_band.setdefault(client["Band"] if client["Band"] != "-" else "an unknown band", []).append(get_achieved_throughput(client))
+        band_phrases = []
+        for band_index, (band, throughputs) in enumerate(sorted(throughput_by_band.items(), key=lambda item: -len(item[1]))):
+            lowest_text, highest_text = format_mbps(min(throughputs)), format_mbps(max(throughputs))
+            if len(throughputs) == 1:
+                band_phrases.append("the client on {} achieved {} Mbps".format(band, highest_text))
+            else:
+                # The first band reads "clients on 5 GHz", the next ones "the 3 clients on 2.4 GHz"
+                band_phrases.append("{} on {} {}".format(
+                    "clients" if band_index == 0 else "the {} clients".format(len(throughputs)), band,
+                    "each achieved {} Mbps".format(highest_text) if lowest_text == highest_text else "achieved {}–{} Mbps".format(lowest_text, highest_text)))
+        band_ranges_text = ", while ".join(band_phrases)
+        if total_clients == 1 and clients_without_traffic:
+            key_findings = ["The client passed no traffic during its test run."]
+        elif total_clients == 1:
+            band, throughputs = next(iter(throughput_by_band.items()))
+            key_findings = ["The client completed its test run and passed traffic, achieving {} Mbps on {}.".format(format_mbps(throughputs[0]), band)]
+        elif not clients_without_traffic:
+            key_findings = ["{} completed their test run and passed traffic. {}.".format(
+                all_clients_text(total_clients), band_ranges_text[0].upper() + band_ranges_text[1:])]
+        elif len(clients_without_traffic) == total_clients:
+            key_findings = ["Neither client passed traffic during its test run." if total_clients == 2
+                            else "None of the {} clients passed traffic during their test run.".format(total_clients)]
+        else:
+            key_findings = ["{} of {} clients passed no traffic during {} test run ({}). Of the rest, {}.".format(
+                len(clients_without_traffic), total_clients, "its" if len(clients_without_traffic) == 1 else "their",
+                ", ".join(clients_without_traffic), band_ranges_text)]
+
+        # Receive drop: at or below 1% is minimal, up to 3% is still reliable, and only above 3% is high (an issue)
+        rx_drop_per_client = [max(value for column, value in client.items() if column.startswith("Avg Rx Drop")) for client in client_rows]
+        high_drop_clients = [(client["Device Name"], rx_drop) for client, rx_drop in zip(client_rows, rx_drop_per_client) if rx_drop > 3]
+        minimal_drop_count = sum(1 for rx_drop in rx_drop_per_client if rx_drop <= 1)
+        if total_clients == 1:
+            if rx_drop_per_client[0] > 3:
+                key_findings.append("Receive drop was {}%, above 3%, indicating less reliable data delivery under load.".format(rx_drop_per_client[0]))
+            elif rx_drop_per_client[0] > 1:
+                key_findings.append("Receive drop was {}%, at or below 3%, indicating reliable data delivery under load.".format(rx_drop_per_client[0]))
+            else:
+                key_findings.append("Receive drop was minimal at {}%, indicating reliable data delivery under load.".format(rx_drop_per_client[0]))
+        elif minimal_drop_count == total_clients:
+            key_findings.append("Receive drop was minimal, with {} at or below 1%, indicating reliable data delivery "
+                                "under load.".format(all_clients_text(total_clients).lower()))
+        elif not high_drop_clients and minimal_drop_count:
+            # e.g. "Receive drop was minimal, with 13 of 17 clients at or below 1% and none above 3%, ..."
+            key_findings.append("Receive drop was minimal, with {} of {} clients at or below 1% and none above 3%, indicating reliable "
+                                "data delivery under load.".format(minimal_drop_count, total_clients))
+        elif not high_drop_clients:
+            key_findings.append("Receive drop stayed at or below 3%, with {} between 1% and 3%, indicating reliable data delivery "
+                                "under load.".format(all_clients_text(total_clients).lower()))
+        elif len(high_drop_clients) == total_clients:
+            lowest_drop, highest_drop = min(rx_drop_per_client), max(rx_drop_per_client)
+            key_findings.append("{} had receive drop above 3% ({}), indicating less reliable data delivery under load.".format(
+                all_clients_text(total_clients),
+                "{}%".format(highest_drop) if lowest_drop == highest_drop else "{}–{}%".format(lowest_drop, highest_drop)))
+        else:
+            other_client_count = total_clients - len(high_drop_clients)
+            key_findings.append("{} of {} clients had receive drop above 3% ({}), indicating less reliable data delivery under load; "
+                                "the other {} stayed at or below 3%.".format(
+                                    len(high_drop_clients), total_clients,
+                                    ", ".join("{} {}%".format(device_name, rx_drop) for device_name, rx_drop in high_drop_clients),
+                                    "client" if other_client_count == 1 else "{} clients".format(other_client_count)))
+
+        # Signal quality, shown as one RSSI when all clients had the same signal, otherwise strongest to weakest, e.g. "-35 to -46 dBm"
+        rssi_values = [client["RSSI (dBm)"] for client in client_rows if client["RSSI (dBm)"] != ""]
+        if rssi_values:
+            weak_rssi_values = [rssi for rssi in rssi_values if rssi < -65]
+            strongest_rssi, weakest_rssi = max(rssi_values), min(rssi_values)
+            rssi_range_text = ("{} dBm".format(strongest_rssi) if strongest_rssi == weakest_rssi
+                               else "{} to {} dBm".format(strongest_rssi, weakest_rssi))
+            if not weak_rssi_values:
+                key_findings.append("Signal quality remained strong for {} ({}), ensuring throughput results were not impacted by poor "
+                                    "wireless conditions.".format({1: "the client", 2: "both clients"}.get(total_clients, "all clients"), rssi_range_text))
+            elif total_clients == 1:
+                key_findings.append("The client had a weak signal ({}), which may have impacted its throughput results.".format(rssi_range_text))
+            elif len(weak_rssi_values) == len(rssi_values):
+                key_findings.append("{} had a weak signal ({}), which may have impacted their throughput results.".format(
+                    all_clients_text(len(rssi_values)), rssi_range_text))
+            else:
+                key_findings.append("{} of {} clients had a weak signal (below -65 dBm), which may have impacted {} throughput results.".format(
+                    len(weak_rssi_values), len(rssi_values), "its" if len(weak_rssi_values) == 1 else "their"))
+
+        # Outlier. Clients that passed no traffic are already named in the traffic point, so they are not compared.
+        clients_with_traffic = [client for client in client_rows if get_achieved_throughput(client) > 0]
+        good_signal_clients = [client for client in clients_with_traffic if client["RSSI (dBm)"] != "" and client["RSSI (dBm)"] >= -65]
+        outlier = None
+        if len(clients_with_traffic) >= 2:
+            outlier = (min(good_signal_clients, key=lambda client: client["Efficiency (%)"]) if good_signal_clients
+                       else min(clients_with_traffic, key=get_achieved_throughput))
+        if outlier is not None and outlier["Rating"] in ("Average", "Poor") and good_signal_clients:
+            # "the strongest Windows signal" when no other client of the same OS had a stronger signal
+            same_os_rssi_values = [client["RSSI (dBm)"] for client in client_rows
+                                   if client["Device Type"] == outlier["Device Type"] and client["RSSI (dBm)"] != ""]
+            key_findings.append("{} was the one outlier, reaching {} Mbps ({}% efficiency) despite {}, and should be rechecked.".format(
+                outlier["Device Name"], format_mbps(get_achieved_throughput(outlier)), outlier["Efficiency (%)"],
+                "the strongest {} signal".format(outlier["Device Type"])
+                if len(same_os_rssi_values) > 1 and outlier["RSSI (dBm)"] == max(same_os_rssi_values)
+                else "a strong signal ({} dBm)".format(outlier["RSSI (dBm)"])))
+        elif outlier is not None and outlier["Rating"] in ("Average", "Poor"):
+            key_findings.append("{} was the one outlier, with the lowest throughput of {} Mbps ({}% efficiency){}, and should be rechecked.".format(
+                outlier["Device Name"], format_mbps(get_achieved_throughput(outlier)), outlier["Efficiency (%)"],
+                " on a weak signal ({} dBm)".format(outlier["RSSI (dBm)"]) if outlier["RSSI (dBm)"] != "" else ""))
+
+        # Overall result: summarize overall rating and whether clients passed traffic.
+        has_issue = bool(clients_without_traffic)
+        if total_clients == 1:
+            efficiency_text = " ({}% against the client's link rate)".format(client_rows[0]["Efficiency (%)"])
+            operation_text = ", but the client did not pass traffic reliably" if has_issue else " and stable operation for the client"
+        else:
+            efficiency_text = ""
+            operation_text = (", but not all clients passed traffic reliably" if has_issue
+                              else " and stable operation across {} clients".format("both" if total_clients == 2 else "all"))
+        key_findings.append("Overall, the AP demonstrated {} throughput efficiency{}{}.".format(
+            overall_rating.lower(), efficiency_text, operation_text))
+        # Same card as the throughput report's Key Findings
+        try:
+            report.set_custom_html(
+                "<div class='info-card'><div class='info-card-header'>Key Findings</div>"
+                "<ul style='margin:0; padding-left:20px; display:flex; flex-direction:column; gap:10px;'>{}</ul></div>".format(
+                    "".join("<li style='font-size:14px; color:var(--ink); line-height:1.5;'>{}</li>".format(key_finding) for key_finding in key_findings)))
+            report.build_custom()
+        except Exception as error:
+            logger.warning("Key Findings could not be added to the report: %s", error)
 
     def add_bandsteering_summary_to_report(self, report, df):
         """Adds the "Overall Band Steer Events Occurred Per Client" pie chart to the report,
@@ -4397,17 +4590,20 @@ class Throughput(Realm):
 
             logger.info("path: {}".format(report_path))
             logger.info("path_date_time: {}".format(report_path_date_time))
-            report.set_title("Interoperability Test")
+            report.set_title("LANforge Interop<br>Interoperability Test<br>"
+                             "<span style='font-size:0.45em; font-weight:400;'>(Real Client Performance Validation)</span>")
             report.build_banner()
-            # objective title and description
-            report.set_obj_html(_obj_title="Objective",
-                                _obj="The Candela Interoperability test is designed to measure an Access Point’s client performance when handling different amounts of Real clients"
-                                " like android, Linux, windows, MacOS and IOS. The test allows the user to increase the number of clients in user-defined steps for each test iteration and"
-                                " measure the per-client throughput for each trial. Along with throughput other measurements made are client connection times, Station 4-Way"
-                                " Handshake time, DHCP times, and more. The expected behavior is for the AP to be able to handle several stations (within the limitations of the"
-                                " AP specs) and make sure all Clients get a fair amount of airtime both upstream and downstream. An AP that scales well will not show a"
-                                " significant overall throughput decrease as more Real clients are added.")
+            report.set_obj_html(_obj_title="Test Overview",
+                                _obj="The Candela Interoperability test is designed to measure an Access Point’s performance when handling single real clients"
+                                " using different OS, such as Android, Linux, Windows, and iOS. The test evaluates the per-client performance over a given"
+                                " duration, measuring the throughput for each client. Additionally, it ensures that all clients receive a fair share of"
+                                " airtime for both upstream and downstream traffic based on the client specifications.")
             report.build_objective()
+            # Overall Test Verdict and Key Findings need every client's result, so they are inserted at this position after the loop
+            verdict_insert_position = len(report.html)
+            # One row per client for the overall results table, Key Findings and the Expected vs Achieved graph
+            interoperability_rows = []
+            traffic_direction_text = {"Download": "download", "Upload": "upload"}.get(self.direction, "upload and download")
 
             # Initialize counts and lists for device types
             android_devices, windows_devices, linux_devices, mac_devices, ios_devices = 0, 0, 0, 0, 0
@@ -4451,15 +4647,31 @@ class Throughput(Realm):
                 total_devices += f" iOS({ios_devices})"
 
             # Construct test_setup_info dictionary for test setup table
+            # Device names grouped by OS, e.g. {"Windows": ["DESKTOP-1", "LAPTOP-2"], "Android": ["vivomob"]}
+            device_names_by_os = {}
+            for device_name, device_os in zip(all_devices_names, device_type):
+                device_names_by_os.setdefault(device_os, []).append(device_name.split("(")[0])
+            duration_minutes, duration_seconds = divmod(int(self.test_duration) * len(incremental_capacity_list), 60)
             test_setup_info = {
-                "Test name": self.test_name,
-                "Traffic Duration in minutes": round(int(self.test_duration) * len(incremental_capacity_list) / 60, 2),
+                "Test Name": self.test_name,
+                "Device List": "; ".join("{} ({})".format(", ".join(names), os_name) for os_name, names in device_names_by_os.items()),
+                "No of Devices": "Total ({}): {}".format(
+                    len(device_type), ", ".join("{} ({})".format(os_name, len(names)) for os_name, names in device_names_by_os.items())),
+                "SSID": ", ".join(dict.fromkeys(ssid for ssid in self.ssid_list if ssid not in ("", "-"))) or self.ssid or "-",
                 "Traffic Type": (self.traffic_type.strip("lf_")).upper(),
                 "Traffic Direction": self.direction,
                 "Upload Rate(Mbps)": str(round(int(self.cx_profile.side_a_min_bps) / 1000000, 2)) + "Mbps",
                 "Download Rate(Mbps)": str(round(int(self.cx_profile.side_b_min_bps) / 1000000, 2)) + "Mbps",
-                # "Packet Size" : str(self.cx_profile.side_a_min_pdu) + " Bytes"
+                "Traffic Duration (hh:mm:ss)": "{:02d}:{:02d}:{:02d}".format(duration_minutes // 60, duration_minutes % 60, duration_seconds),
             }
+
+            report.set_custom_html("<h2>Test Results</h2>")
+            report.build_custom()
+            report.set_obj_html(
+                _obj_title="Real Time Throughput per Device",
+                _obj="The graphs below illustrate the real-time {} throughput observed for each device during its test run. The X-axis "
+                     "represents time, while the Y-axis indicates throughput measured in Mbps.".format(traffic_direction_text))
+            report.build_objective()
 
             # Loop through iterations and build graphs, tables for each device
             for i in range(len(iterations_before_test_stopped_by_user)):
@@ -4562,7 +4774,7 @@ class Throughput(Realm):
                     devices_data_to_create_bar_graph.append(upload_data)
                     label_data = ['Download', 'Upload']
                     real_time_data = (
-                        f"Real Time Throughput: Achieved Throughput: Download: "
+                        f"Achieved Throughput: Download: "
                         f"{round(sum(download_data[0:int(incremental_capacity_list[i])]) / len(download_data[0:int(incremental_capacity_list[i])]), 2)} Mbps, "
                         f"Upload: {round(sum(upload_data[0:int(incremental_capacity_list[i])]) / len(upload_data[0:int(incremental_capacity_list[i])]), 2)} Mbps"
                     )
@@ -4573,7 +4785,7 @@ class Throughput(Realm):
                     devices_data_to_create_bar_graph.append(download_data)
                     label_data = ['Download']
                     real_time_data = (
-                        f"Real Time Throughput: Achieved Throughput: Download: "
+                        f"Achieved Throughput: "
                         f"{round(sum(download_data[0:int(incremental_capacity_list[i])]) / len(download_data[0:int(incremental_capacity_list[i])]), 2)} Mbps"
                     )
 
@@ -4583,14 +4795,15 @@ class Throughput(Realm):
                     devices_data_to_create_bar_graph.append(upload_data)
                     label_data = ['Upload']
                     real_time_data = (
-                        f"Real Time Throughput: Achieved Throughput: Upload: "
+                        f"Achieved Throughput: "
                         f"{round(sum(upload_data[0:int(incremental_capacity_list[i])]) / len(upload_data[0:int(incremental_capacity_list[i])]), 2)} Mbps"
                     )
 
-                # Dashed Intended Load line
+                # Dashed Intended Load line, as in the Real Time Throughput graph. Only one client runs per
+                # iteration here, so the intended rate is for one client, not incremental_capacity_list[i].
                 line_graph_dashed = [False] * len(data_set_in_graph)
                 line_graph_colors = [None] * len(data_set_in_graph)
-                intended_download, intended_upload = self.intended_rates_mbps(incremental_capacity_list[i])
+                intended_download, intended_upload = self.intended_rates_mbps(1)
                 if intended_download is not None and data_set_in_graph:
                     num_points = len(data_set_in_graph[0])
                     if self.direction == "Bi-direction":
@@ -4609,13 +4822,74 @@ class Throughput(Realm):
                         line_graph_dashed.append(True)
                         line_graph_colors.append(None)
 
-                report.set_custom_html(f"<h2><u>{i + 1}. Test On Device {', '.join(devices_on_running)}:</u></h2>")
-                report.build_custom()
+                # One row per client for the overall table, rated against the client's own link rate
+                self.mac_id_list = [item.split()[-1] if ' ' in item else item for item in self.mac_id_list]
+                device_index = int(incremental_capacity_list[i]) - 1
+                # Download is compared with the Rx link rate and upload with the Tx link rate. As in the throughput
+                # test score, only the direction that ran counts, and bidirectional averages the DL and UL efficiency.
+                rx_link_rate, download_expected_throughput, download_efficiency = self.get_interoperability_efficiency(filtered_df, "Rx-Rate", download_data[-1])
+                tx_link_rate, upload_expected_throughput, upload_efficiency = self.get_interoperability_efficiency(filtered_df, "Tx-Rate", upload_data[-1])
+                if self.direction == "Download":
+                    throughput_columns = {"Link Rate (Mbps)": rx_link_rate, "Expected Throughput (Mbps)": download_expected_throughput,
+                                          "Achieved Throughput DL (Mbps)": download_data[-1], "Efficiency (%)": download_efficiency}
+                elif self.direction == "Upload":
+                    throughput_columns = {"Link Rate (Mbps)": tx_link_rate, "Expected Throughput (Mbps)": upload_expected_throughput,
+                                          "Achieved Throughput UL (Mbps)": upload_data[-1], "Efficiency (%)": upload_efficiency}
+                else:
+                    throughput_columns = {"Link Rate DL (Mbps)": rx_link_rate, "Link Rate UL (Mbps)": tx_link_rate,
+                                          "Expected Throughput DL (Mbps)": download_expected_throughput, "Expected Throughput UL (Mbps)": upload_expected_throughput,
+                                          "Achieved Throughput DL (Mbps)": download_data[-1], "Achieved Throughput UL (Mbps)": upload_data[-1],
+                                          "Efficiency DL (%)": download_efficiency, "Efficiency UL (%)": upload_efficiency,
+                                          "Efficiency (%)": round((download_efficiency + upload_efficiency) / 2, 1)}
+                # Channel the client used most during its own run; falls back to the channel read before the test
+                channel_columns = [column for column in filtered_df.columns if column.startswith("Channel")]
+                channel_samples = pd.to_numeric(filtered_df[channel_columns[0]], errors="coerce").dropna() if channel_columns else pd.Series(dtype=float)
+                client_channel = int(channel_samples.mode().iloc[0]) if not channel_samples.empty else self.channel_list[device_index]
+                client_row = {}
 
-                report.set_obj_html(
-                    _obj_title=f"{real_time_data}",
-                    _obj=" ")
-                report.build_objective()
+                # Dataframe changes with respect to groups and profiles in case of interopability
+                if self.group_name:
+                    adb_devices = self.json_get('/adb/')["devices"]
+                    resource_ids = []
+                    client_group_names = []
+                    if device_type[device_index] != 'Android':
+                        resource_ids.append(devices_on_running[-1])
+                    else:
+                        for adb_device in adb_devices:
+                            for device_info in adb_device.values():
+                                if device_info['user-name'] == devices_on_running[-1]:
+                                    resource_ids.append(device_info['name'].split('.')[2])
+                                    break
+                    for group, group_devices in self.group_device_map.items():
+                        if resource_ids[-1] in group_devices:
+                            client_group_names.append(group)
+                            break
+                    client_row["Group Name"] = client_group_names[-1]
+
+                client_row.update({
+                    "Device Type": device_type[device_index],
+                    "Device Name": devices_on_running[-1],
+                    "MAC Address": self.mac_id_list[device_index],
+                    "Channel": client_channel,
+                    "Band": ("2.4 GHz" if int(client_channel) <= 14 else "5 GHz") if str(client_channel).isdigit() else "-",
+                    "RSSI (dBm)": -rssi_data[-1] if rssi_data[-1] else "",
+                    **throughput_columns,
+                })
+                if self.direction != "Upload":
+                    client_row["Avg Rx Drop A (%)"] = download_drop[-1]
+                if self.direction != "Download":
+                    client_row["Avg Rx Drop B (%)"] = upload_drop[-1]
+                # When pass fail criteria is specified
+                if self.expected_passfail_value or self.device_csv_name:
+                    test_input_list, pass_fail_list = self.get_pass_fail_list(device_type, incremental_capacity_list[i], devices_on_running, download_data, upload_data)
+                    client_row["Pass/Fail Threshold (Mbps)"] = test_input_list[0]
+                    client_row["Status"] = pass_fail_list[0]
+                client_row["Rating"] = next(label for minimum_efficiency, label, _ in self.INTEROPERABILITY_RATING_BANDS
+                                            if client_row["Efficiency (%)"] >= minimum_efficiency)
+                interoperability_rows.append(client_row)
+
+                report.set_custom_html(f"<h3>{len(interoperability_rows)}. {devices_on_running[-1]} <span style='font-weight:400;'>{real_time_data}</span></h3>")
+                report.build_custom()
                 graph_png = lf_line_graph(
                     _data_set=data_set_in_graph,
                     _xaxis_name="Time",
@@ -4631,130 +4905,62 @@ class Throughput(Realm):
                 report.move_graph_image()
 
                 report.build_graph()
-                x_fig_size = 15
-                y_fig_size = len(devices_on_running) * .5 + 4
-                report.set_obj_html(
-                    _obj_title="Per Client Average Throughput",
-                    _obj="The graph below illustrates the observed average upload and download throughput "
-                         "achieved by each Wi-Fi client during the test. The X-axis represents the average "
-                         "throughput attained, while the Y-axis lists the individual wireless client identifiers.")
-                report.build_objective()
-                devices_on_running_trimmed = [n[:17] if len(n) > 17 else n for n in devices_on_running]
-                # Download, Upload and Bidirectional bars
-                bidirectional_data = [round(download + upload, 2) for download, upload in zip(download_data, upload_data)]
-                per_client_data_set = [download_data, upload_data, bidirectional_data]
-                per_client_label_data = ['Download', 'Upload', 'Bidirectional(UL+DL)']
-                graph = lf_bar_graph_horizontal(_data_set=per_client_data_set,
-                                                _xaxis_name="Avg Throughput(Mbps)",
-                                                _yaxis_name="Devices",
-                                                _graph_image_name=f"image_name{i}",
-                                                _label=per_client_label_data,
-                                                _yaxis_categories=devices_on_running_trimmed,
-                                                _legend_loc="best",
-                                                _legend_box=(1.0, 1.0),
-                                                _show_bar_value=True,
-                                                _figsize=(x_fig_size, y_fig_size)
-                                                )
 
-                graph_png = graph.build_bar_graph_horizontal()
-                # logger.info("graph name {}".format(graph_png))
-                graph.build_bar_graph_horizontal()
-                report.set_graph_image(graph_png)
-                report.move_graph_image()
-                report.build_graph()
+            if interoperability_rows:
                 report.set_obj_html(
-                    _obj_title="RSSI Of The Clients Connected",
-                    _obj="The graph below illustrates the received signal strength (RSSI) of each Wi-Fi client "
-                         "connected during the test. The X-axis represents the signal strength in dBm, while the "
-                         "Y-axis lists the individual wireless client identifiers.")
+                    _obj_title="Per Client Achieved vs Expected Throughput",
+                    _obj="The graph below illustrates the achieved average {} throughput of each Wi-Fi client against its expected "
+                         "throughput, calculated from the client’s link rate. The X-axis represents throughput in Mbps, while the "
+                         "Y-axis lists the individual wireless client identifiers.".format(traffic_direction_text))
                 report.build_objective()
-                graph = lf_bar_graph_horizontal(_data_set=[rssi_data],
-                                                _xaxis_name="Signal(-dBm)",
-                                                _yaxis_name="Devices",
-                                                _graph_image_name=f"signal_image_name{i}",
-                                                _label=['RSSI'],
-                                                _yaxis_categories=devices_on_running_trimmed,
-                                                _legend_loc="best",
-                                                _legend_box=(1.0, 1.0),
-                                                _show_bar_value=True,
-                                                _figsize=(x_fig_size, y_fig_size)
-                                                #    _color=['lightcoral']
-                                                )
-                graph_png = graph.build_bar_graph_horizontal()
-                # logger.info("graph name {}".format(graph_png))
-                graph.build_bar_graph_horizontal()
-                report.set_graph_image(graph_png)
+                # Bars are drawn bottom-up, so reverse the rows to list the first client at the top. Bidirectional
+                # rates download and upload separately, so each has its own expected and achieved bars.
+                rows_top_to_bottom = interoperability_rows[::-1]
+                bar_labels = (["Expected Throughput DL (Mbps)", "Achieved Throughput DL (Mbps)", "Expected Throughput UL (Mbps)",
+                               "Achieved Throughput UL (Mbps)"] if self.direction == "Bi-direction"
+                              else ["Expected Throughput (Mbps)", "Achieved Throughput (Mbps)"])
+                expected_vs_achieved_graph = lf_bar_graph_horizontal(
+                    # "Achieved Throughput (Mbps)" is not a table column: it is the one direction that ran
+                    _data_set=[[client_row.get(bar_label, self.get_interoperability_achieved_throughput(client_row))
+                                for client_row in rows_top_to_bottom] for bar_label in bar_labels],
+                    _xaxis_name="Throughput (in Mbps)",
+                    _yaxis_name="Wireless Clients",
+                    _graph_image_name="interoperability_expected_vs_achieved",
+                    _label=bar_labels,
+                    _color=["#a6a6a6", "#1f5f7f", "#d0d0d0", "#5ba3c9"][:len(bar_labels)],
+                    _yaxis_categories=[client_row["Device Name"][:17] for client_row in rows_top_to_bottom],
+                    _legend_loc="best",
+                    _legend_box=(1.0, 1.0),
+                    _show_bar_value=True,
+                    _figsize=(15, len(interoperability_rows) * .25 * len(bar_labels) + 4))
+                report.set_graph_image(expected_vs_achieved_graph.build_bar_graph_horizontal())
                 report.move_graph_image()
                 report.build_graph()
 
                 report.set_obj_html(
                     _obj_title="Overall Tabular Results for all Wi-Fi Clients",
-                    _obj="The below table provides detailed per-client throughput results -- intended and "
-                         "attained throughput, drop percentage, and scoring -- for all Wi-Fi clients.")
+                    _obj="The below table provides detailed per-client results -- link rate, expected and achieved "
+                         "throughput, efficiency, receive drop and rating -- for all Wi-Fi clients.")
                 report.build_objective()
-                self.mac_id_list = [item.split()[-1] if ' ' in item else item for item in self.mac_id_list]
-                if self.expected_passfail_value or self.device_csv_name:
-                    test_input_list, pass_fail_list = self.get_pass_fail_list(device_type, incremental_capacity_list[i], devices_on_running, download_data, upload_data)
-                bk_dataframe = {}
-
-                # Dataframe changes with respect to groups and profiles in case of interopability
-                if self.group_name:
-                    interop_tab_data = self.json_get('/adb/')["devices"]
-                    res_list = []
-                    grp_name = []
-                    if device_type[int(incremental_capacity_list[i]) - 1] != 'Android':
-                        res_list.append(devices_on_running[-1])
-                    else:
-                        for dev in interop_tab_data:
-                            for item in dev.values():
-                                if item['user-name'] == devices_on_running[-1]:
-                                    res_list.append(item['name'].split('.')[2])
-                                    break
-                    for key, value in self.group_device_map.items():
-                        if res_list[-1] in value:
-                            grp_name.append(key)
-                            break
-                    bk_dataframe["Group Name"] = grp_name[-1]
-
-                bk_dataframe[" Device Type "] = device_type[int(incremental_capacity_list[i]) - 1]
-                bk_dataframe[" Username"] = devices_on_running[-1]
-                bk_dataframe[" SSID "] = self.ssid_list[int(incremental_capacity_list[i]) - 1]
-                bk_dataframe[" MAC "] = self.mac_id_list[int(incremental_capacity_list[i]) - 1]
-                bk_dataframe[" Channel "] = self.channel_list[int(incremental_capacity_list[i]) - 1]
-                bk_dataframe[" Mode"] = self.mode_list[int(incremental_capacity_list[i]) - 1]
-                bk_dataframe[" Offered download rate (Mbps)"] = download_list[-1]
-                bk_dataframe[" Observed Average download rate (Mbps)"] = [str(download_data[-1])]
-                bk_dataframe[" Offered upload rate (Mbps)"] = upload_list[-1]
-                bk_dataframe[" Observed Average upload rate (Mbps)"] = [str(upload_data[-1])]
-                bk_dataframe[" Average RTT (ms) "] = avg_rtt_data[-1]
-                bk_dataframe[" RSSI (dBm)"] = ['' if rssi_data[-1] == 0 else '-' + str(rssi_data[-1])]
-                if self.direction == "Bi-direction":
-                    bk_dataframe[" Avg Drop % UL "] = upload_drop
-                    bk_dataframe[" Avg Drop % DL "] = download_drop
-                elif self.direction == 'Download':
-                    bk_dataframe[" Avg Drop % DL "] = download_drop
-                    bk_dataframe[" Avg Drop % UL "] = [0.0] * len(download_drop)
-                else:
-                    bk_dataframe[" Avg Drop % UL "] = upload_drop
-                    bk_dataframe[" Avg Drop % DL "] = [0.0] * len(upload_drop)
-                # When pass fail criteria is specified
-                if self.expected_passfail_value or self.device_csv_name:
-                    bk_dataframe[" Expected " + self.direction + " rate "] = test_input_list
-                    bk_dataframe[" Status "] = pass_fail_list
-                dl_scores, ul_scores, overall_scores, ratings, _ = self.build_client_scores(
-                    [download_list[-1]], [download_data[-1]], [upload_list[-1]], [upload_data[-1]])
-                dl_score, ul_score = dl_scores[0], ul_scores[0]
-                overall_score, rating = overall_scores[0], ratings[0]
-                bk_dataframe["DL Score"] = dl_score
-                bk_dataframe["UL Score"] = ul_score
-                bk_dataframe["Overall Score"] = overall_score
-                bk_dataframe["Rating"] = rating
-                dataframe1 = pd.DataFrame(self.filter_direction_fields(bk_dataframe))
-                report.set_table_dataframe(dataframe1)
-                report.rating_build_table("Rating", {label: color for _, label, color in lf_report.SCORE_RATING_BANDS})
-
-                report.set_custom_html('<hr>')
+                report.set_table_dataframe(pd.DataFrame(interoperability_rows))
+                report.rating_build_table("Rating", {label: color for _, label, color in self.INTEROPERABILITY_RATING_BANDS})
+                # Note below the table: how the ratings are calculated (QA's rating criteria)
+                report.set_custom_html(
+                    "<div style='margin:6px 0 20px; padding:10px 14px; border-left:3px solid var(--line); font-size:13px;"
+                    " color:var(--muted); line-height:1.7; text-align:left;'>"
+                    "<b style='color:var(--ink);'>Note: How the rating is calculated</b><br>"
+                    "Expected Throughput = Link Rate &times; 0.65<br>"
+                    "Efficiency = Achieved Throughput &divide; Expected Throughput &times; 100<br>"
+                    "Rating: Excellent &ge; 90%, Good 75&ndash;89%, Average 50&ndash;74%, Poor &lt; 50%<br>"
+                    "Overall Rating: average of client scores (Excellent = 4, Good = 3, Average = 2, Poor = 1) &mdash; "
+                    "Excellent &ge; 3.5, Good 2.5&ndash;3.49, Average 1.5&ndash;2.49, Poor &lt; 1.5</div>")
                 report.build_custom()
+
+                # Insert the Overall Test Verdict and Key Findings right after the Test Overview
+                results_section_html = report.html[verdict_insert_position:]
+                report.html = report.html[:verdict_insert_position]
+                self.add_interoperability_verdict_and_key_findings(report, interoperability_rows)
+                report.html += results_section_html
 
             if self.dowebgui and self.get_live_view and self.do_interopability:
                 self.add_live_view_images_to_report(report)
@@ -6140,6 +6346,11 @@ EXAMPLE-5:
 Command Line Interface to run the test with individual device configuration
 python3 lf_interop_throughput.py --mgr 192.168.204.74 --mgr_port 8080 --upstream_port eth0 --test_duration 30s --traffic_type lf_udp --ssid NETGEAR_2G_wpa2 --passwd Password@123
 --security wpa2 --do_interopability --device_list 1.15,1.400 --download 10000000 --interopability_config
+
+EXAMPLE-6:
+Command Line Interface to run interoperability test with Wi-Fi analysis and background ping
+python3 lf_interop_throughput.py --mgr 192.168.220.125 --mgr_port 8080 --upstream_port eth2 --test_duration 1m --download 2000000000 --traffic_type lf_udp
+--do_interopability --wifi_analysis --enable_bg_ping
 SCRIPT_CLASSIFICATION :  Test
 
 SCRIPT_CATEGORIES:   Performance,  Functional, Report Generation
