@@ -275,7 +275,8 @@ class ThroughputQOS(Realm):
                  roaming_bssids=None,
                  duration_to_skip=None,
                  robo_coordinates_json=None,
-                 per_client_graphs=False):
+                 per_client_graphs=False,
+                 measurement_mode="per_point"):
         super().__init__(lfclient_host=host,
                          lfclient_port=port)
         self.ssid_list = []
@@ -376,8 +377,9 @@ class ThroughputQOS(Realm):
         self.do_bandsteering = do_bandsteering
         self.do_roaming = do_roaming
         self.per_client_graphs = per_client_graphs
+        # measurement mode: 'per_point' runs traffic at each point, 'continuous' keeps it running while the robot moves.
         # Band steering and roaming always move continuously; do_bandsteering/do_roaming only add their own tracking report.
-        self.is_continuous_run = do_bandsteering or do_roaming
+        self.is_continuous_run = do_bandsteering or do_roaming or (robot_test and measurement_mode == "continuous")
         self.cycle_log = []
         self.bssids = bssids.split(",") if bssids else []
         # {node: {band: bssid}}, e.g. {"root": {"2g": "AA:..", "5g": "BB:.."}, "node1": {"2g": "CC:.."}}
@@ -2342,7 +2344,7 @@ class ThroughputQOS(Realm):
         if self.do_roaming:
             self.get_roaming_stats(report=report, data=self.band_steering_df)
         if self.is_continuous_run and self.cycle_log:
-            report.set_table_title("{} Cycle Summary".format("Roaming" if self.do_roaming else "Band Steering"))
+            report.set_table_title("{} Cycle Summary".format("Roaming" if self.do_roaming else "Band Steering" if self.do_bandsteering else "Continuous Run"))
             report.build_table_title()
             report.set_custom_html("<p>Total Cycles Completed: {} of {}</p>".format(len(self.cycle_log), self.cycles))
             report.build_custom()
@@ -4846,6 +4848,10 @@ LICENSE:    Free to distribute and modify. LANforge systems must be licensed.
     optional.add_argument('--do_roaming', help='Enable roaming (always a continuous robot run). --bssids must then be a JSON string mapping each node '
                                                'to its band BSSIDs, e.g. \'{"root":{"2g":"AA:BB:CC:DD:EE:11","5g":"AA:BB:CC:DD:EE:22"},'
                                                '"node1":{"2g":"AA:BB:CC:DD:EE:33"}}\'', action='store_true')
+    optional.add_argument('--measurement_mode', choices=['per_point', 'continuous'], default='per_point',
+                          help="Robot measurement mode: 'per_point' runs the test at each point (and angle), "
+                               "'continuous' keeps the test running while the robot moves through the points --cycles times "
+                               "(--test_duration is not used and defaults to 1m)")
     optional.add_argument('--per_client_graphs', action='store_true',
                           help='Add per-client Band/WiFi Channel/RSSI graphs during bandsteering/roaming runs. Off by default.')
     optional.add_argument('--cycles', type=int, default=1, help='No of cycles to perform band steering/roaming')
@@ -4960,6 +4966,9 @@ LICENSE:    Free to distribute and modify. LANforge systems must be licensed.
         direction = 'L3_' + args.traffic_type.split('_')[1].upper() + '_DL'
 
     validate_args(args)
+    # Continuous robot run lasts until the robot finishes its laps, so --test_duration is not used there (default 1m)
+    if args.robot_test and args.measurement_mode == "continuous":
+        args.test_duration = "1m"
     if args.test_duration.endswith('s') or args.test_duration.endswith('S'):
         args.test_duration = int(args.test_duration[0:-1])
     elif args.test_duration.endswith('m') or args.test_duration.endswith('M'):
@@ -5039,7 +5048,8 @@ LICENSE:    Free to distribute and modify. LANforge systems must be licensed.
                                        roaming_bssids=roaming_bssids,
                                        duration_to_skip=args.duration_to_skip,
                                        robo_coordinates_json=robo_coordinates_json,
-                                       per_client_graphs=args.per_client_graphs
+                                       per_client_graphs=args.per_client_graphs,
+                                       measurement_mode=args.measurement_mode
                                        )
         # tdr modern real-client report for the standalone and continuous robot (bandsteering/roaming) runs; per-point robot runs keep their existing report content
         throughput_qos.real_modern = not args.robot_test or throughput_qos.is_continuous_run
