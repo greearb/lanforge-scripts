@@ -3984,7 +3984,7 @@ class MultiTraffic(Realm):
         packet_size='-1',
         incremental_capacity=None,
         load_type='wc_per_client_load',
-        do_interopability=False,
+        do_interoperability=False,
         postcleanup=False,
         precleanup=False,
         incremental=False,
@@ -4081,7 +4081,7 @@ class MultiTraffic(Realm):
             incremental_capacity = str(len(device_list.split(",")))
             gave_incremental = True
 
-        if do_interopability:
+        if do_interoperability:
             incremental_capacity = "1"
 
         # Parsing test_duration
@@ -4147,7 +4147,7 @@ class MultiTraffic(Realm):
                                                                   incremental_capacity=incremental_capacity,
                                                                   report_timer=report_timer,
                                                                   load_type=load_type,
-                                                                  do_interopability=do_interopability,
+                                                                  do_interoperability=do_interoperability,
                                                                   incremental=incremental,
                                                                   precleanup=precleanup,
                                                                   get_live_view=get_live_view,
@@ -4177,7 +4177,7 @@ class MultiTraffic(Realm):
                                                                   pac_file=pac_file,
                                                                   wait_time=wait_time,
                                                                   config=config,
-                                                                  interopability_config=default_config,
+                                                                  interoperability_config=default_config,
 
                                                                   # for Robot execution
                                                                   rotation_enabled=True if self.rotation else False,
@@ -4252,8 +4252,8 @@ class MultiTraffic(Realm):
 
             for i in range(len(to_run_cxs)):
                 is_device_configured = True
-                if do_interopability:
-                    # To get resource of device under test in interopability
+                if do_interoperability:
+                    # To get resource of device under test in interoperability
                     device_to_run_resource = self.thput_obj_dict[ce][obj_name]["obj"].extract_digits_until_alpha(to_run_cxs[i][0])
 
                 # Check the load type specified by the user
@@ -4268,13 +4268,13 @@ class MultiTraffic(Realm):
                     # Start specific connections for the current iteration
                     self.thput_obj_dict[ce][obj_name]["obj"].start_specific(created_cx_lists_keys[:incremental_capacity_list[i]])
                 else:
-                    if (do_interopability and i != 0):
+                    if (do_interoperability and i != 0):
                         self.thput_obj_dict[ce][obj_name]["obj"].stop_specific(to_run_cxs[i - 1])
                         time.sleep(5)
                     if not default_config:
-                        if (do_interopability and i == 0):
+                        if (do_interoperability and i == 0):
                             self.thput_obj_dict[ce][obj_name]["obj"].disconnect_all_devices()
-                        if do_interopability and "iOS" not in to_run_cxs[i][0]:
+                        if do_interoperability and "iOS" not in to_run_cxs[i][0]:
                             logger.info("Configuring device of resource{}".format(to_run_cxs[i][0]))
                             is_device_configured = self.thput_obj_dict[ce][obj_name]["obj"].configure_specific([device_to_run_resource])
                     if is_device_configured:
@@ -4286,7 +4286,7 @@ class MultiTraffic(Realm):
                 # Monitor throughput and capture all dataframes and test stop status
                 all_dataframes, test_stopped_by_user = self.thput_obj_dict[ce][obj_name]["obj"].monitor(
                     i, individual_df, device_names, incremental_capacity_list, overall_start_time, overall_end_time, is_device_configured)
-                if do_interopability and "iOS" not in to_run_cxs[i][0] and not default_config:
+                if do_interoperability and "iOS" not in to_run_cxs[i][0] and not default_config:
                     # logger.info("Disconnecting device of resource{}".format(to_run_cxs[i][0]))
                     self.thput_obj_dict[ce][obj_name]["obj"].disconnect_all_devices([device_to_run_resource])
                 # Check if the test was stopped by the user
@@ -6911,8 +6911,8 @@ class MultiTraffic(Realm):
                             curr_thpt_obj.num_stations = selected_real_clients_names
 
                         # Initialize the report object
-                        if (not curr_thpt_obj.do_interopability and not self.robot_test) or (not self.thput_obj_dict[ce]
-                                                                                             [obj_name]["obj"].do_interopability and self.robot_test and curr_thpt_obj.do_bandsteering):
+                        if (not curr_thpt_obj.do_interoperability and not self.robot_test) or (not self.thput_obj_dict[ce]
+                                                                                               [obj_name]["obj"].do_interoperability and self.robot_test and curr_thpt_obj.do_bandsteering):
                             # df.to_csv(os.path.join(report_path_date_time, 'throughput_data.csv'))
                             # For groups and profiles configuration through webgui
 
@@ -7405,8 +7405,8 @@ class MultiTraffic(Realm):
                                 self.overall_report.set_custom_html('<hr>')
                                 self.overall_report.build_custom()
 
-                        elif not curr_thpt_obj.do_interopability and self.robot_test:
-                            if curr_thpt_obj.do_interopability is False:
+                        elif not curr_thpt_obj.do_interoperability and self.robot_test:
+                            if curr_thpt_obj.do_interoperability is False:
                                 self.overall_report.set_obj_html(_obj_title="Input Parameters",
                                                                  _obj="The below tables provides the input parameters for the test")
                                 self.overall_report.build_objective()
@@ -7967,7 +7967,7 @@ class MultiTraffic(Realm):
                                             self.overall_report.set_custom_html('<hr>')
                                             self.overall_report.build_custom()
 
-                        elif curr_thpt_obj.do_interopability:
+                        elif curr_thpt_obj.do_interoperability:
 
                             self.overall_report.set_obj_html(_obj_title="Input Parameters",
                                                              _obj="The below tables provides the input parameters for the test")
@@ -8028,7 +8028,7 @@ class MultiTraffic(Realm):
                             }
                             self.overall_report.test_setup_table(test_setup_data=test_setup_info, value="Test Configuration")
 
-                            if (curr_thpt_obj.interopability_config):
+                            if (curr_thpt_obj.interoperability_config):
 
                                 self.overall_report.set_obj_html(_obj_title="Configuration Status of Devices",
                                                                  _obj="The table below shows the configuration status of each device (except iOS) with respect to the SSID connection.")
@@ -8059,7 +8059,7 @@ class MultiTraffic(Realm):
                                 # Fetch devices_on_running from real_client_list
                                 devices_on_running.append(curr_thpt_obj.real_client_list[data1[i][-1] - 1].split(" ")[-1])
 
-                                if curr_thpt_obj.interopability_config and devices_on_running[0] in self.thput_obj_dict[ce][obj_name][
+                                if curr_thpt_obj.interoperability_config and devices_on_running[0] in self.thput_obj_dict[ce][obj_name][
                                         "obj"].configured_devices_check and not curr_thpt_obj.configured_devices_check[devices_on_running[0]]:
                                     continue
 
@@ -8239,7 +8239,7 @@ class MultiTraffic(Realm):
                                         device_type, incremental_capacity_list[i], devices_on_running, download_data, upload_data)
                                 bk_dataframe = {}
 
-                                # Dataframe changes with respect to groups and profiles in case of interopability
+                                # Dataframe changes with respect to groups and profiles in case of interoperability
                                 if curr_thpt_obj.group_name:
                                     interop_tab_data = curr_thpt_obj.json_get('/adb/')["devices"]
                                     res_list = []
@@ -8291,7 +8291,7 @@ class MultiTraffic(Realm):
                                 self.overall_report.build_custom()
 
                             if (curr_thpt_obj.dowebgui and self.thput_obj_dict[ce][obj_name]
-                                    ["obj"].get_live_view and curr_thpt_obj.do_interopability):
+                                    ["obj"].get_live_view and curr_thpt_obj.do_interoperability):
                                 curr_thpt_obj.add_live_view_images_to_report(self.overall_report)
                         if ce == "series":
                             obj_no += 1
@@ -13686,7 +13686,7 @@ def parse_args(return_parser=False):
     parser.add_argument('--thput_traffic_type', help='Select the Traffic Type [lf_udp, lf_tcp]', required=False)
     parser.add_argument('--thput_upload', help='--thput_upload traffic load per connection (upload rate)', default='2560')
     parser.add_argument('--thput_device_list', help="Enter the devices on which the thput test should be run", default=[])
-    parser.add_argument('--thput_do_interopability', action='store_true', help='Ensures test on devices run sequentially, capturing each device’s data individually for plotting in the final report.')
+    parser.add_argument('--thput_do_interoperability', action='store_true', help='Ensures test on devices run sequentially, capturing each device’s data individually for plotting in the report.')
     parser.add_argument("--thput_default_config", action="store_true", help="To stop configuring the devices in interoperability")
     # thput pass fail value
     parser.add_argument("--thput_expected_passfail_value", help="Specify the expected number of urls", default=None)
@@ -14647,10 +14647,10 @@ def run_vs_test(args, multi_traffic_obj: MultiTraffic):
 
 def run_thput_test(args, multi_traffic_obj: MultiTraffic):
     """Executes a throughput test using the provided arguments."""
-    if args.thput_do_interopability and args.thput_config:
+    if args.thput_do_interoperability and args.thput_config:
         args.thput_default_config = False
         args.thput_config = False
-    elif args.thput_do_interopability:
+    elif args.thput_do_interoperability:
         args.thput_default_config = True
     return multi_traffic_obj.run_throughput_test(
         upstream_port=args.upstream_port,
@@ -14659,7 +14659,7 @@ def run_thput_test(args, multi_traffic_obj: MultiTraffic):
         upload=args.thput_upload,
         traffic_type=args.thput_traffic_type,
         device_list=args.thput_device_list,
-        do_interopability=args.thput_do_interopability,
+        do_interoperability=args.thput_do_interoperability,
         default_config=args.thput_default_config,
         expected_passfail_value=args.thput_expected_passfail_value,
         device_csv_name=args.thput_device_csv_name,
