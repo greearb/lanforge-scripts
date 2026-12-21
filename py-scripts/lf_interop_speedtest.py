@@ -99,7 +99,7 @@ class SpeedTest(Realm):
             device_list=None,
             instance="Speed_Test_Report",
             iteration=1,
-            do_interopability=False,
+            do_interoperability=False,
             type='ookla',
             result_dir=None,
             _debug_on=False,
@@ -118,7 +118,7 @@ class SpeedTest(Realm):
         self.device_list = device_list
         self.instance = instance
         self.iteration = iteration
-        self.do_interopability = do_interopability
+        self.do_interoperability = do_interoperability
         self.result_dir = result_dir
         self.type = type
         self.devices_data = {}
@@ -1922,7 +1922,7 @@ def main():
     )
 
     optional.add_argument(
-        '--do_interopability',
+        '--do_interoperability',
         action='store_true',
         help='Ensures test on devices run sequentially')
 
@@ -1986,7 +1986,7 @@ def main():
         device_list=args.device_list,
         instance=args.instance_name,
         iteration=args.iteration,
-        do_interopability=args.do_interopability,
+        do_interoperability=args.do_interoperability,
         result_dir=args.result_dir,
         type=args.type,
         robot_test=args.robot_test,

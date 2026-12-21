@@ -4,7 +4,7 @@
 
     PURPOSE: lf_interop_throughput.py will provide the available devices and allows user to run the wifi capacity test
     on particular devices by specifying direction as upload, download and bidirectional including different types of loads and incremental capacity.
-    Will also run the interopability test on particular devices by specifying direction as upload, download and bidirectional.
+    Will also run the interoperability test on particular devices by specifying direction as upload, download and bidirectional.
 
     TO PERFORM THROUGHPUT TEST:
 
@@ -110,49 +110,49 @@
         --robot_ip 192.168.204.144 --coordinate root,node1,node2 --do_roaming --total_cycles 2 --per_client_graphs
         --bssids '{"root":{"2g":"94:A6:7E:74:26:11","5g":"94:A6:7E:74:26:12"},"node1":{"2g":"94:A6:7E:74:26:21","5g":"94:A6:7E:74:26:22"},"node2":{"2g":"94:A6:7E:74:26:31"}}'
 
-    TO PERFORM INTEROPABILITY TEST:
+    TO PERFORM INTEROPERABILITY TEST:
 
         EXAMPLE-1:
         Command Line Interface to run download scenario with desired resources
-        python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interopability --device_list 1.10,1.12  # noqa: E501
+        python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interoperability --device_list 1.10,1.12  # noqa: E501
 
         EXAMPLE-2:
         Command Line Interface to run bi-directional scenario in Interop web-GUI
         python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080 --security wpa2 --upstream_port eth1 --test_duration 1m --download 1000000 --upload 1000000
-        --traffic_type lf_udp --do_interopability --dowebgui
+        --traffic_type lf_udp --do_interoperability --dowebgui
 
         EXAMPLE-3:
         Command Line Interface to run the test with precleanup
-        python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interopability --precleanup
+        python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interoperability --precleanup
 
         EXAMPLE-4:
         Command Line Interface to run the test with postcleanup
-        python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interopability --postcleanup
+        python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interoperability --postcleanup
 
         EXAMPLE-5:
         Command Line Interface to run the test with expected pass/fail value
         python3 lf_interop_throughput.py --mgr 192.168.204.74 --mgr_port 8080 --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp
-        --device_list 1.11,1.12,1.360,1.400 --expected_passfail_value 5 --do_interopability
+        --device_list 1.11,1.12,1.360,1.400 --expected_passfail_value 5 --do_interoperability
 
         EXAMPLE-6:
         Command Line Interface to run the test with expected pass/fail csv for individual device
         python3 lf_interop_throughput.py --mgr 192.168.204.74 --mgr_port 8080 --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp
-        --device_list 1.11,1.12,1.360,1.400 --device_csv_name clab.csv --do_interopability
+        --device_list 1.11,1.12,1.360,1.400 --device_csv_name clab.csv --do_interoperability
 
         EXAMPLE-7:
         Command Line Interface to run download scenario for Real clients with Groups and Profiles
         python3 lf_interop_throughput.py --mgr 192.168.204.74 --mgr_port 8080 --upstream_port eth1 --test_duration 1m --download 100000000 --upload 100000000
-        --traffic_type lf_udp --report_timer 1s --device_csv clab.csv --file_name gr204 --group_name g3,g4 --profile_name n1,n1 --do_interopability
+        --traffic_type lf_udp --report_timer 1s --device_csv clab.csv --file_name gr204 --group_name g3,g4 --profile_name n1,n1 --do_interoperability
 
         EXAMPLE-8:
         Command Line Interface to run download scenario for Real clients with device list and config
         python3 lf_interop_throughput.py --mgr 192.168.204.74 --mgr_port 8080 --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp
-        --ssid NETGEAR_2G_wpa2 --passwd Password@123 --security wpa2 --config --device_list 1.10,1.11,1.12 --do_interopability
+        --ssid NETGEAR_2G_wpa2 --passwd Password@123 --security wpa2 --config --device_list 1.10,1.11,1.12 --do_interoperability
 
         EXAMPLE-9:
         Command Line Interface to run the test with individual configuration
         python3 lf_interop_throughput.py --mgr 192.168.204.74 --mgr_port 8080 --upstream_port eth0 --test_duration 30s --traffic_type lf_udp --ssid NETGEAR_2G_wpa2
-        --passwd Password@123 --security wpa2 --do_interopability --device_list 1.15,1.400 --download 10000000 --interopability_config
+        --passwd Password@123 --security wpa2 --do_interoperability --device_list 1.15,1.400 --download 10000000 --interoperability_config
 
     TO PERFORM TEST WITH IOT:
         EXAMPLE-1:
@@ -296,10 +296,10 @@ class Throughput(Realm):
                  _debug_on=False,
                  dowebgui=False,
                  precleanup=False,
-                 do_interopability=False,
+                 do_interoperability=False,
                  get_live_view=False,
                  total_floors=0,
-                 interopability_config=False,
+                 interoperability_config=False,
                  ip="localhost",
                  csv_direction='',
                  device_csv_name=None,
@@ -398,7 +398,7 @@ class Throughput(Realm):
         self.mac_id1_list = mac_id1_list if mac_id1_list is not None else []
         self.overall_avg_rssi = overall_avg_rssi if overall_avg_rssi is not None else []
         self.dowebgui = dowebgui
-        self.do_interopability = do_interopability
+        self.do_interoperability = do_interoperability
         self.get_live_view = get_live_view
         self.total_floors = total_floors
         self.ip = ip
@@ -436,7 +436,7 @@ class Throughput(Realm):
         self.group_device_map = {}
         self.config_dict = {}
         self.configured_devices_check = {}
-        self.interopability_config = interopability_config
+        self.interoperability_config = interoperability_config
         self.do_bandsteering = do_bandsteering
         self.do_roaming = do_roaming
         self.per_client_graphs = per_client_graphs
@@ -844,8 +844,8 @@ class Throughput(Realm):
 
             for i in range(len(to_run_cxs)):
                 is_device_configured = True
-                if args.do_interopability:
-                    # To get resource of device under test in interopability
+                if args.do_interoperability:
+                    # To get resource of device under test in interoperability
                     device_to_run_resource = self.extract_digits_until_alpha(to_run_cxs[i][0])
 
                 # Check the load type specified by the user
@@ -860,23 +860,23 @@ class Throughput(Realm):
                     # Start specific connections for the current iteration
                     self.start_specific(created_cx_lists_keys[:incremental_capacity_list[i]])
                 else:
-                    if args.do_interopability and i != 0:
+                    if args.do_interoperability and i != 0:
                         self.stop_specific(to_run_cxs[i - 1])
                         time.sleep(5)
-                    elif not args.do_interopability and i != 0:
+                    elif not args.do_interoperability and i != 0:
                         # Reset the previous cumulative CX set before the next capacity.
                         self.stop_specific(created_cx_lists_keys[:incremental_capacity_list[i - 1]])
-                    if args.interopability_config:
-                        if args.do_interopability and i == 0:
+                    if args.interoperability_config:
+                        if args.do_interoperability and i == 0:
                             # To disconnect all the selected devices at the starting selected
                             self.disconnect_all_devices()
-                        if args.do_interopability and "iOS" not in to_run_cxs[i][0]:
+                        if args.do_interoperability and "iOS" not in to_run_cxs[i][0]:
                             logger.info("Configuring device of resource{}".format(to_run_cxs[i][0]))
                             # To configure device which is under test
                             is_device_configured = self.configure_specific([device_to_run_resource])
                     if is_device_configured:
                         # Start cumulative CXs for capacity tests or isolated CXs for interoperability.
-                        if args.do_interopability:
+                        if args.do_interoperability:
                             self.start_specific(to_run_cxs[i])
                         else:
                             self.start_specific(created_cx_lists_keys[:incremental_capacity_list[i]])
@@ -888,14 +888,14 @@ class Throughput(Realm):
                         self.background_ping = None
 
                 # Determine device names based on the current iteration
-                if args.do_interopability and args.load_type != "wc_intended_load":
+                if args.do_interoperability and args.load_type != "wc_intended_load":
                     device_names = list(to_run_cxs[i])
                 else:
                     device_names = created_cx_lists_keys[:to_run_cxs_len[i][-1]]
 
                 # Monitor throughput and capture all dataframes and test stop status
                 all_dataframes, test_stopped_by_user = self.monitor_for_robo(i, individual_df, device_names, incremental_capacity_list, overall_start_time, overall_end_time, is_device_configured)
-                if args.do_interopability and "iOS" not in to_run_cxs[i][0] and args.interopability_config:
+                if args.do_interoperability and "iOS" not in to_run_cxs[i][0] and args.interoperability_config:
                     # Disconnecting device after running the test
                     self.disconnect_all_devices([device_to_run_resource])
                 # Check if the test was stopped by the user
@@ -1194,9 +1194,9 @@ class Throughput(Realm):
             for port, port_data in interface.items():
 
                 # Select valid Wi-Fi ports: must be non-phantom, parent dev 'wiphy0', alias not 'p2p0';
-                # include down ports only when interopability_config is enabled
-                if (not port_data['phantom'] and ((not self.interopability_config and not port_data['down']) or (
-                        self.interopability_config)) and port_data['parent dev'] == "wiphy0" and port_data['alias'] != 'p2p0'):
+                # include down ports only when interoperability_config is enabled
+                if (not port_data['phantom'] and ((not self.interoperability_config and not port_data['down']) or (
+                        self.interoperability_config)) and port_data['parent dev'] == "wiphy0" and port_data['alias'] != 'p2p0'):
                     # Check if the port's parent device matches with an eid in the eid_list
                     for id in self.eid_list:
                         if id + '.' in port:
@@ -1302,7 +1302,7 @@ class Throughput(Realm):
                 if eid in i:
                     self.mac_id_list.append(i.split(' ', 1)[1])
         # Runtime data for webui for configuration
-        if self.dowebgui and not self.interopability_config:
+        if self.dowebgui and not self.interoperability_config:
             if len(configure_list) == 0:
                 logger.info("No device is available to run the test")
                 obj = {
@@ -1320,7 +1320,7 @@ class Throughput(Realm):
 
         # Check if incremental_capacity is provided and ensure selected devices are sufficient
         if (len(self.incremental_capacity) > 0 and int(self.incremental_capacity.split(',')[-1]) > len(self.mac_id_list)):
-            if not self.config and not self.interopability_config:
+            if not self.config and not self.interoperability_config:
                 if len(self.mac_id_list) == 0:
                     logger.error("Devices selected is less than given incremental capacity")
                     raise RuntimeError("Devices selected (0) is less than given incremental capacity ({})".format(self.incremental_capacity))
@@ -1333,7 +1333,7 @@ class Throughput(Realm):
                     configured_devices, ",".join(map(str, adjusted_capacity))))
                 self.incremental_capacity = ",".join(map(str, adjusted_capacity))
                 return True, self.real_client_list
-            elif (self.config and not self.do_interopability):
+            elif (self.config and not self.do_interoperability):
                 configured_devices = len(self.mac_id_list)
                 given_capacity = list(map(int, self.incremental_capacity.split(",")))
                 adjusted_capacity = [cap for cap in given_capacity if cap <= configured_devices]
@@ -1871,7 +1871,7 @@ class Throughput(Realm):
                 # Appending the data according to the time gap (for webgui)
                 if (current_time - previous_time).total_seconds() >= time_break:
                     individual_df_for_webui.loc[len(individual_df_for_webui)] = individual_df_data
-                    if self.do_interopability and self.group_name is None:
+                    if self.do_interoperability and self.group_name is None:
                         latest_row = pd.DataFrame([individual_df_data], columns=individual_df.columns)
                         append_latest_row(latest_row, '{}/throughput_data.csv'.format(runtime_dir))
                     elif self.group_name is None:
@@ -2008,7 +2008,7 @@ class Throughput(Realm):
             if not self.background_run and self.background_run is not None:
                 break
             # Exit the loop if the device is not connected or configured to match the provided SSID
-            if not is_device_configured and self.interopability_config:
+            if not is_device_configured and self.interoperability_config:
                 break
 
         # individual_df = individual_df[1:-1]
@@ -2080,7 +2080,7 @@ class Throughput(Realm):
                 individual_df_for_webui.to_csv('{}/overall_throughput.csv'.format(runtime_dir), index=False)
                 individual_df.to_csv('overall_throughput.csv', index=False)
             else:
-                if self.do_interopability:
+                if self.do_interoperability:
                     append_latest_row(individual_df, '{}/throughput_data.csv'.format(runtime_dir))
                 else:
                     individual_df.to_csv('{}/throughput_data.csv'.format(runtime_dir), index=False)
@@ -2482,7 +2482,7 @@ class Throughput(Realm):
                 if not self.background_run and self.background_run is not None:
                     break
                 # Exit the loop if the device is not connected or configured to match the provided SSID
-                if not is_device_configured and self.interopability_config:
+                if not is_device_configured and self.interoperability_config:
                     break
 
             # individual_df = individual_df[1:-1]
@@ -2669,7 +2669,7 @@ class Throughput(Realm):
         Checks and generates a list of incremental capacities for connections.
 
         """
-        if (len(self.incremental_capacity) == 0 and self.do_interopability is not True and self.incremental):
+        if (len(self.incremental_capacity) == 0 and self.do_interoperability is not True and self.incremental):
             self.incremental_capacity = input("Enter the incremental load to run the test:")
 
         cx_incremental_capacity_lists = []
@@ -3597,8 +3597,8 @@ class Throughput(Realm):
     def generate_report(self, iterations_before_test_stopped_by_user, incremental_capacity_list, data=None, data1=None, report_path='', result_dir_name='Throughput_Test_report',
                         selected_real_clients_names=None, iot_summary=None):
 
-        if self.do_interopability:
-            result_dir_name = "Interopability_Test_report"
+        if self.do_interoperability:
+            result_dir_name = "Interoperability_Test_report"
 
         self.ssid_list = self.get_ssid_list(self.input_devices_list)
         self.signal_list, self.channel_list, self.mode_list, self.link_speed_list, rx_rate_list, self.bssid_list = self.get_signal_and_channel_data(self.input_devices_list)
@@ -3607,7 +3607,7 @@ class Throughput(Realm):
             self.num_stations = selected_real_clients_names
 
         # Initialize the report object
-        if self.do_interopability is False:
+        if self.do_interoperability is False:
             report = lf_report(_output_pdf="throughput.pdf", _output_html="throughput.html", _path=report_path,
                                _results_dir_name=result_dir_name)
             report_path = report.path
@@ -4385,9 +4385,9 @@ class Throughput(Realm):
                 report.set_custom_html('<hr>')
                 report.build_custom()
 
-        elif self.do_interopability:
+        elif self.do_interoperability:
 
-            report = lf_report(_output_pdf="interopability.pdf", _output_html="interopability.html", _path=report_path,
+            report = lf_report(_output_pdf="interoperability.pdf", _output_html="interoperability.html", _path=report_path,
                                _results_dir_name=result_dir_name)
             report_path = report.path
 
@@ -4485,7 +4485,7 @@ class Throughput(Realm):
                 # Fetch devices_on_running from real_client_list
                 devices_on_running.append(self.real_client_list[data1[i][-1] - 1].split(" ")[-1])
                 # If the device fails to configure, skip its data in the report
-                if self.interopability_config and devices_on_running[0] in self.configured_devices_check and not self.configured_devices_check[devices_on_running[0]]:
+                if self.interoperability_config and devices_on_running[0] in self.configured_devices_check and not self.configured_devices_check[devices_on_running[0]]:
                     continue
 
                 for k in devices_on_running:
@@ -4697,7 +4697,7 @@ class Throughput(Realm):
                     test_input_list, pass_fail_list = self.get_pass_fail_list(device_type, incremental_capacity_list[i], devices_on_running, download_data, upload_data)
                 bk_dataframe = {}
 
-                # Dataframe changes with respect to groups and profiles in case of interopability
+                # Dataframe changes with respect to groups and profiles in case of interoperability
                 if self.group_name:
                     interop_tab_data = self.json_get('/adb/')["devices"]
                     res_list = []
@@ -4756,7 +4756,7 @@ class Throughput(Realm):
                 report.set_custom_html('<hr>')
                 report.build_custom()
 
-            if self.dowebgui and self.get_live_view and self.do_interopability:
+            if self.dowebgui and self.get_live_view and self.do_interoperability:
                 self.add_live_view_images_to_report(report)
         if iot_summary:
             self.build_iot_report_section(report, iot_summary)
@@ -4771,7 +4771,7 @@ class Throughput(Realm):
         report.build_info_card(
             title="Test Configuration",
             items=[{"label": label, "value": value} for label, value in self.filter_direction_fields(test_setup_info).items()])
-        if self.do_interopability and self.interopability_config:
+        if self.do_interoperability and self.interoperability_config:
             report.set_obj_html(_obj_title="Configuration Status of Devices",
                                 _obj="The table below shows the configuration status of each device (except iOS) with respect to the SSID connection.")
             report.build_objective()
@@ -4813,8 +4813,8 @@ class Throughput(Realm):
         Returns:
             None
         """
-        if self.do_interopability:
-            result_dir_name = "Interopability_Test_report"
+        if self.do_interoperability:
+            result_dir_name = "Interoperability_Test_report"
 
         self.ssid_list = self.get_ssid_list(self.input_devices_list)
         self.signal_list, self.channel_list, self.mode_list, self.link_speed_list, rx_rate_list, self.bssid_list = self.get_signal_and_channel_data(self.input_devices_list)
@@ -4823,7 +4823,7 @@ class Throughput(Realm):
             self.num_stations = selected_real_clients_names
 
         # Initialize the report object
-        if self.do_interopability is False:
+        if self.do_interoperability is False:
             report = lf_report(_output_pdf="throughput.pdf", _output_html="throughput.html", _path=report_path,
                                _results_dir_name=result_dir_name)
             report_path = report.path
@@ -5620,7 +5620,7 @@ class Throughput(Realm):
     def get_pass_fail_list(self, device_type, curr_incremental_capacity, devices_on_running, download_data, upload_data):
         test_input_list = []
         pass_fail_list = []
-        if not self.do_interopability:
+        if not self.do_interoperability:
             # When pass_fail csv specified
             if self.expected_passfail_value == '' or self.expected_passfail_value is None:
                 res_list = []
@@ -6043,7 +6043,7 @@ async def run_iot(ip: str = '127.0.0.1',
 
 def main():
     help_summary = '''\
-    The Client Capacity test and Interopability test is designed to measure an Access Point’s client capacity and performance when handling different amounts of Real clients like android, Linux,
+    The Client Capacity test and Interoperability test is designed to measure an Access Point’s client capacity and performance when handling different amounts of Real clients like android, Linux,
     windows, and IOS. The test allows the user to increase the number of clients in user-defined steps for each test iteration and measure the per client and the overall throughput for
     this test, we aim to assess the capacity of network to handle high volumes of traffic while
     each trial. Along with throughput other measurements made are client connection times, Station 4-Way Handshake time, DHCP times, and more. The expected behavior is for the
@@ -6063,7 +6063,7 @@ NAME: lf_interop_throughputput.py
 
 PURPOSE: lf_interop_throughput.py will provide the available devices and allows user to run the wifi capacity test
 on particular devices by specifying direction as upload, download and bidirectional including different types of loads and incremental capacity.
-Will also run the interopability test on particular devices by specifying direction as upload, download and bidirectional.
+Will also run the interoperability test on particular devices by specifying direction as upload, download and bidirectional.
 
 TO PERFORM THROUGHPUT TEST:
 
@@ -6117,29 +6117,29 @@ Command Line Interface to run bidirectional scenario with Wi-Fi analysis and bac
 python3 lf_interop_throughput.py --mgr 192.168.207.75 --mgr_port 8080 --security wpa2 --upstream_port eth1 --test_duration 2m --download 10000000
 --upload 10000000 --traffic_type lf_udp --wifi_analysis --enable_bg_ping --precleanup --postcleanup
 
-TO PERFORM INTEROPABILITY TEST:
+TO PERFORM INTEROPERABILITY TEST:
 
 EXAMPLE-1:
 Command Line Interface to run download scenario with desired resources
-python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interopability --device_list 1.10,1.12
+python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interoperability --device_list 1.10,1.12
 
 EXAMPLE-2:
 Command Line Interface to run bi-directional scenario in Interop web-GUI
 python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080 --security wpa2 --upstream_port eth1 --test_duration 1m --download 1000000 --upload 1000000
---traffic_type lf_udp --do_interopability --dowebgui
+--traffic_type lf_udp --do_interoperability --dowebgui
 
 EXAMPLE-3:
 Command Line Interface to run the test with precleanup
-python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interopability --precleanup
+python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interoperability --precleanup
 
 EXAMPLE-4:
 Command Line Interface to run the test with postcleanup
-python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interopability --postcleanup
+python3 lf_interop_throughput.py --mgr 192.168.214.219 --mgr_port 8080  --upstream_port eth1 --test_duration 1m --download 1000000 --traffic_type lf_udp --do_interoperability --postcleanup
 
 EXAMPLE-5:
 Command Line Interface to run the test with individual device configuration
 python3 lf_interop_throughput.py --mgr 192.168.204.74 --mgr_port 8080 --upstream_port eth0 --test_duration 30s --traffic_type lf_udp --ssid NETGEAR_2G_wpa2 --passwd Password@123
---security wpa2 --do_interopability --device_list 1.15,1.400 --download 10000000 --interopability_config
+--security wpa2 --do_interoperability --device_list 1.15,1.400 --download 10000000 --interoperability_config
 SCRIPT_CLASSIFICATION :  Test
 
 SCRIPT_CATEGORIES:   Performance,  Functional, Report Generation
@@ -6191,7 +6191,7 @@ Copyright (C) 2020-2026 Candela Technologies Inc.
                           help='Specify the incremental values for network load testing as a comma-separated list (e.g., 10,20,30). This defines the increments in bandwidth to evaluate performance under varying load conditions.',  # noqa: E501
                           default=[])
     required.add_argument('--load_type', help="Determine the type of load: < wc_intended_load | wc_per_client_load >", default="wc_per_client_load")
-    required.add_argument('--do_interopability', action='store_true', help='Ensures test on devices run sequentially, capturing each device’s data individually for plotting in the final report.')
+    required.add_argument('--do_interoperability', action='store_true', help='Ensures test on devices run sequentially, capturing each device’s data individually for plotting in the final report.')
 
     # optional.add_argument('--no_postcleanup', help="Cleanup the cross connections after test is stopped", action = 'store_true')
     # optional.add_argument('--no_precleanup', help="Cleanup the cross connections before test is started", action = 'store_true')
@@ -6227,7 +6227,7 @@ Copyright (C) 2020-2026 Candela Technologies Inc.
     optional.add_argument('--profile_name', type=str, help='Specify the profile name to apply configurations to the devices.')
     optional.add_argument("--wait_time", type=int, help='Specify the maximum time to wait for Configuration', default=60)
     optional.add_argument("--config", action="store_true", help="Specify for configuring the devices")
-    optional.add_argument("--interopability_config", action="store_true", help="To do individual configuration for each device in interoperability")
+    optional.add_argument("--interoperability_config", action="store_true", help="To do individual configuration for each device in interoperability")
     optional.add_argument("--tput_mbps", action="store_true", help="Interpret rated download and upload values as Mbps instead of bytes")
     optional.add_argument('--do_bandsteering', help='Enable bandsteering (always a continuous robot run)', action='store_true')
     optional.add_argument('--do_roaming', help='Enable roaming (always a continuous robot run). --bssids must then be a JSON string mapping each node '
@@ -6372,7 +6372,7 @@ Copyright (C) 2020-2026 Candela Technologies Inc.
         args.incremental_capacity = str(len(args.device_list.split(",")))
         gave_incremental = True
 
-    if args.do_interopability:
+    if args.do_interoperability:
         args.incremental_capacity = "1"
 
     # Continuous robot run lasts until the robot finishes its laps, so --test_duration is optional there (default 1m)
@@ -6442,7 +6442,7 @@ Copyright (C) 2020-2026 Candela Technologies Inc.
                                 incremental_capacity=args.incremental_capacity,
                                 report_timer=args.report_timer,
                                 load_type=args.load_type,
-                                do_interopability=args.do_interopability,
+                                do_interoperability=args.do_interoperability,
                                 incremental=args.incremental,
                                 precleanup=args.precleanup,
                                 get_live_view=args.get_live_view,
@@ -6472,7 +6472,7 @@ Copyright (C) 2020-2026 Candela Technologies Inc.
                                 pac_file=args.pac_file,
                                 wait_time=args.wait_time,
                                 config=args.config,
-                                interopability_config=args.interopability_config,
+                                interoperability_config=args.interoperability_config,
                                 robo_ip=args.robot_ip,
                                 rotation_enabled=True if args.rotation else False,
                                 coordinate_list=args.coordinate.split(",") if args.coordinate else [],
@@ -6567,8 +6567,8 @@ Copyright (C) 2020-2026 Candela Technologies Inc.
 
         for i in range(len(to_run_cxs)):
             is_device_configured = True
-            if args.do_interopability:
-                # To get resource of device under test in interopability
+            if args.do_interoperability:
+                # To get resource of device under test in interoperability
                 device_to_run_resource = throughput.extract_digits_until_alpha(to_run_cxs[i][0])
 
             # Check the load type specified by the user
@@ -6583,29 +6583,29 @@ Copyright (C) 2020-2026 Candela Technologies Inc.
                 # Start specific connections for the current iteration
                 throughput.start_specific(created_cx_lists_keys[:incremental_capacity_list[i]])
             else:
-                if args.do_interopability and i != 0:
+                if args.do_interoperability and i != 0:
                     throughput.stop_specific(to_run_cxs[i - 1])
                     time.sleep(5)
-                elif not args.do_interopability and i != 0:
+                elif not args.do_interoperability and i != 0:
                     # Reset the previous cumulative CX set before the next capacity.
                     throughput.stop_specific(created_cx_lists_keys[:incremental_capacity_list[i - 1]])
-                if args.interopability_config:
-                    if args.do_interopability and i == 0:
+                if args.interoperability_config:
+                    if args.do_interoperability and i == 0:
                         # To disconnect all the selected devices at the starting selected
                         throughput.disconnect_all_devices()
-                    if args.do_interopability and "iOS" not in to_run_cxs[i][0]:
+                    if args.do_interoperability and "iOS" not in to_run_cxs[i][0]:
                         logger.info("Configuring device of resource{}".format(to_run_cxs[i][0]))
                         # To configure device which is under test
                         is_device_configured = throughput.configure_specific([device_to_run_resource])
                 if is_device_configured:
                     # Start cumulative CXs for capacity tests or isolated CXs for interoperability.
-                    if args.do_interopability:
+                    if args.do_interoperability:
                         throughput.start_specific(to_run_cxs[i])
                     else:
                         throughput.start_specific(created_cx_lists_keys[:incremental_capacity_list[i]])
 
             # Determine device names based on the current iteration
-            if args.do_interopability and args.load_type != "wc_intended_load":
+            if args.do_interoperability and args.load_type != "wc_intended_load":
                 device_names = list(to_run_cxs[i])
             else:
                 device_names = created_cx_lists_keys[:to_run_cxs_len[i][-1]]
@@ -6618,7 +6618,7 @@ Copyright (C) 2020-2026 Candela Technologies Inc.
 
             # Monitor throughput and capture all dataframes and test stop status
             all_dataframes, test_stopped_by_user = throughput.monitor(i, individual_df, device_names, incremental_capacity_list, overall_start_time, overall_end_time, is_device_configured)
-            if args.do_interopability and "iOS" not in to_run_cxs[i][0] and args.interopability_config:
+            if args.do_interoperability and "iOS" not in to_run_cxs[i][0] and args.interoperability_config:
                 # Disconnecting device after running the test
                 throughput.disconnect_all_devices([device_to_run_resource])
             # Check if the test was stopped by the user
