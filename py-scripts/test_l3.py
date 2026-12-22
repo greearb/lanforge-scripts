@@ -349,6 +349,13 @@ wifi_settings==wifi_settings,wifi_mode==0,enable_flags==8021x_radius,wifi_extra=
              --iot_testname "Multicast_IoT_Test"
              --iot_device_list "switch.smart_plug_1_socket_1"
 
+        # Robot run modes (multicast only, --robot_test):
+        #   Per point     (--measurement_mode per_point, default): stop and measure at each point (and rotation) for --test_duration.
+        #   Continuous    (--measurement_mode continuous --cycles N): the multicast traffic keeps running the whole time
+        #                 the robot drives the route (repeated --cycles times) instead of stopping to measure at each point.
+        #   Band steering (--do_bandsteering --cycles N): same as continuous with BSSID tracking and the BSSID-change graph.
+        #   --rotation is ignored in the continuous and band steering modes.
+
         # Example : Command Line Interface to run Multicast robo test with Rotations
              ./test_l3.py
              --lfmgr 192.168.207.78
@@ -1507,8 +1514,11 @@ class L3VariableTime(Realm):
         self.robo_test = robot_test
         # Band steering parameters
         self.do_bandsteering = do_bandsteering
-        # measurement mode: 'per_point' runs traffic at each point, 'continuous' keeps it running while the robot moves.
-        # Band steering always moves continuously; do_bandsteering only adds the BSSID tracking report.
+        # A robot run has 3 options:
+        #   Per point (measurement_mode 'per_point'): stop and measure at each point.
+        #   Continuous (measurement_mode 'continuous'): keep the multicast traffic running the whole time the robot
+        #     drives the route (repeated cycles times) instead of stopping to measure at each point.
+        #   Band steering (do_bandsteering): continuous plus BSSID tracking and the BSSID-change graph.
         self.measurement_mode = measurement_mode
         self.is_continuous_run = do_bandsteering or (robot_test and measurement_mode == "continuous")
         self.cycles = cycles
@@ -9543,6 +9553,13 @@ wifi_settings==wifi_settings,wifi_mode==0,enable_flags==8021x_radius&&80211r_pms
              --debug
              --no_cleanup
 
+        # Robot run modes (multicast only, --robot_test):
+        #   Per point     (--measurement_mode per_point, default): stop and measure at each point (and rotation) for --test_duration.
+        #   Continuous    (--measurement_mode continuous --cycles N): the multicast traffic keeps running the whole time
+        #                 the robot drives the route (repeated --cycles times) instead of stopping to measure at each point.
+        #   Band steering (--do_bandsteering --cycles N): continuous plus BSSID tracking and the BSSID-change graph.
+        #   --rotation is ignored in the continuous and band steering modes.
+
         # Example : Command Line Interface to run Multicast robo test with Rotations
              ./test_l3.py
              --lfmgr 192.168.207.78
@@ -10279,8 +10296,9 @@ INCLUDE_IN_README: False
     test_l3_parser.add_argument('--rotation', type=str, default=None, help="Provide the rotations involved for each coordinate")
     test_l3_parser.add_argument('--do_bandsteering', help='Enable bandsteering', action='store_true')
     test_l3_parser.add_argument('--measurement_mode', choices=['per_point', 'continuous'], default='per_point',
-                                help="Robot measurement mode: 'per_point' runs traffic at each point (and rotation) for --test_duration, "
-                                     "'continuous' keeps it running while the robot moves through the points --cycles times (no rotation)")
+                                help="Robot measurement mode: 'per_point' stops and measures at each point (and rotation) for --test_duration, "
+                                     "'continuous' keeps the multicast traffic running the whole time the robot drives the route "
+                                     "(repeated --cycles times, no rotation). --do_bandsteering is continuous plus BSSID tracking")
     test_l3_parser.add_argument('--cycles', type=int, default=1, help='No of times the robot goes through the points in a continuous or band steering run')
     test_l3_parser.add_argument('--bssids', type=str, default='', help='hostname for where Robot server is running')
     test_l3_parser.add_argument("--duration_to_skip", type=int, help='Specify the maximum time in seconds to skip a point if there is an obstacle', default=60)
