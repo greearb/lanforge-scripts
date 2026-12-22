@@ -2836,8 +2836,9 @@ class FtpTest(LFCliBase):
         """Computes Download Score (0-5), Time Stability Score (0-5), Reliability Score (0-5),
         Final Score (%) and Rating according to QA specification."""
         max_dl = max([int(x) for x in url_data]) if url_data else 0
-        active_times = [float(t) for d, t in zip(url_data, uc_avg) if int(d) > 0 and float(t) > 0]
-        mean_time = sum(active_times) / len(active_times) if active_times else 0.0
+        # Group average download time over all clients, including clients with zero downloads.
+        all_times = [float(t) for t in uc_avg]
+        group_avg = sum(all_times) / len(all_times) if all_times else 0.0
 
         dl_scores, time_scores, rel_scores, final_pcts, ratings = [], [], [], [], []
         for dl, t, err in zip(url_data, uc_avg, total_err):
@@ -2849,13 +2850,12 @@ class FtpTest(LFCliBase):
             dl_s = round((dl_val / max_dl * 5.0), 2) if max_dl > 0 and dl_val > 0 else 0.0
             # Reliability Score (0-5, 10% weight)
             rel_s = max(0.0, min(5.0, round(5.0 - (err_val * 0.1), 1))) if dl_val > 0 else 5.0
-            # Average Download Time Stability (0-5, 20% weight): a client at or faster than the group
-            # average download time gets 5; a slower one gets (group average / client average) * 5.
-            # The group average is taken over the clients that completed at least one download.
-            if dl_val > 0 and mean_time > 0:
-                time_s = 5.0 if t_val <= mean_time else round((mean_time / t_val) * 5.0, 2)
+            # Average Download Time Stability (0-5, 20% weight), for every client:
+            # if group average < client average, (group average / client average) * 5; otherwise 5.
+            if group_avg < t_val:
+                time_s = round((group_avg / t_val) * 5.0, 2)
             else:
-                time_s = 0.0
+                time_s = 5.0
 
             final_s = (dl_s * 0.70) + (time_s * 0.20) + (rel_s * 0.10)
             final_pct = int(round((final_s / 5.0) * 100))
@@ -2869,7 +2869,7 @@ class FtpTest(LFCliBase):
 
         return dl_scores, time_scores, rel_scores, final_pcts, ratings
 
-    def build_test_summary(self, platforms, url_data, direction="Download"):
+    def build_test_summary(self, platforms, url_data, direction="Download", overall_rating=None):
         """Builds the QA-format "Test Summary" bullets for the FTP report. The wording follows the
         template agreed with the QA team; every number/phrase is derived from this test's own results.
 
@@ -3070,15 +3070,25 @@ class FtpTest(LFCliBase):
         elif loss_text:
             summary.append("Clients experienced {} during the test.".format(loss_text))
 
-        # The overall rating is not repeated here: the Overall Test Verdict card already shows it.
+        # 6. Last line: depends on the same Overall Rating shown in the Overall Test Verdict card.
+        overall_lines = {
+            "Excellent": "Overall, the AP demonstrated excellent performance.",
+            "Good": "Overall, the AP demonstrated good performance with minor {} deviations.".format(action),
+            "Average": "Overall, the AP demonstrated average performance with multiple {} deviations.".format(action),
+            "Poor": "Overall, the AP demonstrated poor performance, as the expected {} performance was not "
+                    "maintained.".format(action),
+        }
+        if overall_rating in overall_lines:
+            summary.append(overall_lines[overall_rating])
+
         return summary
 
-    def add_test_summary_to_report(self, report, platforms, url_data, direction="Download"):
+    def add_test_summary_to_report(self, report, platforms, url_data, direction="Download", overall_rating=None):
         """Appends the "Key Findings" card (see build_test_summary()) to the report as a bulleted list.
         Safe to call unconditionally.
         """
         try:
-            summary = self.build_test_summary(platforms, url_data, direction)
+            summary = self.build_test_summary(platforms, url_data, direction, overall_rating)
             if not summary:
                 return
             items = "".join("<li style='font-size:14px; color:var(--ink); line-height:1.5;'>{}</li>".format(point)
@@ -3369,7 +3379,8 @@ class FtpTest(LFCliBase):
                     self.report,
                     platforms=device_type,
                     url_data=self.url_data,
-                    direction="Download")
+                    direction="Download",
+                    overall_rating=overall_rating_label)
 
             # Page 1: Test Results -> File Download Count per Wi-Fi Client
             self.report.set_obj_html(
