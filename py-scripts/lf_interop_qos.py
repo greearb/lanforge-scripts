@@ -147,6 +147,7 @@ import sys
 import os
 import pandas as pd
 import importlib
+import itertools
 import copy
 import logging
 import json
@@ -1767,7 +1768,83 @@ class ThroughputQOS(Realm):
                 channel_list.append('-')
         return channel_list, rssi_list
 
-    def build_test_summary(self, priority_order, overall_rating, vo_val, vi_val, be_val, bk_val, rssi_values=None):
+    def get_priority_rating(self, tos_throughput, tos_list):
+        """Rates the selected TOS against VO > VI > BE > BK with QA's priority checks, one check per pair of selected TOS.
+
+        Returns expected_order, sorted_tos (highest throughput first), actual_order (e.g. 'VO > VI = BE'), throughput, priority_check_results
+        [(higher, lower, result)], passed_priority_checks, score (None if not rated), rating, missing_tos (0 Mbps).
+        """
+        selected_tos = {tos.strip().upper() for tos in tos_list}
+        expected_order = [tos for tos in ('VO', 'VI', 'BE', 'BK') if tos in selected_tos]
+        throughput = {tos: tos_throughput.get(tos) or 0 for tos in expected_order}
+        missing_tos = [tos for tos in expected_order if throughput[tos] <= 0]
+
+        priority_check_results = []
+        for higher, lower in itertools.combinations(expected_order, 2):
+            if higher in missing_tos or lower in missing_tos:
+                result = 'No Data'
+            elif throughput[higher] == throughput[lower]:
+                result = 'Tie'
+            else:
+                result = 'Pass' if throughput[higher] > throughput[lower] else 'Fail'
+            priority_check_results.append((higher, lower, result))
+
+        # Excellent: all checks pass, Good: 2/3 or more, Average: 1/3 or more, else Poor (for 6 checks: 6, 4-5, 2-3, 0-1)
+        total_priority_checks = len(priority_check_results)
+        passed_priority_checks = sum(result == 'Pass' for _, _, result in priority_check_results)
+        score = round(passed_priority_checks * 100 / total_priority_checks, 1) if total_priority_checks and not missing_tos else None
+        if missing_tos:
+            rating = 'Insufficient Data'
+        elif not total_priority_checks:
+            rating = 'Not Rated'
+        elif passed_priority_checks == total_priority_checks:
+            rating = 'Excellent'
+        elif passed_priority_checks * 3 >= total_priority_checks * 2:
+            rating = 'Good'
+        elif passed_priority_checks * 3 >= total_priority_checks:
+            rating = 'Average'
+        else:
+            rating = 'Poor'
+
+        # Actual order, highest first; a tie is joined with '=' (sorted() keeps tied TOS in expected order)
+        tos_with_data = {tos: mbps for tos, mbps in throughput.items() if tos not in missing_tos}
+        sorted_tos = sorted(tos_with_data, key=tos_with_data.get, reverse=True)
+        order_parts = sorted_tos[:1]
+        for higher, lower in zip(sorted_tos, sorted_tos[1:]):
+            order_parts += ['=' if tos_with_data[higher] == tos_with_data[lower] else '>', lower]
+        return {'expected_order': expected_order, 'sorted_tos': sorted_tos, 'actual_order': ' '.join(order_parts) or 'N/A', 'throughput': throughput,
+                'priority_check_results': priority_check_results, 'passed_priority_checks': passed_priority_checks, 'score': score, 'rating': rating, 'missing_tos': missing_tos}
+
+    def get_priority_table(self, priority_result):
+        """Returns the Priority Validation Table columns: one row per expected priority level and the TOS that came there.
+
+        Status: check or cross, Tie for equal throughput, No Data for a TOS with 0 Mbps (the other TOS are compared among themselves).
+        """
+        expected_tos, observed_tos = priority_result['expected_order'], priority_result['sorted_tos']
+        throughput, missing_tos = priority_result['throughput'], priority_result['missing_tos']
+        expected_with_data = [tos for tos in expected_tos if tos not in missing_tos]
+
+        table = {"Priority Level": [], "Expected Order": [], "Observed Order": [], "Status": []}
+        rank = 0
+        for level, tos in enumerate(expected_tos, start=1):
+            table["Priority Level"].append(level)
+            table["Expected Order"].append(self.REAL_TOS_LOOK[tos][0])
+            if tos in missing_tos:
+                table["Observed Order"].append("No Data")
+                table["Status"].append("No Data")
+                continue
+            observed = observed_tos[rank]
+            table["Observed Order"].append(self.REAL_TOS_LOOK[observed][0])
+            # observed_tos is sorted, so a TOS with the same throughput as another one is a tie
+            if sum(throughput[other] == throughput[observed] for other in observed_tos) > 1:
+                table["Status"].append("Tie")
+            else:
+                # expected_with_data[rank] is the TOS expected at this place once the no-data TOS are left out
+                table["Status"].append("\u2714" if observed == expected_with_data[rank] else "\u2718")
+            rank += 1
+        return table
+
+    def build_test_summary(self, priority_order, expected_order, overall_rating, vo_val, vi_val, be_val, bk_val, rssi_values=None):
         """Builds a handful of plain-English narrative sentences giving an executive-level
         overview of the whole QoS test -- traffic-class prioritization, achieved bandwidth,
         connectivity/reconnection, packet loss, and signal quality -- each derived from this
@@ -1776,10 +1853,9 @@ class ThroughputQOS(Realm):
         aren't QoS-specific (connectivity, packet loss, signal quality).
 
         Args:
-            priority_order: traffic classes ordered by achieved throughput, highest first
-                (e.g. ['VO', 'VI', 'BE', 'BK']), as computed in generate_report().
-            overall_rating: "Good"/"Acceptable"/"Poor", the same heuristic used for the
-                Overall Test Verdict card.
+            priority_order: the selected TOS with data, highest throughput first (e.g. ['VO', 'VI', 'BE', 'BK']).
+            expected_order: the selected TOS in expected order (e.g. ['VO', 'BE'] for --tos VO,BE).
+            overall_rating: QA's priority rating (Excellent/Good/Average/Poor, Insufficient Data or Not Rated).
             vo_val/vi_val/be_val/bk_val: achieved throughput (Mbps) per traffic class.
             rssi_values: this test's client RSSI readings (same style as
                 get_channel_and_rssi_list()'s rssi_list -- signed dBm as str/float, '-' for unknown).
@@ -1789,21 +1865,28 @@ class ThroughputQOS(Realm):
         """
         summary = []
 
-        # 1. Traffic-class priority ordering vs. the expected VO > VI > BE > BK.
-        if priority_order == ['VO', 'VI', 'BE', 'BK']:
+        # 1. Traffic-class priority ordering vs. the expected order of the selected TOS (e.g. VO > VI > BE > BK).
+        tos_names = {'VO': 'Voice', 'VI': 'Video', 'BE': 'Best Effort', 'BK': 'Background'}
+        expected_text = " > ".join(tos_names[tos] for tos in expected_order)
+        actual_text = " > ".join(priority_order)
+        if len(expected_order) < 2:
+            pass  # only one TOS selected: no order to check
+        elif priority_order == expected_order:
             summary.append(
                 "QoS prioritization was successfully validated: traffic classes were served in the "
-                "expected order (Voice > Video > Best Effort > Background).")
-        elif priority_order[:2] == ['VO', 'VI'] or priority_order[:2] == ['VI', 'VO']:
+                "expected order ({expected}).".format(expected=expected_text))
+        elif len(expected_order) > 2 and set(priority_order[:2]) == set(expected_order[:2]):
+            lower_tos = expected_order[2:]
             summary.append(
-                "QoS prioritization was partially validated: Voice and Video traffic led the observed "
-                "order ({order}), though Best Effort/Background were not fully deprioritized as "
-                "expected.".format(order=" > ".join(priority_order)))
+                "QoS prioritization was partially validated: {top} traffic led the observed "
+                "order ({order}), though {lower} {verb} not fully deprioritized as expected.".format(
+                    top=" and ".join(tos_names[tos] for tos in expected_order[:2]), order=actual_text,
+                    lower="/".join(tos_names[tos] for tos in lower_tos), verb="were" if len(lower_tos) > 1 else "was"))
         else:
             summary.append(
                 "QoS prioritization was not maintained: the observed throughput order was {order}, "
-                "which does not match the expected Voice > Video > Best Effort > Background "
-                "priority.".format(order=" > ".join(priority_order)))
+                "which does not match the expected {expected} "
+                "priority.".format(order=actual_text, expected=expected_text))
 
         # 2. Which class actually received the most bandwidth.
         class_vals = {"Voice (VO)": vo_val, "Video (VI)": vi_val, "Best Effort (BE)": be_val, "Background (BK)": bk_val}
@@ -1890,22 +1973,25 @@ class ThroughputQOS(Realm):
                     "the test, which may have impacted their throughput results.".format(
                         weak=weak, total=len(readings)))
 
-        # 6. Overall verdict.
-        if overall_rating == "Good":
-            summary.append("Overall, the AP demonstrated stable QoS performance.")
-        elif overall_rating == "Acceptable":
-            summary.append("Overall, the AP demonstrated acceptable QoS performance.")
-        else:
-            summary.append("Overall, the AP showed some instability or degraded QoS performance during the test.")
+        # 6. Overall verdict, in QA's wording for each priority rating.
+        last_line = {
+            "Excellent": "Overall, the AP demonstrated excellent QoS performance.",
+            "Good": "Overall, the AP demonstrated good QoS performance with minor priority deviations.",
+            "Average": "Overall, the AP demonstrated average QoS performance with multiple priority deviations.",
+            "Poor": "Overall, the AP demonstrated poor QoS performance, as the expected priority was not maintained.",
+            "Insufficient Data": "Overall, the QoS priority could not be rated because one or more selected traffic classes had no throughput.",
+            "Not Rated": "Overall, no QoS priority rating applies because only one traffic class was tested.",
+        }
+        summary.append(last_line[overall_rating])
 
         return summary
 
-    def add_test_summary_to_report(self, report, priority_order, overall_rating, vo_val, vi_val, be_val, bk_val, rssi_values=None):
+    def add_test_summary_to_report(self, report, priority_order, expected_order, overall_rating, vo_val, vi_val, be_val, bk_val, rssi_values=None):
         """Appends the "Key Findings" card (see build_test_summary()) to the report as a plain
         bulleted list. Safe to call unconditionally.
         """
         try:
-            summary = self.build_test_summary(priority_order, overall_rating, vo_val, vi_val, be_val, bk_val,
+            summary = self.build_test_summary(priority_order, expected_order, overall_rating, vo_val, vi_val, be_val, bk_val,
                                               rssi_values=rssi_values)
             if not summary:
                 return
@@ -1937,34 +2023,21 @@ class ThroughputQOS(Realm):
 
         total_aggregate = vo_val + vi_val + be_val + bk_val
 
-        # Figure out priority order
-        priority_dict = {'VO': vo_val, 'VI': vi_val, 'BE': be_val, 'BK': bk_val}
-        sorted_priority = sorted(priority_dict.items(), key=lambda item: item[1], reverse=True)
-        priority_order = [item[0] for item in sorted_priority if item[1] > 0]
-        if len(priority_order) == 0:
-            priority_order = ['VO', 'VI', 'BE', 'BK']  # fallback if all 0
+        # QA's priority rating of the selected TOS against VO > VI > BE > BK
+        priority_result = self.get_priority_rating({'VO': vo_val, 'VI': vi_val, 'BE': be_val, 'BK': bk_val}, self.tos)
+        rating, expected_order, missing_tos = priority_result['rating'], priority_result['expected_order'], priority_result['missing_tos']
+        priority_check_results, passed_priority_checks = priority_result['priority_check_results'], priority_result['passed_priority_checks']
+        # Selected TOS by throughput, highest first, for the Key Findings bullets (expected order if all are 0 Mbps)
+        priority_order = priority_result['sorted_tos'] or expected_order
+        logger.info("QoS priority rating: %s, %s of %s priority checks passed, actual order %s",
+                    rating, passed_priority_checks, len(priority_check_results), priority_result['actual_order'])
 
-        # Heuristic for overall rating
-        overall_rating = "Good"
-        if priority_order == ['VO', 'VI', 'BE', 'BK']:
-            overall_rating = "Good"
-        elif priority_order[:2] == ['VO', 'VI'] or priority_order[:2] == ['VI', 'VO']:
-            overall_rating = "Acceptable"
-        else:
-            overall_rating = "Poor"
-
-        # Color-code only the rating text in the Overall Test Verdict card.
-        _rating_colors = {
-            "Excellent": "#1a7a2e",   # Dark Green
-            "Good":      "#4caf50",   # Light Green
-            "Acceptable": "#f0c040",  # Yellow
-            "Poor":       "#e53935",  # Red
-        }
-        _rating_color = _rating_colors.get(overall_rating, "#555555")
-        overall_rating_html = (
-            "<span style='color:{color}; font-weight:800;'>{rating}</span>".format(
-                color=_rating_color, rating=overall_rating)
-        )
+        # Color-code only the rating text in the Overall Test Verdict card (grey for Insufficient Data / Not Rated).
+        rating_colors = {label: color for _, label, color in lf_report_modern.SCORE_RATING_BANDS}
+        overall_rating_html = "<span style='color:{}; font-weight:800;'>{}</span>".format(rating_colors.get(rating, "#757575"), rating)
+        score_text = "N/A" if priority_result['score'] is None else "{}/{} ({}%)".format(
+            passed_priority_checks, len(priority_check_results), priority_result['score'])
+        actual_order_text = priority_result['actual_order'] + (" (no data: {})".format(", ".join(missing_tos)) if missing_tos else "")
 
         # --- Overall Test Verdict Info Card ---
         # Achieved Load gets its own box per TOS class instead of one cramped
@@ -1977,7 +2050,9 @@ class ThroughputQOS(Realm):
             "Achieved Load (BE)": f"{be_val} Mbps",
             "Achieved Load (BK)": f"{bk_val} Mbps",
             "Total Aggregate Throughput": f"{total_aggregate:.2f} Mbps",
-            "Priority Order Observed": " > ".join(priority_order),
+            "Expected Priority Order": " > ".join(expected_order),
+            "Priority Order Observed": actual_order_text,
+            "Priority Score": score_text,
             "Overall Rating": overall_rating_html
         }
         report.build_info_card(
@@ -1987,7 +2062,7 @@ class ThroughputQOS(Realm):
 
         # live RSSI snapshot of the clients, only used by the signal-quality bullet of Key Findings
         channel_list, rssi_list = self.get_channel_and_rssi_list(self.input_devices_list)
-        self.add_test_summary_to_report(report, priority_order=priority_order, overall_rating=overall_rating,
+        self.add_test_summary_to_report(report, priority_order=priority_order, expected_order=expected_order, overall_rating=rating,
                                         vo_val=vo_val, vi_val=vi_val, be_val=be_val, bk_val=bk_val,
                                         rssi_values=rssi_list)
 
@@ -2065,30 +2140,12 @@ class ThroughputQOS(Realm):
         report.move_csv_file()
         report.build_graph()
 
-        # --- Priority Validation Table ---
-        report.set_table_title("Priority Validation Table")
-        report.build_table_title()
-
-        def get_full_name(abbr):
-            mapping = {'VO': 'Voice (VO)', 'VI': 'Video (VI)', 'BE': 'Best Effort (BE)', 'BK': 'Background (BK)'}
-            return mapping.get(abbr, abbr)
-
-        pass_tag, fail_tag = "Pass", "Fail"
-
-        priority_validation_data = {
-            "Priority Level": ["Highest", "High", "Normal", "Low"],
-            "Expected Order": ["Voice (VO)", "Video (VI)", "Best Effort (BE)", "Background (BK)"],
-            "Observed Order": [f"{get_full_name(p)} ({priority_dict.get(p, 0.0)} Mbps)" for p in (priority_order + ['', '', '', ''])[:4]],
-            "Status": [
-                pass_tag if len(priority_order) > 0 and priority_order[0] == 'VO' else fail_tag,
-                pass_tag if len(priority_order) > 1 and priority_order[1] == 'VI' else fail_tag,
-                pass_tag if len(priority_order) > 2 and priority_order[2] == 'BE' else fail_tag,
-                pass_tag if len(priority_order) > 3 and priority_order[3] == 'BK' else fail_tag
-            ]
-        }
-        priority_df = pd.DataFrame(priority_validation_data)
-        report.set_table_dataframe(priority_df)
-        report.rating_build_table("Status", {pass_tag: "#1a7a2e", fail_tag: "#e53935"})
+        # --- Priority Validation Table: one row per priority level of the selected TOS (none when only one TOS ran) ---
+        if priority_check_results:
+            report.set_table_title("Priority Validation Table")
+            report.build_table_title()
+            report.set_table_dataframe(pd.DataFrame(self.get_priority_table(priority_result)))
+            report.rating_build_table("Status", {"\u2714": "#1a7a2e", "\u2718": "#e53935", "Tie": "#f0c040", "No Data": "#757575"})
 
     # Real-client report look per traffic class (tdr): name, bar colour, colour of the upload bar in Bi-direction
     REAL_TOS_LOOK = {'VO': ('Voice (VO)', '#1f6f58', 'lightgrey'), 'VI': ('Video (VI)', '#2f80ed', 'lightskyblue'),
