@@ -20,6 +20,11 @@
   - [HTTP](#http)
   - [FTP](#ftp)
   - [L4 example script](#l4-example-script)
+- [WANLink Toolbox](#wanlink-toolbox)
+  - [WANLink subcommands](#wanlink-subcommands)
+  - [Impairments](#impairments)
+  - [Changing a running WANLink](#changing-a-running-wanlink)
+  - [WANLink example script](#wanlink-example-script)
 - [Supported Functionality](#supported-functionality)
 
 **NOTE:** These examples require the environment variable `LF_SCRIPTS` to exist and point to the LANforge scripts base directory.
@@ -39,6 +44,8 @@ LF_SCRIPTS=/home/lanforge/scripts ./query_all_ports.py
 | [`lf_l3_toolbox_ping_example.sh`](./lf_l3_toolbox_ping_example.sh) | Example ping test: create stations, ping, gather stats to CSV, clean up.          |
 | [`lf_l4_toolbox.py`](./lf_l4_toolbox.py)                           | Modular L4 toolbox: HTTP and FTP tests from stations, collect CSV (CLI + module). |
 | [`lf_l4_toolbox_example.sh`](./lf_l4_toolbox_example.sh)           | Example L4 test: create a station, HTTP (and optionally FTP) test, CSV, clean up. |
+| [`lf_wanlink_toolbox.py`](./lf_wanlink_toolbox.py)                 | Modular WANLink toolbox: create/modify impairments, run, collect CSV (CLI + module). |
+| [`lf_wanlink_toolbox_example.sh`](./lf_wanlink_toolbox_example.sh) | Example WANLink test: create, collect, change impairments, pass-through, clean up. |
 | [`query_all_ports.py`](./query_all_ports.py)                       | Query and display basic port data for all ports.                                  |
 | [`query_json_endpoint.py`](./query_json_endpoint.py)               | Query and display data for arbitrary LANforge API JSON endpoints.                 |
 | [`query_metrics.py`](./query_metrics/query_metrics.py)             | Query and display data for LANforge ports, CXs, and vAP stations.                 |
@@ -421,6 +428,149 @@ create that file on the LANforge first:
 dd if=/dev/urandom of=/home/lanforge/large-file.bin bs=1k count=10240
 ```
 
+## WANLink Toolbox
+
+[`lf_wanlink_toolbox.py`](./lf_wanlink_toolbox.py) provides WANLink (network impairment)
+building blocks, based on [`py-scripts/lf_create_wanlink.py`](../../py-scripts/lf_create_wanlink.py).
+A WANLink sits between two LANforge ports on the same resource (endpoint A and endpoint B) and
+impairs the traffic passing through it. Like the L3 and L4 toolboxes, each subcommand performs
+one step and exits with 0 or 1, and the same steps are available from Python through the
+`WanlinkToolbox` class. `lf_l3_toolbox.py` must be in the same directory.
+
+The WANLink only impairs traffic; run traffic through it with `lf_l3_toolbox.py`,
+`lf_l4_toolbox.py` or another source.
+
+### Test without cabling
+
+`create_test_ports` makes two redirect-device pairs. Traffic sent from `rd0a` comes out of
+`rd0b`; with the WANLink on `rd0b` / `rd1b`, L3 traffic between `rd0a` and `rd1a` has to cross
+it. Nothing touches the real ports or network.
+
+```
+rd0a ----- rd0b ==== WANLink ==== rd1b ----- rd1a
+10.40.40.1                                   10.40.40.2
+```
+
+```Bash
+WL="./lf_wanlink_toolbox.py --mgr 192.168.50.103"
+L3="./lf_l3_toolbox.py --mgr 192.168.50.103"
+$WL create_test_ports
+$WL create_wanlink --name wltb --port_a 1.1.rd0b --port_b 1.1.rd1b --speed 10M --latency 50 \
+    --replace --out_file wl.txt
+$L3 create_cx --upstream 1.1.rd0a --stations 1.1.rd1a --rate_down 12M --rate_up 12M \
+    --cx_prefix wltb- --replace --out_file cx.txt
+$WL start_cx --cx @wl.txt
+$L3 start_cx --cx @cx.txt
+$L3 monitor --cx @cx.txt --duration 30 --csv_dir ./out --tag wl &
+$WL monitor --cx @wl.txt --duration 30 --csv_dir ./out --tag wl; wait
+```
+
+The L3 rx rates should flatten at the WANLink's `--speed`, and the L3 latency should include its
+`--latency`.
+
+Keep the offered rate only moderately above the caps (e.g. 12M into 10M). Each direction carries
+the other direction's ARP replies; a direction that drops most of its packets (e.g. 20M into a 2M
+cap) drops those too, and the sender on the other side loses its ARP entry and stops sending.
+
+### WANLink subcommands
+
+| Subcommand       | Purpose                                                                                   |
+| ---------------- | ----------------------------------------------------------------------------------------- |
+| `create_test_ports` | Create two virtual redirect-device pairs (`rd0a<->rd0b`, `rd1a<->rd1b`), IPs on the a-sides only, for a test with no cabling |
+| `del_test_ports` | Delete those redirect-device pairs                                                        |
+| `create_wanlink` | Create a WANLink between two ports with impairments; `--out_file` writes its name         |
+| `set_impairment` | Change impairments of an existing WANLink; only the options given change (alias `modify`) |
+| `passthrough`    | Turn pass-through (no impairment) on or off without stopping traffic                      |
+| `pcap`           | Start or stop packet capture on the WANLink endpoints                                     |
+| `start_cx`       | Start WANLinks                                                                            |
+| `monitor`        | Sample WANLink and endpoint stats to `<tag>_wl.csv` and `<tag>_wl_endp.csv`               |
+| `stop_cx`        | Stop WANLinks                                                                             |
+| `del_cx`         | Stop and delete WANLinks and their `-A` / `-B` endpoints                                  |
+| `list_wl`        | List WANLinks with their state and each endpoint's rate, delay, jitter and drop settings  |
+
+`--cx` (alias `--wl`) takes WANLink names as `a,b,c`, `@file` or `all`.
+
+### Impairments
+
+| Option                                  | Meaning                                                           | `create_wanlink` default |
+| --------------------------------------- | ----------------------------------------------------------------- | ------------------------ |
+| `--speed`                               | Maximum rate in bps; `K`/`M`/`G` allowed, e.g. `10M`              | 1000000                  |
+| `--latency`                             | Base latency in ms (`us` suffix for microseconds)                 | 20                       |
+| `--max_jitter`, `--jitter_freq`         | Maximum extra delay in ms, and how often it is applied            | 10, 0                    |
+| `--drop_freq`                           | Packets dropped per 1,000,000                                     | 0                        |
+| `--drop_nth_pkt`                        | Drop every Nth packet instead (sets the `DropXthPkt` flag)        | off                      |
+| `--min_drop_amt`, `--max_drop_amt`      | Packets dropped in a row                                          | 1, 1                     |
+| `--dup_freq`                            | Packets duplicated per 1,000,000                                  | 0                        |
+| `--reorder_freq`                        | Packets reordered per 1,000,000                                   | 0                        |
+| `--min_reorder_amt`, `--max_reorder_amt`| Packets by which to reorder                                       | 1, 10                    |
+| `--extra_buffer`                        | Backlog buffer in units of 1024 bytes; -1 = AUTO                  | -1                       |
+| `--max_lateness`                        | Maximum unintended delay in ms before a packet is dropped          | AUTO                     |
+
+Frequencies accept a `%` suffix: `1%` = 10000 per million. An option without a suffix applies to
+both sides; add `_a` or `_b` to set one side only, which overrides it. Side A impairs traffic
+entering port A (A->B), side B traffic entering port B (B->A). `--kernel_mode` and
+`--passthrough` set those endpoint flags at creation.
+
+```Bash
+TB="./lf_wanlink_toolbox.py --mgr 192.168.50.103"
+
+# symmetric: 10 Mbps, 50 ms, 1% loss
+$TB create_wanlink --name wl-test --port_a 1.1.eth1 --port_b 1.1.eth2 \
+    --speed 10M --latency 50 --drop_freq 1% --replace --out_file wl.txt
+# wl.txt:
+#   wl-test
+
+# asymmetric: 20 Mbps A->B, 5 Mbps B->A, jitter on side B only
+$TB create_wanlink --name wl-test --port_a 1.1.eth1 --port_b 1.1.eth2 \
+    --speed_a 20M --speed_b 5M --latency 30 --max_jitter_b 20 --jitter_freq_b 10% --replace
+
+$TB start_cx --cx @wl.txt
+$TB monitor --cx @wl.txt --duration 30 --csv_dir ./out --tag wl
+$TB stop_cx --cx @wl.txt
+$TB del_cx --cx @wl.txt
+```
+
+`monitor` writes one row per sample per endpoint with `rx pkts`, `tx pkts`, `dropped`,
+`dup pkts`, `ooo pkts`, `tx-failed`, `failed-late`, `tx rate`, `tx rate (3s)`, `rx rate (3s)`,
+`delay`, `maxjitter` and the configured frequencies, plus one row per WANLink with its state and
+packets in each direction. At the end it logs packets, drop percentage, dups, out-of-order and
+average rate for each endpoint, as a warning if no traffic was received or packets failed to send.
+
+### Changing a running WANLink
+
+`set_impairment` changes only the options given, so a test can step through impairment profiles
+without recreating the WANLink or stopping traffic:
+
+```Bash
+$TB set_impairment --cx @wl.txt --latency 200 --drop_freq 5%
+$TB set_impairment --cx @wl.txt --speed_b 1M          # side B only
+$TB passthrough --cx @wl.txt --mode on                # baseline, no impairment
+$TB passthrough --cx @wl.txt --mode off
+```
+
+### WANLink example script
+
+[`lf_wanlink_toolbox_example.sh`](./lf_wanlink_toolbox_example.sh) runs the test above with
+no cabling: it creates the redirect-device pairs, the WANLink and a UDP CX sending `[rate]`
+each way (default 12M), then collects WANLink and L3 stats together for three profiles (50 ms
+at 10 Mbps; 200 ms with jitter and B->A capped at 8 Mbps; pass-through), writes CSV results to
+`./wltb_results` and cleans up. If a step fails, it stops the traffic and the WANLink.
+
+```Bash
+./lf_wanlink_toolbox_example.sh [mgr] [duration] [rate] [cleanup]
+
+./lf_wanlink_toolbox_example.sh 192.168.50.103 30 12M yes 2>&1 | tee wanlink.log
+```
+
+For a WANLink between real ports (e.g. `1.1.eth1` and `1.1.eth2`), use `create_wanlink` with
+those ports; both need link, and traffic has to cross between their networks.
+
+**WANLink ports must not have an IP address.** LANforge removes the IP from both WANLink ports
+(and turns off receive/send offload on them), and `create_wanlink` warns when a port has one.
+Do not put a WANLink on a port you use for management or as a traffic upstream (e.g. `eth2`),
+or restore its IP after deleting the WANLink. The redirect-device test avoids this: only
+`rd0b` / `rd1b` carry the WANLink, and they have no IP.
+
 ## Supported Functionality
 
 Status as of 2026-12-13. "Tested" means run against a LANforge system (5.5.4) with a BE200
@@ -454,13 +604,25 @@ Example scripts: `lf_l3_toolbox_example.sh` (UDP then TCP), `lf_l3_toolbox_ping_
 
 Example script: `lf_l4_toolbox_example.sh`.
 
+### lf_wanlink_toolbox.py (WANLink)
+
+| Area            | Commands                                                                                    | Tested  |
+| --------------- | ------------------------------------------------------------------------------------------- | ------- |
+| Create          | `create_wanlink` (both sides or per side, kernel mode, pass-through, drop every Nth packet)  | Yes (per-side speed; kernel mode and drop every Nth not yet) |
+| Modify          | `set_impairment` / `modify`, `passthrough`                                                  | Yes     |
+| Test ports      | `create_test_ports`, `del_test_ports` (redirect-device pairs)                               | Yes     |
+| Capture         | `pcap`                                                                                      | Not yet |
+| Run and collect | `start_cx`, `stop_cx`, `del_cx`, `list_wl`, `monitor` (`_wl` and `_wl_endp` CSVs, summary)  | Yes (UDP through redirect devices; background traffic on eth1 <-> eth2) |
+
+Example script: `lf_wanlink_toolbox_example.sh`.
+
 ### Common to both
 
 - Each command performs one step and exits with 0 on success or 1 on failure.
 - Names are passed between steps with `--out_file` and `@file`.
 - `--replace` deletes and recreates stations, CXs or endpoints that already exist.
 - Every command has `--help` with a description of each option, plus `--help_summary`.
-- The same steps are available from Python (`L3Toolbox`, `L4Toolbox`).
+- The same steps are available from Python (`L3Toolbox`, `L4Toolbox`, `WanlinkToolbox`).
 
 ### Not supported yet
 

@@ -979,6 +979,7 @@ class L3Toolbox:
             if rows:
                 _write_csv(paths[key], rows)
         self._summary(cx_rows, cx_names)
+        self._latency_summary(endp_rows, standalone)
         self._endp_summary(endp_rows, standalone)
         self._ping_summary(ping_rows)
         return paths
@@ -1003,6 +1004,21 @@ class L3Toolbox:
             logger.info(f"{cx}: avg rx A={_avg(rows, 'bps rx a') / 1e6:.2f} Mbps  "
                         f"avg rx B={_avg(rows, 'bps rx b') / 1e6:.2f} Mbps  "
                         f"last state={rows[-1].get('state')}")
+
+    @staticmethod
+    def _latency_summary(endp_rows: list, standalone: set):
+        """Log average latency, jitter and rx drop % per CX endpoint (packets it received)."""
+        by_name = {}
+        for r in endp_rows:
+            if r["name"] not in standalone:
+                by_name.setdefault(r["name"], []).append(r)
+        for name, rows in sorted(by_name.items()):
+            if "delay" not in rows[0]:
+                continue
+            drop = rows[-1].get("rx drop %")
+            drop = f"{_num(drop):.2f}%" if drop not in (None, "") else "n/a"
+            logger.info(f"{name}: avg rx latency={_avg(rows, 'delay'):.2f} ms  "
+                        f"avg jitter={_avg(rows, 'jitter'):.2f} ms  rx drop={drop}")
 
     @staticmethod
     def _endp_summary(endp_rows: list, names: set):
