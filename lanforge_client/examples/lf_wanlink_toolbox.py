@@ -94,7 +94,9 @@ NOTES:      Requires the LANforge GUI to be running on the manager (it serves
             LANforge removes it (and turns off receive/send offload), so do not put
             a WANLink on a port you also use for management or traffic generation.
             Frequencies (drop, dup, jitter, reorder) are out of 1,000,000 packets;
-            a % suffix is accepted, e.g. 1% = 10000.
+            a % suffix is accepted, e.g. 1% = 10000.  Drops are random.  LANforge's
+            drop-every-Xth-packet option (DropXthPkt, GUI: Drop-Xth) is not offered:
+            on LANforge 5.5.4 it stops all drops, so --drop_freq turns it off.
 """
 import argparse
 import logging
@@ -137,8 +139,6 @@ IMPAIRMENTS = {
                      "Extra backlog buffer before dropping, in units of 1024 bytes; -1 = AUTO."),
     "max_lateness": ("max_lateness", "AUTO",
                      "Maximum unintended delay in ms before a packet is dropped; AUTO by default."),
-    "drop_nth_pkt": (None, None,
-                     "Drop every Nth packet instead of random drops (sets DropXthPkt; replaces drop_freq)."),
 }
 FREQ_KEYS = ("jitter_freq", "drop_freq", "dup_freq", "reorder_freq")
 
@@ -243,19 +243,16 @@ class WanlinkToolbox(L3Toolbox):
                    name=endp, flag=flag, val="1" if on else "0")
 
     def _apply(self, endp: str, values: dict):
-        """set_wanlink_info for one endpoint, plus the DropXthPkt flag."""
-        values = dict(values)
-        nth = values.pop("drop_nth_pkt", None)
-        if nth is not None:
-            values["drop_freq"] = str(int(nth))
+        """set_wanlink_info for one endpoint.
+
+        Setting drop_freq also clears the endpoint's DropXthPkt flag (GUI: Drop-Xth).
+        On LANforge 5.5.4 that flag stops all drops, whatever drop_freq is (tested
+        with drop_freq 10 to 500000), so it must be off for drop_freq to work."""
         params = {IMPAIRMENTS[k][0]: str(v) for k, v in values.items()}
         if params:
-            logger.info(f"{endp}: " + "  ".join(f"{k}={v}" for k, v in params.items())
-                        + (f"  (drop every {nth}th packet)" if nth is not None else ""))
+            logger.info(f"{endp}: " + "  ".join(f"{k}={v}" for k, v in params.items()))
             self._post(self.command.post_set_wanlink_info, f"set_wanlink_info {endp}", name=endp, **params)
-        if nth is not None:
-            self._set_flag(endp, "DropXthPkt", True)
-        elif "drop_freq" in values:
+        if "drop_freq" in values:
             self._set_flag(endp, "DropXthPkt", False)
 
     def _wait_gone(self, names: list, timeout_sec: int = 15):
@@ -278,7 +275,7 @@ class WanlinkToolbox(L3Toolbox):
         impair applies to both sides, impair_a / impair_b to one side and override it.
         Keys: speed, latency, max_jitter, jitter_freq, drop_freq, dup_freq, reorder_freq,
         min_drop_amt, max_drop_amt, min_reorder_amt, max_reorder_amt, extra_buffer,
-        max_lateness, drop_nth_pkt.  Unset keys use lf_create_wanlink.py's defaults.
+        max_lateness.  Unset keys use lf_create_wanlink.py's defaults.
         Endpoints are named <name>-A and <name>-B.  Returns the WANLink name."""
         port_a, port_b = to_eid(port_a), to_eid(port_b)
         sa, ra, pa = parse_eid(port_a)
@@ -318,7 +315,11 @@ class WanlinkToolbox(L3Toolbox):
                        max_rate=str(vals[endp].get("speed", "NA")),
                        description=description, cpu_id=cpu_id,
                        wle_flags=str(self.command.AddWlEndpWleFlags.SHOW_WP.value))
-        logger.info(f"creating WANLink {name}: {port_a} (A) <-> {port_b} (B)")
+        # mode flags on the endpoints before the WANLink exists (and again after, below)
+        for endp in (endp_a, endp_b):
+            self._set_flag(endp, "KernelMode", kernel_mode)
+        logger.info(f"creating WANLink {name}: {port_a} (A) <-> {port_b} (B)"
+                    + ("  [kernel mode]" if kernel_mode else ""))
         self._post(self.command.post_add_cx, f"add_cx {name}",
                    alias=name, test_mgr=TEST_MGR, tx_endp=endp_a, rx_endp=endp_b)
         self.command.post_set_cx_report_timer(test_mgr=TEST_MGR, cx_name=name,
@@ -357,15 +358,20 @@ class WanlinkToolbox(L3Toolbox):
                     self._set_flag(f"{name}-{s}", "PassthroughMode", on)
 
     def pcap(self, names: list, on: bool, directory: str = None, side: str = "both"):
-        """Start (on) or stop packet capture on the WANLink endpoints."""
+        """Start (on) or stop packet capture on the WANLink endpoints.
+
+        Each endpoint captures into its own subdirectory, <directory>/<endpoint>
+        (e.g. /home/lanforge/pcap/wl-test-A), because both endpoints use the same
+        file name and would otherwise overwrite each other."""
         for name in self._require(names):
             for s in ("A", "B"):
                 if side in ("both", s.lower()):
-                    logger.info(f"{'starting' if on else 'stopping'} capture on {name}-{s}"
-                                + (f" into {directory}" if on and directory else ""))
-                    self._post(self.command.post_set_wanlink_pcap, f"set_wanlink_pcap {name}-{s}",
-                               name=f"{name}-{s}", capture="ON" if on else "OFF",
-                               directory=directory if on else None)
+                    endp = f"{name}-{s}"
+                    where = f"{directory.rstrip('/')}/{endp}" if on and directory else None
+                    logger.info(f"{'starting' if on else 'stopping'} capture on {endp}"
+                                + (f" into {where}" if where else ""))
+                    self._post(self.command.post_set_wanlink_pcap, f"set_wanlink_pcap {endp}",
+                               name=endp, capture="ON" if on else "OFF", directory=where)
 
     # ----- virtual test ports ---------------------------------------------------
     @staticmethod
@@ -687,7 +693,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = _sub(sub, "set_impairment", "change impairments of an existing WANLink",
              "Change the impairments of existing WANLinks.  Only the options given change; the\n"
-             "WANLink can keep running.  --drop_freq turns drop-every-Nth off, --drop_nth_pkt on.",
+             "WANLink can keep running.  --drop_freq also turns LANforge's Drop-Xth flag off,\n"
+             "which otherwise stops all drops.",
              ["set_impairment --cx @wl.txt --latency 200 --drop_freq 5%",
               "set_impairment --cx wl-test --speed_a 1M --max_jitter_b 30 --jitter_freq_b 20%"],
              aliases=["modify"])
@@ -703,7 +710,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--side", default="both", choices=["both", "a", "b"], help="Which side. Default: both.")
 
     p = _sub(sub, "pcap", "start or stop packet capture on WANLink endpoints",
-             "Start or stop packet capture on the WANLink endpoints (files are written on the LANforge).",
+             "Start or stop packet capture on the WANLink endpoints.  Files are written on the\n"
+             "LANforge, one subdirectory per endpoint: <dir>/<wanlink>-A and <dir>/<wanlink>-B.",
              ["pcap --cx @wl.txt --capture on --dir /home/lanforge/wl_pcap", "pcap --cx @wl.txt --capture off"])
     p.add_argument("--cx", "--wl", dest="cx", required=True, help=_CX_LIST)
     p.add_argument("--capture", required=True, choices=["on", "off"], help="Start (on) or stop (off) capture.")

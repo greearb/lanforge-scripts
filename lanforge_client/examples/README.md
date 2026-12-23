@@ -46,6 +46,7 @@ LF_SCRIPTS=/home/lanforge/scripts ./query_all_ports.py
 | [`lf_l4_toolbox_example.sh`](./lf_l4_toolbox_example.sh)           | Example L4 test: create a station, HTTP (and optionally FTP) test, CSV, clean up. |
 | [`lf_wanlink_toolbox.py`](./lf_wanlink_toolbox.py)                 | Modular WANLink toolbox: create/modify impairments, run, collect CSV (CLI + module). |
 | [`lf_wanlink_toolbox_example.sh`](./lf_wanlink_toolbox_example.sh) | Example WANLink test: create, collect, change impairments, pass-through, clean up. |
+| [`lf_wanlink_toolbox_features_example.sh`](./lf_wanlink_toolbox_features_example.sh) | Tests random drops, packet capture and kernel mode; prints PASS/FAIL.          |
 | [`query_all_ports.py`](./query_all_ports.py)                       | Query and display basic port data for all ports.                                  |
 | [`query_json_endpoint.py`](./query_json_endpoint.py)               | Query and display data for arbitrary LANforge API JSON endpoints.                 |
 | [`query_metrics.py`](./query_metrics/query_metrics.py)             | Query and display data for LANforge ports, CXs, and vAP stations.                 |
@@ -498,7 +499,6 @@ cap) drops those too, and the sender on the other side loses its ARP entry and s
 | `--latency`                             | Base latency in ms (`us` suffix for microseconds)                 | 20                       |
 | `--max_jitter`, `--jitter_freq`         | Maximum extra delay in ms, and how often it is applied            | 10, 0                    |
 | `--drop_freq`                           | Packets dropped per 1,000,000                                     | 0                        |
-| `--drop_nth_pkt`                        | Drop every Nth packet instead (sets the `DropXthPkt` flag)        | off                      |
 | `--min_drop_amt`, `--max_drop_amt`      | Packets dropped in a row                                          | 1, 1                     |
 | `--dup_freq`                            | Packets duplicated per 1,000,000                                  | 0                        |
 | `--reorder_freq`                        | Packets reordered per 1,000,000                                   | 0                        |
@@ -506,7 +506,9 @@ cap) drops those too, and the sender on the other side loses its ARP entry and s
 | `--extra_buffer`                        | Backlog buffer in units of 1024 bytes; -1 = AUTO                  | -1                       |
 | `--max_lateness`                        | Maximum unintended delay in ms before a packet is dropped          | AUTO                     |
 
-Frequencies accept a `%` suffix: `1%` = 10000 per million. An option without a suffix applies to
+Frequencies accept a `%` suffix: `1%` = 10000 per million. Drops are random. LANforge's
+drop-every-Xth-packet option (`DropXthPkt`, GUI: Drop-Xth) is not offered: on LANforge 5.5.4
+it stops all drops (tested with drop_freq 10 to 500000), so `--drop_freq` turns it off. An option without a suffix applies to
 both sides; add `_a` or `_b` to set one side only, which overrides it. Side A impairs traffic
 entering port A (A->B), side B traffic entering port B (B->A). `--kernel_mode` and
 `--passthrough` set those endpoint flags at creation.
@@ -562,6 +564,23 @@ at 10 Mbps; 200 ms with jitter and B->A capped at 8 Mbps; pass-through), writes 
 ./lf_wanlink_toolbox_example.sh 192.168.50.103 30 12M yes 2>&1 | tee wanlink.log
 ```
 
+[`lf_wanlink_toolbox_features_example.sh`](./lf_wanlink_toolbox_features_example.sh) uses the
+same virtual setup, with 5 Mbps UDP each way (well below the WANLink speed), to test the other
+features and prints a PASS / FAIL / CHECK summary:
+
+1. Drops: turns LANforge's Drop-Xth flag on (as a leftover GUI setting would), then checks
+   that `--drop_freq 1%` still drops about 1%, and that `--drop_freq 0` stops the drops.
+2. `pcap`: starts and stops capture on the LANforge, one subdirectory per endpoint
+   (`<pcap_dir>/wltf-A`, `<pcap_dir>/wltf-B`); look for the capture files there afterwards.
+3. `--kernel_mode`: recreates the WANLink in kernel mode; checks `list_wl` reports it and
+   that traffic still passes.
+
+```Bash
+./lf_wanlink_toolbox_features_example.sh [mgr] [duration] [pcap_dir] [cleanup]
+
+./lf_wanlink_toolbox_features_example.sh 192.168.50.103 20 /home/lanforge/wltf_pcap yes 2>&1 | tee wltf.log
+```
+
 For a WANLink between real ports (e.g. `1.1.eth1` and `1.1.eth2`), use `create_wanlink` with
 those ports; both need link, and traffic has to cross between their networks.
 
@@ -608,13 +627,13 @@ Example script: `lf_l4_toolbox_example.sh`.
 
 | Area            | Commands                                                                                    | Tested  |
 | --------------- | ------------------------------------------------------------------------------------------- | ------- |
-| Create          | `create_wanlink` (both sides or per side, kernel mode, pass-through, drop every Nth packet)  | Yes (per-side speed; kernel mode and drop every Nth not yet) |
+| Create          | `create_wanlink` (both sides or per side, kernel mode, pass-through)                        | Yes     |
 | Modify          | `set_impairment` / `modify`, `passthrough`                                                  | Yes     |
 | Test ports      | `create_test_ports`, `del_test_ports` (redirect-device pairs)                               | Yes     |
-| Capture         | `pcap`                                                                                      | Not yet |
+| Capture         | `pcap` (one directory per endpoint)                                                         | Yes     |
 | Run and collect | `start_cx`, `stop_cx`, `del_cx`, `list_wl`, `monitor` (`_wl` and `_wl_endp` CSVs, summary)  | Yes (UDP through redirect devices; background traffic on eth1 <-> eth2) |
 
-Example script: `lf_wanlink_toolbox_example.sh`.
+Example scripts: `lf_wanlink_toolbox_example.sh`, `lf_wanlink_toolbox_features_example.sh` (drops, pcap, kernel mode).
 
 ### Common to both
 
