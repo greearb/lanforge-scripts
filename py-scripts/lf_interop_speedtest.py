@@ -70,8 +70,8 @@ except ImportError:
 if 'py-json' not in sys.path:
     sys.path.append(os.path.join(os.path.abspath('..'), 'py-json'))
 
-from lf_graph import lf_bar_graph
-from lf_report import lf_report
+from report_v2.lf_graph_v2 import lf_bar_graph
+from report_v2.lf_report_v2 import lf_report
 try:
     pass
     from lf_base_robo import RobotClass  # REAL
@@ -107,13 +107,18 @@ class SpeedTest(Realm):
             robot_ip=None,
             coordinate=None,
             rotation=None,
-            upstream_port=None):
+            upstream_port=None,
+            do_webgui=False,
+            get_live_view=False):
         super().__init__(
             lfclient_host=manager_ip,
             debug_=_debug_on)
         self.manager_ip = manager_ip
         self.manager_port = port
         self.upstream_port = upstream_port
+        self.do_webgui = do_webgui
+        self.get_live_view = get_live_view
+        self.stop_test = False
 
         self.device_list = device_list
         self.instance = instance
@@ -152,6 +157,8 @@ class SpeedTest(Realm):
         self.current_rotation = None
         self.robot_iteration_count = 0
         self.total_robot_tests = 0
+        self.total_floors = 1
+        self.result_wait_timeout = 180
         if self.robot_test:
             if self.rotation_list and self.rotation_list[0] != "":
                 self.total_robot_tests = len(self.coordinate_list) * len(self.rotation_list)
@@ -229,6 +236,51 @@ class SpeedTest(Realm):
         k = ip.replace('.', '_')
         return (k in self.result_json) or (ip in self.result_json)
 
+    def is_stopped_by_user(self):
+        """Check whether the user stopped the test from the Web UI.
+
+        The Web UI marks the test as stopped by changing the status in its running json, which is
+        <web UI folder>/Running_instances/<manager ip>_<instance>_running.json.
+
+        Returns:
+            bool: True once the user has stopped the test (always False when not run from the Web UI).
+        """
+        if self.stop_test:
+            return True
+        if not self.do_webgui or not self.result_dir:
+            return False
+        running_file = os.path.join(
+            self.result_dir, "../../Running_instances/{}_{}_running.json".format(self.manager_ip, self.instance))
+        try:
+            with open(running_file, 'r') as file:
+                if json.load(file).get("status") != "Running":
+                    print("Test was stopped by the user.")
+                    self.stop_test = True
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+        return self.stop_test
+
+    def wait_for_results(self, timeout=None, poll_interval=1):
+        """Wait until every client has reported its speed test results, or the wait time runs out.
+
+        Args:
+            timeout (int, optional): Maximum seconds to wait. Defaults to the configured result wait time.
+            poll_interval (int, optional): Seconds between checks.
+
+        Returns:
+            bool: True if all clients reported, False if the wait timed out.
+        """
+        timeout = self.result_wait_timeout if timeout is None else timeout
+        expected_ips = self.get_expected_post_ips()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if all(self.has_post_for(ip) for ip in expected_ips):
+                return True
+            if self.is_stopped_by_user():
+                return False
+            time.sleep(poll_interval)
+        return False
+
     def write_results_to_csv(self, current_iter, csv_file):
         """Write speed test results to CSV file for a specific iteration.
         Args:
@@ -277,9 +329,9 @@ class SpeedTest(Realm):
 
             def _num(x):
                 try:
-                    return float(str(x).split()[0])
+                    return round(float(str(x).split()[0]), 2)
                 except Exception:
-                    return 0.0
+                    return None
 
             self.result_dict['download_speed'].append(_num(download))
             self.result_dict['upload_speed'].append(_num(upload))
@@ -301,10 +353,10 @@ class SpeedTest(Realm):
 
             self.result_dict['ip'].append(ip)
             self.result_dict['hostname'].append(hostname_safe)
-            self.result_dict['download_speed'].append(0.0)
-            self.result_dict['upload_speed'].append(0.0)
-            self.result_dict['download_lat'].append(0.0)
-            self.result_dict['upload_lat'].append(0.0)
+            self.result_dict['download_speed'].append(None)
+            self.result_dict['upload_speed'].append(None)
+            self.result_dict['download_lat'].append(None)
+            self.result_dict['upload_lat'].append(None)
 
         self.iteration_dict[current_iter] = self.result_dict
         self.result_dict = {
@@ -533,9 +585,9 @@ class SpeedTest(Realm):
             def _num(x):
                 try:
                     # Handles values like "24.2 Mbps" or "114 ms" or "N/A"
-                    return float(str(x).split()[0])
+                    return round(float(str(x).split()[0]), 2)
                 except Exception:
-                    return 0.0
+                    return None
 
             self.result_dict['download_speed'].append(_num(download))
             self.result_dict['upload_speed'].append(_num(upload))
@@ -548,13 +600,13 @@ class SpeedTest(Realm):
             self.device_info.get(ip, "N/A")
             hostname_safe = self.ip_hostname.get(ip, ip)
 
-            # For graphs: use zeros so categories & lengths stay aligned
+            # For graphs: use None so categories & lengths stay aligned
             self.result_dict['ip'].append(ip)
             self.result_dict['hostname'].append(hostname_safe)
-            self.result_dict['download_speed'].append(0.0)
-            self.result_dict['upload_speed'].append(0.0)
-            self.result_dict['download_lat'].append(0.0)
-            self.result_dict['upload_lat'].append(0.0)
+            self.result_dict['download_speed'].append(None)
+            self.result_dict['upload_speed'].append(None)
+            self.result_dict['download_lat'].append(None)
+            self.result_dict['upload_lat'].append(None)
 
         # Store in iteration_dict using test_number as key
         self.iteration_dict[test_number] = self.result_dict.copy()
@@ -571,18 +623,10 @@ class SpeedTest(Realm):
 
         self.start_generic()
         print(f"Test started at {self.start_time}")
-        time.sleep(50)  # Speedtest duration wait time
-        self.stop_generic()
-        # time.sleep(20)
 
-        # Wait for posts from all expected devices
-        expected_ips = self.get_expected_post_ips()
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            got = [ip for ip in expected_ips if self.has_post_for(ip)]
-            if len(got) >= len(expected_ips):
-                break
-            time.sleep(1)
+        # Let the clients finish their speed test and report before stopping them
+        self.wait_for_results()
+        self.stop_generic()
 
         # Store results in iteration_dict for report generation
         self.store_robot_results_in_iteration_dict(test_number)
@@ -601,12 +645,16 @@ class SpeedTest(Realm):
         # Condition 1: Both coordinates and rotations provided
         if self.rotation_list and self.rotation_list[0] != "":
             for coord in self.coordinate_list:
+                if self.is_stopped_by_user():
+                    break
                 coord = coord.strip()
                 print(f"Moving to coordinate: {coord}")
                 robo_moved, abort = self.robot_obj.move_to_coordinate(coord)
 
                 if robo_moved:
                     for angle in self.rotation_list:
+                        if self.is_stopped_by_user():
+                            break
                         pause_coord, test_stopped_by_user = self.robot_obj.wait_for_battery(self.cleanup)
                         if pause_coord:
                             print("Robot battery low. Pausing at current location to charge.")
@@ -635,6 +683,8 @@ class SpeedTest(Realm):
         # Condition 2: Only coordinates provided (no rotations)
         else:
             for coord in self.coordinate_list:
+                if self.is_stopped_by_user():
+                    break
                 pause_coord, test_stopped_by_user = self.robot_obj.wait_for_battery(self.cleanup)
                 if pause_coord:
                     print("Robot battery low. Pausing at current location to charge.")
@@ -739,8 +789,8 @@ class SpeedTest(Realm):
         try:
             from flask import Flask, request, jsonify
         except Exception:
-            print("[WARN] Flask not installed; ingest disabled.")
-            return
+            print("[ERROR] Flask not installed; install it with 'pip install flask'.")
+            sys.exit(1)
 
         app = Flask(__name__)
         parent = self
@@ -1029,6 +1079,11 @@ class SpeedTest(Realm):
             selection = input("\n> Enter ports of devices to run speedtest on (comma-separated): ")
             selected_ids = [str(i.strip()) for i in selection.split(',')]
 
+        selected_ids = [res_id for res_id in selected_ids if res_id in resource_data]
+        if not selected_ids:
+            print("ERROR: None of the selected devices are supported for the speed test")
+            sys.exit(1)
+
         self.selected_resources = {res_id: resource_data[res_id] for res_id in selected_ids}
 
         for eid, dev in self.selected_resources.items():
@@ -1054,8 +1109,7 @@ class SpeedTest(Realm):
                     if serial:
                         dev['cmd'] = (
                             f"python3 ookla.py --type adb --adb_devices {serial}"
-                            # f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --post_url http://{self.manager_ip}:5050/api/speedtest"
+                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
                             f" --ip {ip_address}"
                         )
                 else:
@@ -1183,7 +1237,7 @@ class SpeedTest(Realm):
             self.generic_endps_profile.create(ports=list(self.laptop_data.keys()), real_client_os_types=device_types)
 
         for endp_name in self.generic_endps_profile.created_endp:
-            self.generic_endps_profile.set_cmd(endp_name, cmd=self.laptop_data[endp_name.split('-')[1]]['cmd'])
+            self.generic_endps_profile.set_cmd(endp_name, cmd=self.laptop_data[endp_name.split('-', 1)[1]]['cmd'])
 
         # Create generic endpoints for Android devices
         if self.android_data:
@@ -1195,8 +1249,13 @@ class SpeedTest(Realm):
             self.generic_endps_profile.created_endp.extend(created_endp)
             self.generic_endps_profile.created_cx.extend(created_cx)
 
+            # Endpoint names are built as generic-<port with '.' replaced by '_'> in create_android()
+            android_by_endp = {
+                "generic-%s" % '_'.join(port_name.split('.')): dev
+                for port_name, dev in self.android_data.items()
+            }
             for endp_name in created_endp:
-                self.generic_endps_profile.set_cmd(endp_name, cmd=self.android_data[(endp_name.split('-')[1]).replace('_', '.')]['cmd'])
+                self.generic_endps_profile.set_cmd(endp_name, cmd=android_by_endp[endp_name]['cmd'])
 
         print(self.generic_endps_profile.created_endp)
         print(self.generic_endps_profile.created_cx)
@@ -1386,10 +1445,7 @@ class SpeedTest(Realm):
             _results_dir_name=result_dir_name,
             _path=self.result_dir if self.result_dir is not None else "/home/lanforge/html-reports"
         )
-        # report_path = report.get_path()
-        report_path_date_time = report.get_path_date_time()
-        # os.makedirs(report_path, exist_ok=True)
-        # os.makedirs(report_path_date_time, exist_ok=True)
+        report_path_date_time = report.path_date_time
 
         all_ips = set()
         for iter_data in self.iteration_dict.values():
@@ -1467,6 +1523,8 @@ class SpeedTest(Realm):
         report_title = "Robot Speed Test" if self.robot_test else "Speed Test"
         report.set_title(report_title)
         report.build_banner()
+        report.set_custom_html('<style>.table-search-bar { display: none !important; }</style>')
+        report.build_custom()
 
         report.set_obj_html(
             _obj_title="Objective",
@@ -1477,23 +1535,17 @@ class SpeedTest(Realm):
         )
         report.build_objective()
 
-        config_data = {
-            "Test Name": report_title,
-            "Number of Iterations": total_iterations,
-            "Number of Devices": device_count,
-        }
+        config_items = [
+            {"label": "Number of Iterations", "value": str(total_iterations)},
+            {"label": "Number of Devices", "value": str(device_count)},
+        ]
 
         if self.robot_test:
-            config_data["Coordinates"] = ", ".join(self.coordinate_list)
-            config_data["Rotations"] = (
-                ", ".join(self.rotation_list)
-                if self.rotation_list and self.rotation_list[0] != ""
-                else "None"
-            )
+            config_items.append({"label": "Coordinates", "value": ", ".join(self.coordinate_list)})
+            if self.rotation_list and self.rotation_list[0] != "":
+                config_items.append({"label": "Rotations", "value": ", ".join(self.rotation_list)})
 
-        report.test_setup_table(config_data, "Configuration")
-
-        if do_webgui:
+        if do_webgui and (self.robot_test or self.get_live_view):
             self.add_live_view_images_to_report(report)
 
         per_iter = {}
@@ -1524,21 +1576,23 @@ class SpeedTest(Realm):
                     uls.append(block["upload_speed"][j])
                     dlat.append(block["download_lat"][j])
                     ulat.append(block["upload_lat"][j])
+                    if dls[-1] is None and uls[-1] is None:
+                        missing_notes.append(f"Iteration {iter_idx}: No data received for {hostname} (IP {ip}).")
                 else:
                     host_list.append(hostname)
-                    dls.append(0.0)
-                    uls.append(0.0)
-                    dlat.append(0.0)
-                    ulat.append(0.0)
+                    dls.append(None)
+                    uls.append(None)
+                    dlat.append(None)
+                    ulat.append(None)
                     missing_notes.append(f"Iteration {iter_idx}: No data received for {hostname} (IP {ip}).")
 
             # store clean iteration data
             per_iter[iter_idx] = {
                 "hostnames": host_list,
-                "download": [round(x, 2) for x in dls],
-                "upload": [round(x, 2) for x in uls],
-                "download_lat": [round(x, 2) for x in dlat],
-                "upload_lat": [round(x, 2) for x in ulat],
+                "download": dls,
+                "upload": uls,
+                "download_lat": dlat,
+                "upload_lat": ulat,
                 "meta": meta
             }
             print('DEBUG', per_iter)
@@ -1566,13 +1620,11 @@ class SpeedTest(Realm):
 
                 # aggregate averages per iteration
                 rotation_summary[rotation]["coords"].append(coord)
-                rotation_summary[rotation]["download"].append(round(sum(dls) / len(dls), 2))
-                rotation_summary[rotation]["upload"].append(round(sum(uls) / len(uls), 2))
-                rotation_summary[rotation]["download_lat"].append(round(sum(dlat) / len(dlat), 2))
-                rotation_summary[rotation]["upload_lat"].append(round(sum(ulat) / len(ulat), 2))
+                for metric, values in (("download", dls), ("upload", uls), ("download_lat", dlat), ("upload_lat", ulat)):
+                    reported = [v for v in values if v is not None]
+                    rotation_summary[rotation][metric].append(round(sum(reported) / len(reported), 2) if reported else None)
 
         if self.robot_test:
-            # TODO NEED to add heading of rotation
             for rotation, data in rotation_summary.items():
                 coords = data["coords"]
 
@@ -1582,15 +1634,12 @@ class SpeedTest(Realm):
                     _xaxis_categories=coords,
                     _xaxis_name="Coordinates",
                     _yaxis_name="Speed (Mbps)",
+                    _graph_title=f"Rotation {rotation} - Average Speed",
                     _graph_image_name=f"rotation_{rotation}_speed",
                     _label=["Download", "Upload"],
-                    _show_bar_value=True,
                 )
-                png = bar.build_bar_graph()
-                if png:
-                    report.set_graph_image(png)
-                    report.move_graph_image()
-                    report.build_graph()
+                report.set_graph_image(bar.build_bar_graph())
+                report.build_graph()
 
                 # LATENCY GRAPH
                 bar2 = lf_bar_graph(
@@ -1598,56 +1647,40 @@ class SpeedTest(Realm):
                     _xaxis_categories=coords,
                     _xaxis_name="Coordinates",
                     _yaxis_name="Latency (ms)",
+                    _graph_title=f"Rotation {rotation} - Average Latency",
                     _graph_image_name=f"rotation_{rotation}_latency",
                     _label=["Download Latency", "Upload Latency"],
-                    _show_bar_value=True,
                 )
-                png2 = bar2.build_bar_graph()
-                if png2:
-                    report.set_graph_image(png2)
-                    report.move_graph_image()
-                    report.build_graph()
+                report.set_graph_image(bar2.build_bar_graph())
+                report.build_graph()
 
             for iter_idx in iteration_range:
 
                 block = per_iter[iter_idx]
-
-                if not self.robot_test:
-                    report.set_table_title(f"Iteration {iter_idx} - Per-Client Speed")
-                    report.build_table_title()
 
                 g = lf_bar_graph(
                     _data_set=[block["download"], block["upload"]],
                     _xaxis_categories=block["hostnames"],
                     _xaxis_name="Device",
                     _yaxis_name="Speed (Mbps)",
+                    _graph_title=f"Iteration {iter_idx} - Per-Client Speed",
                     _graph_image_name=f"iter_{iter_idx}_speed",
                     _label=["Download", "Upload"],
-                    _show_bar_value=True
                 )
-                png = g.build_bar_graph()
-                if png:
-                    report.set_graph_image(png)
-                    report.move_graph_image()
-                    report.build_graph()
-
-                report.set_table_title(f"Iteration {iter_idx} - Per-Client Latency")
-                report.build_table_title()
+                report.set_graph_image(g.build_bar_graph())
+                report.build_graph()
 
                 g2 = lf_bar_graph(
                     _data_set=[block["download_lat"], block["upload_lat"]],
                     _xaxis_categories=block["hostnames"],
                     _xaxis_name="Device",
                     _yaxis_name="Latency (ms)",
+                    _graph_title=f"Iteration {iter_idx} - Per-Client Latency",
                     _graph_image_name=f"iter_{iter_idx}_latency",
                     _label=["Download Latency", "Upload Latency"],
-                    _show_bar_value=True
                 )
-                png2 = g2.build_bar_graph()
-                if png2:
-                    report.set_graph_image(png2)
-                    report.move_graph_image()
-                    report.build_graph()
+                report.set_graph_image(g2.build_bar_graph())
+                report.build_graph()
 
                 # Table
                 table_df = pd.DataFrame({
@@ -1656,7 +1689,7 @@ class SpeedTest(Realm):
                     "Upload (Mbps)": block["upload"],
                     "Download Lat (ms)": block["download_lat"],
                     "Upload Lat (ms)": block["upload_lat"],
-                })
+                }).fillna('N/A')
 
                 report.set_table_title(f"Iteration {iter_idx} - Device Data")
                 report.build_table_title()
@@ -1664,7 +1697,6 @@ class SpeedTest(Realm):
                 report.build_table()
 
         else:
-            missing_notes_all = []
             print('ROSTER:', roster)
             for iter_idx in iteration_range:
                 print('Iteration DATA:', self.iteration_dict)
@@ -1702,78 +1734,52 @@ class SpeedTest(Realm):
                     if ip in ip_to_idx:
                         j = ip_to_idx[ip]
                         hostnames.append(host or ip)
-                        dls.append(round(iter_block['download_speed'][j], 2))
-                        uls.append(round(iter_block['upload_speed'][j], 2))
-                        dlat.append(round(iter_block['download_lat'][j], 2))
-                        ulat.append(round(iter_block['upload_lat'][j], 2))
+                        dls.append(iter_block['download_speed'][j])
+                        uls.append(iter_block['upload_speed'][j])
+                        dlat.append(iter_block['download_lat'][j])
+                        ulat.append(iter_block['upload_lat'][j])
                     else:
                         host_label = host or ip or "(unknown)"
                         hostnames.append(host_label)
-                        dls.append(0.0)
-                        uls.append(0.0)
-                        dlat.append(0.0)
-                        ulat.append(0.0)
-                        missing_notes_all.append(
-                            f"Iteration {iter_idx}: no POST received for device {host_label} (IP {ip or 'N/A'}); row filled with NA/0."
-                        )
+                        dls.append(None)
+                        uls.append(None)
+                        dlat.append(None)
+                        ulat.append(None)
 
                 if not hostnames or not dls:
                     print(f"Warning: No data for iteration {iter_idx}, skipping graphs")
                     continue
 
                 # ---- Graphs ----
-                report.set_table_title('Per-Client Speed (Download & Upload)')
-                report.build_table_title()
-                if hostnames and dls and uls:
-                    graph = lf_bar_graph(
-                        _data_set=[dls, uls],
-                        _xaxis_name="Device Name",
-                        _yaxis_name="Speed (in Mbps)",
-                        _xaxis_categories=hostnames,
-                        _graph_image_name=f"Download_upload_speed_iter_{iter_idx}",
-                        _label=["Download", "Upload"],
-                        _color=None,
-                        _color_edge='red',
-                        _show_bar_value=True,
-                        _text_font=7,
-                        _text_rotation=None,
-                        _figsize=(12, 10),
-                        _xticks_rotation=30,
-                        _enable_csv=True
-                    )
-                    png = graph.build_bar_graph()
-                    if png:
-                        report.set_graph_image(png)
-                        report.move_graph_image()
-                        report.build_graph()
-                        report.set_csv_filename(png)
-                        report.move_csv_file()
+                graph = lf_bar_graph(
+                    _data_set=[dls, uls],
+                    _xaxis_name="Device Name",
+                    _yaxis_name="Speed (in Mbps)",
+                    _xaxis_categories=hostnames,
+                    _graph_title=f"Iteration {iter_idx} - Per-Client Speed (Download & Upload)",
+                    _graph_image_name=f"Download_upload_speed_iter_{iter_idx}",
+                    _label=["Download", "Upload"],
+                    _enable_csv=True
+                )
+                report.set_graph_image(graph.build_bar_graph())
+                report.set_csv_filename(graph.graph_image_name)
+                report.move_csv_file()
+                report.build_graph()
 
-                    report.set_table_title('Per-Client Latency (Download & Upload)')
-                    report.build_table_title()
-                    graph2 = lf_bar_graph(
-                        _data_set=[dlat, ulat],
-                        _xaxis_name="Device Name",
-                        _yaxis_name="Latency (in ms)",
-                        _xaxis_categories=hostnames,
-                        _graph_image_name=f"Download_upload_Latency_iter_{iter_idx}",
-                        _label=["Download", "Upload"],
-                        _color=None,
-                        _color_edge='red',
-                        _show_bar_value=True,
-                        _text_font=7,
-                        _text_rotation=None,
-                        _figsize=(12, 10),
-                        _xticks_rotation=30,
-                        _enable_csv=True
-                    )
-                    png2 = graph2.build_bar_graph()
-                    if png2:
-                        report.set_graph_image(png2)
-                        report.move_graph_image()
-                        report.build_graph()
-                        report.set_csv_filename(png2)
-                        report.move_csv_file()
+                graph2 = lf_bar_graph(
+                    _data_set=[dlat, ulat],
+                    _xaxis_name="Device Name",
+                    _yaxis_name="Latency (in ms)",
+                    _xaxis_categories=hostnames,
+                    _graph_title=f"Iteration {iter_idx} - Per-Client Latency (Download & Upload)",
+                    _graph_image_name=f"Download_upload_Latency_iter_{iter_idx}",
+                    _label=["Download", "Upload"],
+                    _enable_csv=True
+                )
+                report.set_graph_image(graph2.build_bar_graph())
+                report.set_csv_filename(graph2.graph_image_name)
+                report.move_csv_file()
+                report.build_graph()
 
                 test_input_info = {
                     # "IP": [dev["ip"] for dev in roster],  # Uncomment for IP column
@@ -1793,12 +1799,14 @@ class SpeedTest(Realm):
                 for k, v in test_input_info.items():
                     print(f" {k}  : {v} ")
 
-                report.set_table_dataframe(pd.DataFrame(test_input_info))
+                report.set_table_dataframe(pd.DataFrame(test_input_info).fillna('N/A'))
                 report.build_table()
 
         if missing_notes:
             report.set_obj_html("Notes", "<br>".join(missing_notes))
             report.build_objective()
+
+        report.build_info_card(title="Test Configuration", items=config_items)
 
         # DONE
         report.build_footer()
@@ -1971,6 +1979,11 @@ def main():
         default=None,
         help="The set of angles to rotate at a particular point")
 
+    optional.add_argument(
+        '--get_live_view',
+        help='add the live view heatmap images the Web UI captures to the report (used with --do_webgui)',
+        action='store_true')
+
     parser.add_argument('--help_summary', default=None, action="store_true", help='Show summary of what this script does')
 
     args = parser.parse_args()
@@ -1993,7 +2006,9 @@ def main():
         robot_ip=args.robot_ip,
         coordinate=args.coordinate,
         rotation=args.rotation,
-        upstream_port=args.upstream_port)
+        upstream_port=args.upstream_port,
+        do_webgui=args.do_webgui,
+        get_live_view=args.get_live_view)
 
     speedtest_obj.get_resource_data()
     speedtest_obj.create()
@@ -2009,41 +2024,16 @@ def main():
 
             speedtest_obj.start_generic()
             print(f"Test started at {speedtest_obj.start_time}")
-            time.sleep(50)  # Speedtest duration wait time.
+
+            # Let the clients finish their speed test and report before stopping them
+            speedtest_obj.wait_for_results()
             speedtest_obj.stop_generic()
-            time.sleep(20)
-
-            # Wait until we have received posts from all expected devices (or timeout)
-            def expected_post_ips(devices):
-                want = []
-                for info in devices.values():
-                    cmd = (info.get('cmd') or '')
-                    ip = (info.get('ip') or '')
-                    if ip and '--post_url' in cmd:
-                        want.append(ip)
-                # de-dup (stable)
-                seen, out = set(), []
-                for ip in want:
-                    if ip not in seen:
-                        seen.add(ip)
-                        out.append(ip)
-                return out
-
-            def has_post_for(ip):
-                k = ip.replace('.', '_')
-                # ookla.py posts using this exact key format
-                return (k in speedtest_obj.result_json) or (ip in speedtest_obj.result_json)
-
-            expected_ips = expected_post_ips(speedtest_obj.devices_data)
-            deadline = time.time() + 120
-            while time.time() < deadline:
-                got = [ip for ip in expected_ips if has_post_for(ip)]
-                if len(got) >= len(expected_ips):
-                    break
-                time.sleep(1)
 
             # Finally, write results for this iteration
             speedtest_obj.write_results_to_csv(iter, csv_file)
+
+            if speedtest_obj.is_stopped_by_user():
+                break
 
             time.sleep(5)   # TODO: Hardcoded wait time to allow all devices to be ready for next iteration.
             speedtest_obj.result_json = {}
