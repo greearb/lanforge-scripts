@@ -387,6 +387,7 @@ class Youtube(Realm):
         self.selected_profiles = selected_profiles
         self.config_obj = config_obj
         self.serial_list = []
+        self.android_serial_by_resource = {}
         self.user_list = []
         self.lanforge_port_list = set()
         self.lanforge_os_type = list()
@@ -1176,7 +1177,7 @@ class Youtube(Realm):
         """
         Populate hostnames, OS types, and per-OS device counts for real stations.
 
-        Android devices use serial numbers as hostnames (mapped sequentially),
+        Android devices use the active serial mapped by LANforge resource ID,
         while other OS types use their reported hostnames. Also builds a combined
         hostname-OS list for display and updates OS counters.
 
@@ -1187,18 +1188,15 @@ class Youtube(Realm):
         self.real_sta_os_types = []
         self.real_sta_hostname = []
 
-        serial_idx = 0  # separate counter just for Android devices
-
-        for _, sta_info in self.real_sta_data_dict.items():
+        for station, sta_info in self.real_sta_data_dict.items():
             os_type = sta_info.get('ostype', '')
             self.real_sta_os_types.append(os_type)
 
             if os_type.lower() == "android":
-                if serial_idx < len(self.serial_list):
-                    self.real_sta_hostname.append(self.serial_list[serial_idx])
-                    serial_idx += 1  # advance only for Androids
-                else:
-                    self.real_sta_hostname.append("NA")
+                resource_id = '.'.join(station.split('.')[:2])
+                self.real_sta_hostname.append(
+                    self.android_serial_by_resource.get(
+                        resource_id, sta_info.get('hostname', 'NA')))
             else:
                 self.real_sta_hostname.append(sta_info.get('hostname', 'NA'))
 
@@ -3897,18 +3895,24 @@ class Youtube(Realm):
             None
         """
         interop_data = self.json_get_with_retry('/adb')
+        self.android_serial_by_resource = {}
         try:
             interop_mobile_data = interop_data.get('devices', {})
 
             if isinstance(interop_mobile_data, dict):
                 for user in self.user_list:
                     if user != '':
-                        if interop_mobile_data.get('user-name') == user:
+                        if (interop_mobile_data.get('user-name') == user
+                                and str(interop_mobile_data.get('phantom', False)).lower() != 'true'):
 
                             serial = interop_mobile_data.get('name', '')
                             resource = serial.split('.')[1]
                             serial_no = serial.split('.')[2]
-                            self.serial_list.append(serial_no)
+                            if serial_no not in self.serial_list:
+                                self.serial_list.append(serial_no)
+                            resource_id = interop_mobile_data.get('resource-id', '')
+                            if resource_id:
+                                self.android_serial_by_resource[str(resource_id)] = serial_no
                             lanforge_port = f"1.{resource}.eth0"
                             self.lanforge_port_list.add(lanforge_port)
 
@@ -3917,10 +3921,15 @@ class Youtube(Realm):
                     if user != '':
                         for mobile_device in interop_mobile_data:
                             for serial, device_data in mobile_device.items():
-                                if device_data.get('user-name') == user:
+                                if (device_data.get('user-name') == user
+                                        and str(device_data.get('phantom', False)).lower() != 'true'):
                                     resource = serial.split('.')[1]
                                     serial_no = serial.split('.')[2]
-                                    self.serial_list.append(serial_no)
+                                    if serial_no not in self.serial_list:
+                                        self.serial_list.append(serial_no)
+                                    resource_id = device_data.get('resource-id', '')
+                                    if resource_id:
+                                        self.android_serial_by_resource[str(resource_id)] = serial_no
                                     lanforge_port = f"1.{resource}.eth0"
                                     self.lanforge_port_list.add(lanforge_port)
                                     break
