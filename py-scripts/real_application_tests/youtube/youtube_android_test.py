@@ -27,6 +27,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+AUTO_SCREEN_RESOLUTION_HEIGHTS = (144, 240, 360, 480, 720, 1080, 1440, 2160)
+
 
 class Adb:
     def __init__(self, host="127.0.0.1", port=5037, upstream_port=None):
@@ -38,6 +40,8 @@ class Adb:
         self.adb_serials = {}
         self.u2_sessions = {}
         self.stats = {}
+        self.optimal_resolutions = {}
+        self.auto_screen_resolutions = {}
         self.upstream_port = upstream_port
         self.test_serials = []
         self.stop_signal = False
@@ -461,6 +465,26 @@ class Adb:
                         value = re.sub(r"\[Copy debug info\]", "", value).strip()
                         stats[key] = value
 
+        optimal_resolution = self.optimal_resolutions.get(device_serial)
+        screen_resolution = self.auto_screen_resolutions.get(device_serial)
+        if not optimal_resolution and screen_resolution and "CurrentRes" in stats:
+            dimensions = re.search(
+                r"(\d+)\s*x\s*(\d+)", stats["CurrentRes"], re.IGNORECASE
+            )
+            if dimensions:
+                current_height = min(int(dimensions.group(1)), int(dimensions.group(2)))
+                screen_height = int(screen_resolution[:-1])
+                if current_height >= screen_height:
+                    optimal_resolution = screen_resolution
+                    self.optimal_resolutions[device_serial] = optimal_resolution
+                    logger.info(
+                        "[%s] Observed %sp playback confirms Auto optimal %s",
+                        device_serial,
+                        current_height,
+                        optimal_resolution,
+                    )
+        if optimal_resolution:
+            stats["OptimalRes"] = optimal_resolution
         stats["Timestamp"] = datetime.now().strftime("%H:%M:%S")
         self.stats[device_serial] = stats
         self.send_stats_to_server(device_serial, stats)
@@ -540,6 +564,8 @@ class Adb:
         safe_serial = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(serial))
         diagnostic_xml = XML_OUTPUT_DIR / f"stats_for_nerds_{safe_serial}.xml"
         diagnostic_xml.unlink(missing_ok=True)
+        self.optimal_resolutions.pop(serial, None)
+        self.auto_screen_resolutions.pop(serial, None)
 
         try:
             logger.info(
@@ -573,9 +599,27 @@ class Adb:
             self.wait_for_video_ui(serial)
             if self.check_stop_signal():
                 return
-            if resolution:
+            if resolution and resolution.strip().lower() != "auto":
                 logger.info("[%s] Applying requested resolution %s", serial, resolution)
                 self.set_resolution(serial, resolution)
+                if self.check_stop_signal():
+                    return
+            else:
+                try:
+                    auto_selected = self.set_resolution(serial, "Auto")
+                except Exception:
+                    logger.exception(
+                        "[%s] Could not confirm Auto quality; leaving quality unchanged",
+                        serial,
+                    )
+                    auto_selected = False
+                if auto_selected:
+                    self.optimal_resolutions[serial] = self.get_auto_optimal_resolution(serial)
+                else:
+                    logger.warning(
+                        "[%s] Auto quality was not confirmed; continuing without an Auto resolution target",
+                        serial,
+                    )
                 if self.check_stop_signal():
                     return
 
@@ -671,6 +715,13 @@ class Adb:
             rows.append({
                 "x1": vx1, "y1": vy1, "x2": vx2, "y2": vy2,
                 "adapter_index": int(child.attrib.get("index", -1)),
+                "label": " ".join(
+                    value
+                    for node in child.iter("node")
+                    for value in (node.attrib.get("text", ""),
+                                  node.attrib.get("content-desc", ""))
+                    if value
+                ),
             })
         rows.sort(key=lambda row: (row["y1"], row["x1"]))
         logger.debug("[%s] Visible clickable row bounds: %s", serial, rows)
@@ -764,13 +815,161 @@ class Adb:
         logger.debug("[%s] OCR resolution coordinates: %s", serial, found)
         return found if with_positions else resolutions
 
+    def open_quality_menu(self, serial):
+        """Open the YouTube Quality menu for fixed or automatic selection."""
+        d = self.u2_sessions[serial]
+        for _ in range(2):
+            overflow = d(
+                resourceId="com.google.android.youtube:id/player_overflow_button"
+            )
+            if overflow.exists:
+                break
+            d.click(0.5, 0.5)
+            time.sleep(1)
+        if not overflow.exists:
+            logger.warning("[%s] Player menu button not found", serial)
+            return False
+
+        overflow.click()
+        time.sleep(1)
+        quality = d(textMatches="(?i).*quality.*")
+        if not quality.exists:
+            quality = d(descriptionMatches="(?i).*quality.*")
+        if not quality.wait(timeout=5):
+            logger.warning("[%s] Quality option not found", serial)
+            self.close_quality_sheets(serial)
+            return False
+
+        quality.click()
+        time.sleep(1.5)
+        return True
+
+    def close_quality_sheets(self, serial):
+        """Close any open YouTube quality sheets without changing playback."""
+        try:
+            d = self.u2_sessions[serial]
+            for _ in range(2):
+                sheet = d(resourceId="com.google.android.youtube:id/design_bottom_sheet")
+                if not sheet.exists:
+                    break
+                d.press("back")
+                time.sleep(0.5)
+        except Exception:
+            logger.exception("[%s] Failed to close the YouTube quality menu", serial)
+
+    def open_advanced_quality_menu(self, serial, allow_row_fallback=False):
+        """Open Advanced, allowing a positional fallback for fixed quality."""
+        if not self.open_quality_menu(serial):
+            return False
+
+        rows = self.get_rows(serial, visible_only=True)
+        advanced_row = next(
+            (row for row in rows
+             if re.search(r"\badvanced\b", row.get("label", ""), re.IGNORECASE)),
+            None,
+        )
+        if advanced_row is None and allow_row_fallback and rows:
+            advanced_row = rows[-1]
+        if advanced_row is None or not self.click_row(serial, advanced_row):
+            logger.warning("[%s] Advanced quality menu unavailable", serial)
+            self.close_quality_sheets(serial)
+            return False
+
+        time.sleep(2)
+        return True
+
+    def get_auto_optimal_resolution(self, serial):
+        """Return Auto's screen-capped maximum video resolution for scoring."""
+        try:
+            output = self.execute_cmd(serial, "wm size")
+        except Exception:
+            logger.exception("[%s] Failed to query physical screen size", serial)
+            return None
+
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        match = re.search(
+            r"Physical size:\s*(\d+)\s*x\s*(\d+)",
+            str(output),
+            re.IGNORECASE,
+        )
+        if not match:
+            logger.warning(
+                "[%s] Physical screen size not found in wm output: %r",
+                serial,
+                output,
+            )
+            return None
+
+        short_edge = min(int(match.group(1)), int(match.group(2)))
+        supported = [
+            height for height in AUTO_SCREEN_RESOLUTION_HEIGHTS
+            if height <= short_edge
+        ]
+        if not supported:
+            logger.warning(
+                "[%s] Screen short edge %sp is below every scoring tier",
+                serial,
+                short_edge,
+            )
+            return None
+
+        screen_height = max(supported)
+        logger.info(
+            "[%s] Physical screen size is %sx%s; screen optimal is %sp",
+            serial,
+            match.group(1),
+            match.group(2),
+            screen_height,
+        )
+        self.auto_screen_resolutions[serial] = f"{screen_height}p"
+
+        try:
+            d = self.u2_sessions[serial]
+            if not self.open_advanced_quality_menu(serial):
+                return None
+
+            # Drag the visible list toward its beginning without retaining a
+            # stale UiObject selector across YouTube bottom-sheet transitions.
+            for _ in range(2):
+                rows = self.get_rows(serial, visible_only=True)
+                if not rows:
+                    break
+                x = (rows[0]["x1"] + rows[0]["x2"]) // 2
+                d.swipe(x, rows[0]["y1"] + 20, x, rows[-1]["y2"] - 20, 0.3)
+                time.sleep(0.3)
+            labels = self.detect_resolutions_with_ocr(serial)
+            heights = [
+                int(match.group(1))
+                for label in labels
+                if (match := re.fullmatch(r"(\d{3,4})p", label, re.IGNORECASE))
+            ]
+            if not heights:
+                logger.warning("[%s] No video resolutions detected in Advanced quality menu", serial)
+                return None
+
+            video_height = max(heights)
+            optimal = f"{min(screen_height, video_height)}p"
+            logger.info(
+                "[%s] Video maximum is %sp; Android Auto optimal is %s",
+                serial,
+                video_height,
+                optimal,
+            )
+            return optimal
+        except Exception:
+            logger.exception("[%s] Failed to determine Android Auto optimal resolution", serial)
+            return None
+        finally:
+            self.close_quality_sheets(serial)
+
     def set_resolution(self, serial, resolution):
         """
         Set the video playback resolution on YouTube.
 
-        Navigates through the YouTube player settings menu, opens the quality
-        options, selects the advanced menu, and chooses the desired resolution
-        using OCR-based detection and row mapping.
+        Navigates through the YouTube player settings and opens the quality
+        options. Selects Auto directly, or chooses a fixed resolution from the
+        advanced menu using OCR-based detection and row mapping.
 
         Args:
             serial (str): Device serial number.
@@ -780,54 +979,41 @@ class Adb:
             bool: True if resolution was successfully set, False otherwise.
         """
 
-        d = self.u2_sessions[serial]
+        auto_resolution = not resolution or resolution.strip().lower() == "auto"
+        resolution = resolution or "Auto"
 
         logger.info("[%s] Setting resolution to %s", serial, resolution)
 
-        # show player controls
-        for _ in range(2):
-            if d(resourceId="com.google.android.youtube:id/player_overflow_button").exists:
-                break
-            d.click(0.5, 0.5)
-            time.sleep(1)
+        if auto_resolution:
+            if not self.open_quality_menu(serial):
+                return False
+            try:
+                d = self.u2_sessions[serial]
+                auto_pattern = r"(?i)^\s*auto\b.*"
+                auto = d(textMatches=auto_pattern)
+                if not auto.exists:
+                    auto = d(descriptionMatches=auto_pattern)
+                if auto.wait(timeout=3):
+                    auto.click()
+                else:
+                    rows = self.get_rows(serial, visible_only=True)
+                    auto_row = next(
+                        (row for row in rows if re.match(auto_pattern, row.get("label", ""))),
+                        None,
+                    )
+                    if auto_row is None or not self.click_row(serial, auto_row):
+                        logger.warning("[%s] Auto quality option not found; leaving quality unchanged", serial)
+                        return False
+                logger.info("[%s] YouTube quality set to Auto", serial)
+                time.sleep(0.5)
+                return True
+            finally:
+                self.close_quality_sheets(serial)
 
-        overflow = d(resourceId="com.google.android.youtube:id/player_overflow_button")
-
-        if not overflow.exists:
-            logger.warning("[%s] Cannot set resolution: player menu button not found", serial)
+        if not self.open_advanced_quality_menu(serial, allow_row_fallback=True):
             return False
 
-        logger.debug("[%s] Opening settings menu", serial)
-        overflow.click()
-
-        time.sleep(1)
-
-        quality = d(textMatches="(?i).*quality.*")
-
-        if not quality.exists:
-            quality = d(descriptionMatches="(?i).*quality.*")
-
-        if not quality.wait(timeout=5):
-            logger.warning("[%s] Cannot set resolution: Quality option not found", serial)
-            return False
-
-        logger.debug("[%s] Opening Quality menu", serial)
-        quality.click()
-
-        time.sleep(1.5)
-
-        # click last row (Advanced)
-        rows = self.get_rows(serial, visible_only=True)
-
-        if not rows:
-            logger.warning("[%s] Cannot set resolution: Quality menu is empty", serial)
-            return False
-
-        logger.debug("[%s] Opening Advanced quality menu", serial)
-        self.click_row(serial, rows[-1])
-
-        time.sleep(2)
-
+        d = self.u2_sessions[serial]
         logger.debug("[%s] Detecting resolutions using OCR", serial)
 
         resolution = resolution.strip()
@@ -901,7 +1087,12 @@ if __name__ == "__main__":
         required=True,
         help="Upstream port for LANforge",
     )
-    parser.add_argument("--resolution", type=str, help="give the desired resolution")
+    parser.add_argument(
+        "--resolution",
+        type=str,
+        default="Auto",
+        help="Desired resolution; defaults to YouTube automatic quality",
+    )
 
     args = parser.parse_args()
 
