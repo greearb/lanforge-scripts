@@ -161,6 +161,17 @@ class Adb:
         d = self.u2_sessions[serial]
         sheet = d(resourceId="com.google.android.youtube:id/design_bottom_sheet")
 
+        def stats_panel_visible():
+            """Return whether the Stats for nerds overlay is currently visible."""
+            try:
+                root = ET.fromstring(d.dump_hierarchy(compressed=True))
+                text = " ".join(
+                    node.attrib.get("text", "") for node in root.iter("node")
+                )
+                return "Video format:" in text and "Dropped frames:" in text
+            except Exception:
+                return False
+
         def scroll_player_menu():
             """Scroll inside the YouTube sheet, including in landscape."""
             menu_list = sheet.child(scrollable=True)
@@ -178,17 +189,28 @@ class Adb:
             stats_row = d(descriptionMatches=label, clickable=True)
             stats_text = d(textMatches=label)
             for attempt in range(attempts):
+                if stats_panel_visible():
+                    return True
                 # After a swipe, give the newly visible row time to attach.
-                if stats_row.click_exists(timeout=0.4 if attempt else 0):
-                    return True
-                if stats_text.click_exists(timeout=0):
-                    return True
+                clicked = stats_row.click_exists(timeout=0.4 if attempt else 0)
+                if not clicked:
+                    clicked = stats_text.click_exists(timeout=0)
+                if clicked:
+                    for _ in range(6):
+                        if stats_panel_visible():
+                            return True
+                        time.sleep(0.5)
+                    return False
 
                 # Scroll only inside submenus.
                 if allow_scroll and attempt < attempts - 1:
                     scroll_player_menu()
 
             return False
+
+        if stats_panel_visible():
+            logger.info("[%s] Stats for nerds already enabled", serial)
+            return True
 
         def enable_loop_video():
             """Return whether a tap on Loop video was attempted."""
