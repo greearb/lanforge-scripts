@@ -371,7 +371,9 @@ class WifiMobility(cv_test):
             if self.stations:
                 stas = self.stations.split(",")
             for s in stas:
-                port_list.append(s)
+                s = s.strip()
+                if s:
+                    port_list.append(s)
         else:
             stas = self.station_map()  # See realm
             for eid in stas.keys():
@@ -419,6 +421,8 @@ class WifiMobility(cv_test):
             self.cfg_options.append("loop_check: " + str(self.loop_check))
         if self.clear_on_start != "":
             self.cfg_options.append("clear_on_start: " + str(self.clear_on_start))
+        if self.show_events != "":
+            self.cfg_options.append("show_events: " + str(self.show_events))
         if self.test_rig != "":
             self.cfg_options.append("test_rig: " + self.test_rig)
         if self.test_tag != "":
@@ -430,6 +434,8 @@ class WifiMobility(cv_test):
             self.cfg_options.append("dl_rate: " + str(self.dl_rate))
             self.cfg_options.append("ul_rate: " + str(self.ul_rate))
             self.cfg_options.append("upstream_port: " + str(self.upstream_port))
+
+        self.apply_cfg_options(self.cfg_options, self.enables, self.disables, self.raw_lines, self.raw_lines_file)
 
         # Build config & set values to pass into test parameters
         self.build_cfg(self.config_name, self.blob_test, self.cfg_options)
@@ -477,17 +483,19 @@ class WifiMobility(cv_test):
                 reset_thread.join(timeout=15)
                 if reset_thread.is_alive():
                     logger.warning("Port reset worker did not exit within 15s timeout")
-
-        self.rm_text_blob(self.config_name, self.blob_test)  # To delete old config with same name
+            try:
+                self.rm_text_blob(self.config_name, self.blob_test)  # To delete old config with same name
+            except Exception as e:
+                logger.warning("Failed to remove temporary config blob '%s%s': %s",
+                               self.blob_test, self.config_name, e)
 
 
 def main():
     help_summary = '''\
-         The lf_wifi_mobility_test script is used to Monitor the connection status of all the clients for user specified duration.
-         This report shows the connection status of all the clients in the test. This information is very useful
-         when running long duration tests with 1000s of WiFi clients connecting across various bands, channels and SSIDs.
-         The report shows over time counts of number of clients in scanning, connect and IP address acquired states.
-         The report also shows number of clients connected over time per SSID, per Channel, per band and per client type
+         The lf_wifi_mobility_test script automates LANforge's WiFi Mobility (Roam) Test using the forced roam method
+         to roam WiFi stations between two or more APs/BSSIDs over a configured duration. It can optionally run
+         background traffic and simultaneous station port resets (with a local CSV KPI summary), measure roaming
+         delay/downtime/packet loss, and pull generated LANforge reports.
 '''
 
     parser = argparse.ArgumentParser(
@@ -552,6 +560,8 @@ INCLUDE_IN_README: False
                           default="90:3c:b3:9d:69:2e,34:EF:B6:AF:49:07")
     required.add_argument("-pull_report", "--pull_report", default=True, action='store_true',
                           help="pull reports from lanforge reports directory to current working directory")
+    optional.add_argument("--no_pull_report", dest="pull_report", action='store_false',
+                          help="do not pull reports from LANforge (overrides default report pulling)")
     required.add_argument('--help_summary', default=None, action="store_true",
                           help='Show summary of what this script does')
     optional.add_argument("-i", "--instance_name", type=str, default="roam-inst-0",
@@ -696,7 +706,7 @@ INCLUDE_IN_README: False
     wifi_mobility_obj.run()
 
     if wifi_mobility_obj.get_exists(wifi_mobility_obj.instance_name):
-        wifi_mobility_obj.delete_instance(instance_name=wifi_mobility_obj.instance_name)
+        wifi_mobility_obj.delete_instance(instance=wifi_mobility_obj.instance_name)
 
 
 if __name__ == "__main__":
