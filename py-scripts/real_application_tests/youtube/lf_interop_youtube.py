@@ -3221,7 +3221,7 @@ class Youtube(Realm):
             })
 
         if table_rows and self.selected_groups and self.selected_profiles:
-            groups_devices_map = self.configobj.get_groups_devices(
+            groups_devices_map = self.config_obj.get_groups_devices(
                 data=self.selected_groups, groupdevmap=True)
             for group in self.selected_groups:
                 group_rows = [row for row in table_rows
@@ -5079,6 +5079,12 @@ NOTES:
                 logging.error("Specify either expected_passfail_value or device_csv_name")
                 exit(1)
 
+            group_inputs = (args.group_name, args.profile_name, args.file_name)
+            if any(value is not None for value in group_inputs) and not all(
+                    value is not None for value in group_inputs):
+                parser.error(
+                    "--group_name, --profile_name, and --file_name must be provided together")
+
             if args.group_name is not None:
                 args.group_name = args.group_name.strip()
                 selected_groups = args.group_name.split(',')
@@ -5100,9 +5106,6 @@ NOTES:
                 exit(0)
             elif args.ssid is not None and args.profile_name is not None:
                 logging.error("Either ssid or profile name should be given")
-                exit(0)
-            elif args.file_name is not None and (args.group_name is None or args.profile_name is None):
-                logging.error("Please enter the correct set of arguments")
                 exit(0)
             elif args.config and (
                     args.ssid is None or args.encryp is None
@@ -5153,15 +5156,24 @@ NOTES:
 
             resources = []
             youtube.Devices = Devices
-            if args.file_name:
-                new_filename = args.file_name.removesuffix(".csv")
-            else:
-                new_filename = args.file_name
-            config_obj = DeviceConfig.DeviceConfig(lanforge_ip=args.mgr, file_name=new_filename, wait_time=args.wait_time)
-            youtube.configobj = config_obj
-            if not args.expected_passfail_value and args.device_csv_name is None:
-                config_obj.device_csv_file(csv_name="device.csv")
-            if args.group_name is not None and args.file_name is not None and args.profile_name is not None:
+            group_configuration = (
+                args.group_name is not None
+                and args.file_name is not None
+                and args.profile_name is not None
+            )
+            config_obj = None
+            if args.config or group_configuration:
+                new_filename = args.file_name.removesuffix(".csv") if args.file_name else None
+                config_obj = DeviceConfig.DeviceConfig(
+                    lanforge_ip=args.mgr,
+                    file_name=new_filename,
+                    wait_time=args.wait_time,
+                )
+                youtube.config_obj = config_obj
+                if not args.expected_passfail_value and args.device_csv_name is None:
+                    config_obj.device_csv_file(csv_name="device.csv")
+
+            if group_configuration:
                 selected_groups = args.group_name.split(',')
                 selected_profiles = args.profile_name.split(',')
                 config_devices = {}
@@ -5218,12 +5230,10 @@ NOTES:
                     'server_ip': args.upstream_port,
                 }
                 if args.resources:
-                    all_devices = config_obj.get_all_devices()
-                    if args.group_name is None and args.file_name is None and args.profile_name is None:
+                    if args.config:
                         dev_list = args.resources.split(',')
-                        if args.config:
-                            asyncio.run(config_obj.connectivity(device_list=dev_list, wifi_config=config_dict))
-                else:
+                        asyncio.run(config_obj.connectivity(device_list=dev_list, wifi_config=config_dict))
+                elif args.config:
                     all_devices = config_obj.get_all_devices()
                     device_list = []
                     for device in all_devices:
@@ -5238,8 +5248,7 @@ NOTES:
 
                     args.resources = input("Enter the desired resources to run the test:")
                     dev1_list = args.resources.split(',')
-                    if args.config:
-                        asyncio.run(config_obj.connectivity(device_list=dev1_list, wifi_config=config_dict))
+                    asyncio.run(config_obj.connectivity(device_list=dev1_list, wifi_config=config_dict))
 
             if not do_webUI:
                 if args.resources:
