@@ -342,7 +342,7 @@ class Youtube(Realm):
         self.ui_report_dir = ui_report_dir
         self.devices = None if self.virtual else base_RealDevice(manager_ip=self.host, selected_bands=[])
         self.device_names = []
-        self.resolution = resolution
+        self.resolution = resolution or "Auto"
         self.do_bandsteering = do_bandsteering
         self.do_roaming = do_roaming
         self.per_client_graphs = per_client_graphs
@@ -407,7 +407,7 @@ class Youtube(Realm):
             "Instance Name", "TimeStamp", "Viewport", "DroppedFrames",
             "TotalFrames", "CurrentRes", "OptimalRes", "BufferHealth",
             "VideoCodec", "AudioCodec", "ConnectionSpeedKbps",
-            "NetworkActivityKB", "LiveLatency(sec)", "bandwidth (kbps)"
+            "NetworkActivityKB", "LiveLatency(sec)", "Bandwidth (Mbps)"
         ]
         if do_robo and not self.is_continuous_run:
             self.csv_headers.append("Angle")
@@ -994,6 +994,8 @@ class Youtube(Realm):
         - Protocol
         - Bandwidth
         """
+        is_android = os_type.lower() == "android"
+
         # 1. CONFIGURABLE SPEED TABLE
         speed_db = {
             "2160p": 20,
@@ -1001,14 +1003,16 @@ class Youtube(Realm):
             "1080p": 8,
             "720p": 5,
             "480p": 3,
-            "240p": 1
+            "360p": 2,
+            "240p": 1,
+            "144p": 0.5
         }
 
         # 2. AVERAGES
-        if os_type.lower() == "android":
-            if "bandwidth (kbps)" in df:
+        if is_android:
+            if "Bandwidth (Mbps)" in df:
                 speed_series = pd.to_numeric(
-                    df["bandwidth (kbps)"],
+                    df["Bandwidth (Mbps)"],
                     errors="coerce"
                 )
                 avg_speed = speed_series.mean()
@@ -1027,7 +1031,14 @@ class Youtube(Realm):
         if pd.isna(avg_speed):
             avg_speed = 0
         avg_buffer = df["BufferHealth"].mean() if "BufferHealth" in df else 0
-        resolution = self.resolution
+        resolution = str(self.resolution).strip().lower()
+        auto_resolution = self._auto_resolution_requested()
+        android_optimal_height = None
+        if is_android and auto_resolution and "OptimalRes" in df:
+            optimal_heights = df["OptimalRes"].map(self._resolution_height).dropna()
+            if not optimal_heights.empty:
+                android_optimal_height = int(optimal_heights.mode().iloc[0])
+                resolution = f"{android_optimal_height}p"
         recommended_speed = speed_db.get(resolution, 5)
 
         # 3. CONNECTION SPEED SCORE
@@ -1053,35 +1064,19 @@ class Youtube(Realm):
         else:
             drop_score = ((10 - drop_percent) / 10) * 5
         # 6. RESOLUTION STABILITY
-        if os_type.lower() == "android":
-
-            resolution_map = {
-                "2160p": "2160",
-                "1440p": "1440",
-                "1080p": "1080",
-                "720p": "720",
-                "480p": "480",
-                "240p": "240"
-            }
-
-            target_res = resolution_map.get(self.resolution, "720")
-
-            matches = 0
-
-            for val in df["CurrentRes"]:
-                if isinstance(val, str):
-                    match = re.search(r'(\d{3,4})x(\d{3,4})', val)
-                    if match:
-                        current_res = match.group(2)
-                        if current_res == target_res:
-                            matches += 1
+        if is_android:
+            target_height = (android_optimal_height if auto_resolution
+                             else self._resolution_height(resolution))
+            current_heights = df["CurrentRes"].map(self._resolution_height)
+            matches = current_heights.ge(target_height).sum() if target_height is not None else 0
 
             stability_percent = (matches / len(df)) * 100 if len(df) > 0 else 0
 
         else:
-            # existing logic for laptops
             if "CurrentRes" in df and "OptimalRes" in df:
-                matches = (df["CurrentRes"] == df["OptimalRes"]).sum()
+                current_heights = df["CurrentRes"].map(self._resolution_height)
+                optimal_heights = df["OptimalRes"].map(self._resolution_height)
+                matches = current_heights.ge(optimal_heights).sum()
                 stability_percent = (matches / len(df)) * 100
             else:
                 stability_percent = 0
@@ -1089,7 +1084,7 @@ class Youtube(Realm):
         resolution_score = (stability_percent / 100) * 5
 
         # 7. NETWORK ACTIVITY (Laptop Only)
-        if os_type.lower() != "android" and "NetworkActivityKB" in df:
+        if not is_android and "NetworkActivityKB" in df:
             net_series = df["NetworkActivityKB"]
             net_series = net_series[net_series > 0]
 
@@ -1129,7 +1124,7 @@ class Youtube(Realm):
             "protocol": 5
         }
 
-        if os_type.lower() == "android":
+        if is_android:
             multiplier = 100 / 90
             weights = {
                 "speed": 30 * multiplier,
@@ -1150,7 +1145,7 @@ class Youtube(Realm):
             protocol_score * weights["protocol"]
         )
 
-        if os_type.lower() != "android":
+        if not is_android:
             weighted_total += network_score * weights["network"]
 
         overall_score = weighted_total / 5
@@ -1160,7 +1155,7 @@ class Youtube(Realm):
             "avg_buffer": round(avg_buffer, 2),
             "drop_percent": round(drop_percent, 2),
             "stability_percent": round(stability_percent, 2),
-            "fluctuation": round(fluctuation if os_type.lower() != "android" else 0, 2),
+            "fluctuation": round(fluctuation if not is_android else 0, 2),
 
             "speed_score": round(speed_score, 2),
             "buffer_score": round(buffer_score, 2),
@@ -2221,15 +2216,20 @@ class Youtube(Realm):
             report.build_custom()
 
     @staticmethod
-    def _resolution_label(value):
-        """Return a comparable vertical resolution label such as ``1080p``."""
-        dimensions = re.search(r"(\d+)\s*x\s*(\d+)", str(value), re.IGNORECASE)
-        label = re.fullmatch(r"\s*(\d+)p\s*", str(value), re.IGNORECASE)
+    def _resolution_height(value):
+        """Return the video height represented by a Stats for Nerds value."""
+        text = str(value)
+        dimensions = re.search(r"(\d+)\s*x\s*(\d+)", text, re.IGNORECASE)
         if dimensions:
-            return f"{dimensions.group(2)}p"
+            return min(int(dimensions.group(1)), int(dimensions.group(2)))
+        label = re.fullmatch(r"\s*(\d+)p\s*", text, re.IGNORECASE)
         if label:
-            return f"{label.group(1)}p"
-        return "Unknown"
+            return int(label.group(1))
+        return None
+
+    def _auto_resolution_requested(self):
+        """Return whether this run uses YouTube automatic quality."""
+        return str(self.resolution).strip().lower() == "auto"
 
     @staticmethod
     def _elapsed_seconds(values):
@@ -2305,6 +2305,7 @@ class Youtube(Realm):
             for name, frame in file_groups[csv_file_path].items():
                 client_frames.setdefault(name, []).append(frame)
 
+        auto_resolution = self._auto_resolution_requested()
         metrics = {}
         for hostname, os_type in zip(self.real_sta_hostname, self.real_sta_os_types):
             frames = client_frames.get(str(hostname), [])
@@ -2314,7 +2315,7 @@ class Youtube(Realm):
                 continue
 
             data = pd.concat(frames, ignore_index=True)
-            for column in ("BufferHealth", "ConnectionSpeedKbps", "NetworkActivityKB", "bandwidth (kbps)"):
+            for column in ("BufferHealth", "ConnectionSpeedKbps", "NetworkActivityKB", "Bandwidth (Mbps)"):
                 if column in data:
                     data[column] = pd.to_numeric(data[column], errors="coerce")
             if "TotalFrames" not in data or self.sum_reset_counter(data["TotalFrames"]) <= 0:
@@ -2322,8 +2323,12 @@ class Youtube(Realm):
                 metrics[hostname] = None
                 continue
             required = ["BufferHealth", "DroppedFrames", "TotalFrames", "CurrentRes"]
-            required += (["bandwidth (kbps)"] if os_type.lower() == "android"
-                         else ["ConnectionSpeedKbps", "NetworkActivityKB", "OptimalRes"])
+            if os_type.lower() == "android":
+                required += ["Bandwidth (Mbps)"]
+                if auto_resolution:
+                    required += ["OptimalRes"]
+            else:
+                required += ["ConnectionSpeedKbps", "NetworkActivityKB", "OptimalRes"]
             missing = [column for column in required
                        if column not in data or data[column].isna().all()]
             score_input = data.copy()
@@ -2332,16 +2337,19 @@ class Youtube(Realm):
                     score_input[column] = float("nan")
             score_data = self.calculate_device_score(score_input, os_type=os_type)
             resolution_counts = {}
-            if "CurrentRes" in data and "TimeStamp" in data:
-                labels = data["CurrentRes"].map(self._resolution_label)
+            if auto_resolution and "CurrentRes" in data and "TimeStamp" in data:
+                resolution_heights = data["CurrentRes"].map(self._resolution_height)
                 elapsed = self._elapsed_seconds(data["TimeStamp"])
                 # Attribute each observed interval to its starting resolution.
-                # Do not invent a duration after the final sample.
                 durations = elapsed.shift(-1) - elapsed
-                valid = durations.gt(0) & elapsed.notna()
+                valid = (durations.gt(0) & elapsed.notna()
+                         & resolution_heights.between(144, 2160, inclusive="both"))
                 if valid.any():
-                    totals = durations[valid].groupby(labels[valid]).sum()
-                    resolution_counts = (totals / totals.sum() * 100).to_dict()
+                    totals = durations[valid].groupby(resolution_heights[valid]).sum()
+                    resolution_counts = {
+                        f"{int(height)}p": percent
+                        for height, percent in (totals / totals.sum() * 100).items()
+                    }
             network = data["NetworkActivityKB"].mean() if "NetworkActivityKB" in data else float("nan")
             metrics[hostname] = {
                 "data": data,
@@ -2427,7 +2435,7 @@ class Youtube(Realm):
             labels = {"ConnectionSpeedKbps": "connection speed", "NetworkActivityKB": "network activity",
                       "BufferHealth": "buffer health", "DroppedFrames": "dropped frames",
                       "TotalFrames": "total frames", "CurrentRes": "current resolution",
-                      "OptimalRes": "optimal resolution", "bandwidth (kbps)": "bandwidth"}
+                      "OptimalRes": "optimal resolution", "Bandwidth (Mbps)": "bandwidth"}
             observations.append("Score unavailable; missing: " + ", ".join(
                 labels.get(column, column) for column in item["missing"]))
         return observations
@@ -2542,13 +2550,25 @@ class Youtube(Realm):
         report.build_graph()
 
     def _build_resolution_distribution_graph(self, report, metrics):
+        if not self._auto_resolution_requested():
+            return
         names = [name for name in self.real_sta_hostname if metrics.get(name)]
         observed = {resolution for name in names for resolution in metrics[name]["resolutions"]}
-        resolutions = sorted(observed - {"Unknown"}, key=lambda value: int(value[:-1]))
-        if "Unknown" in observed:
-            resolutions.append("Unknown")
-        if not names or not any(metrics[name]["resolutions"] for name in names):
+        resolutions = sorted(
+            (resolution for resolution in observed
+             if re.fullmatch(r"\d+p", resolution) and 144 <= int(resolution[:-1]) <= 2160),
+            key=lambda value: int(value[:-1]),
+        )
+        if not names or not resolutions:
             return
+        report.set_obj_html(
+            _obj_title="Video Playback Resolution Distribution Across Devices",
+            _obj=("The graph below illustrates the distribution of video playback resolutions observed across "
+                  "each device during the test. The X-axis represents the percentage of playback time at different "
+                  "resolutions, while the Y-axis lists the individual device identifiers. Each stacked segment "
+                  "represents a specific resolution level (144p to 2160p), helping users understand how video "
+                  "quality varied across devices during the test."))
+        report.build_objective()
         graph = lf_bar_graph_horizontal(
             _data_set=[
                 [round(metrics[name]["resolutions"].get(resolution, 0.0), 2) for name in names]
@@ -3180,12 +3200,6 @@ class Youtube(Realm):
         self.report.build_objective()
         self._build_dropped_frames_percentage_graph(self.report, metrics)
 
-        self.report.set_obj_html(
-            _obj_title="Video Playback Resolution Distribution Across Devices",
-            _obj="Each stacked bar shows the percentage of observed playback time at each resolution. "
-                 "Intervals use the resolution at their starting sample; no duration is assumed after the last sample. "
-                 "Hover over a segment to inspect its resolution and percentage.")
-        self.report.build_objective()
         self._build_resolution_distribution_graph(self.report, metrics)
 
         table_rows = []
@@ -4872,7 +4886,9 @@ NOTES:
         optional.add_argument('--mac_dir', default=MACOS_REAL_APP_DIR,
                               help='YouTube application directory on macOS clients')
         parser.add_argument('--log_level', default=None, help='Set logging level: debug | info | warning | error | critical')
-        parser.add_argument('--res', default='Auto', help="to set resolution to  144p,240p,720p")
+        parser.add_argument(
+            '--res', default='Auto',
+            help="Video resolution such as 144p, 240p, 720p, 1080p, or Auto (default)")
         parser.add_argument("--lf_logger_config_json", help="--lf_logger_config_json <json file> , json configuration of logger")
 
         # Add webUI specific arguments
