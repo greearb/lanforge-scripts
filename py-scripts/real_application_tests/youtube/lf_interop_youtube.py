@@ -199,7 +199,6 @@ lf_interop_ping = importlib.import_module("py-scripts.lf_interop_ping")
 ClientAnalysis = importlib.import_module("py-scripts.lf_wifi_msgs").ClientAnalysis
 
 # Accessing specific classes
-InteropPing = lf_interop_ping.Ping
 RealDevice = lf_base_interop_profile.RealDevice
 
 from IOT.iot_helper import start_iot_thread, with_iot_params_in_table, add_iot_report_section  # noqa: E402
@@ -396,7 +395,6 @@ class Youtube(Realm):
         self.playback_stats_lock = Lock()
         self.playback_stats_start_time = None
         self.playback_stats_end_time = None
-        self.windowed_ping_stats = None
         self.connectivity_started = False
         self.connectivity_end_time = None
         self.background_ping = None
@@ -1520,7 +1518,6 @@ class Youtube(Realm):
                     with self.playback_stats_lock:
                         self.playback_stats_start_time = None
                         self.playback_stats_end_time = None
-                        self.windowed_ping_stats = None
                     return jsonify({"message": "Data cleared"}), 200
 
                 received_stats = False
@@ -2377,16 +2374,11 @@ class Youtube(Realm):
             network_text = f"{strength} measured RSSI ({signal:g} dBm)"
         else:
             network_text = "RSSI unavailable"
-        station = self.hostname_to_station_map.get(hostname)
-        row = self._windowed_ping_results().get(station, {})
-        sent = pd.to_numeric(row.get("sent"), errors="coerce")
-        received = pd.to_numeric(row.get("recv"), errors="coerce")
-        loss = None
-        if pd.notna(sent) and pd.notna(received) and sent > 0 and 0 <= received <= sent:
-            loss = 100 * (sent - received) / sent
+        loss = self._background_ping_loss(hostname)
+        if loss is not None:
             network_text += f"; {'low' if loss <= 2 else 'elevated'} ping packet loss ({loss:.2f}%)"
         else:
-            network_text += "; connectivity unverified (no valid playback-window ping measurements)"
+            network_text += "; connectivity unverified (no valid background-ping measurements)"
         observations = [network_text]
 
         data = item["data"]
@@ -2491,15 +2483,9 @@ class Youtube(Realm):
         if missing_buffer_samples:
             buffer_text += " Some buffer samples were unavailable."
 
-        ping_stats = self._windowed_ping_results()
-        losses = []
-        for name in names:
-            station = self.hostname_to_station_map.get(name)
-            row = ping_stats.get(station, {})
-            sent = pd.to_numeric(row.get("sent"), errors="coerce")
-            received = pd.to_numeric(row.get("recv"), errors="coerce")
-            if pd.notna(sent) and pd.notna(received) and sent > 0 and 0 <= received <= sent:
-                losses.append(100 * (sent - received) / sent)
+        ping_stats = self._background_ping_results()
+        losses = [loss for name in names
+                  if (loss := self._background_ping_loss(name, ping_stats)) is not None]
         if losses:
             low_loss = sum(loss <= 2 for loss in losses)
             connectivity = (f"Packet loss was 2% or less on {low_loss} of {len(losses)} measured clients "
@@ -2644,7 +2630,7 @@ class Youtube(Realm):
         logger.info("Starting requested YouTube connectivity monitoring")
         if args.enable_bg_ping:
             try:
-                self.background_ping = InteropPing(
+                self.background_ping = lf_interop_ping.Ping(
                     host=args.mgr, port=args.mgr_port,
                     target=args.bg_ping_target or args.upstream_port,
                     interval=args.bg_ping_interval,
@@ -2824,159 +2810,29 @@ class Youtube(Realm):
             logger.warning("Wifi connectivity analysis could not be added to the report: %s", e)
 
     def _add_connectivity_report(self, report):
-        """Include connectivity results limited to the observed playback-stat window."""
+        """Add YouTube Wi-Fi analysis and the shared background-ping report."""
         window = self._playback_stats_window()
-        if window is None:
-            return
-
-        self.add_wifi_analysis_to_report(report, window)
+        if window is not None:
+            self.add_wifi_analysis_to_report(report, window)
         ping = getattr(self, "background_ping", None)
-        if not ping or not ping.bg_stats:
-            return
-        self._add_background_ping_timeline_to_report(report, window)
-        self._add_background_ping_stats_to_report(report, window)
+        if ping:
+            ping.add_background_ping_to_report(report)
 
-    @staticmethod
-    def _ping_window_offsets(ping, window):
-        """Return collector-relative start/end offsets for the playback window."""
-        if ping.bg_start_time is None or ping.bg_stop_time is None:
-            return None
-        start_time = max(window[0], ping.bg_start_time)
-        end_time = min(window[1], ping.bg_stop_time)
-        if end_time < start_time:
-            return None
-        return (start_time - ping.bg_start_time,
-                end_time - ping.bg_start_time,
-                end_time - start_time)
-
-    def _windowed_ping_results(self):
-        """Return cached per-client ping results for the playback-stat window."""
-        if self.windowed_ping_stats is not None:
-            return self.windowed_ping_stats
-
-        self.windowed_ping_stats = {}
+    def _background_ping_results(self):
+        """Return the finalized results collected by the shared ping helper."""
         ping = getattr(self, "background_ping", None)
-        window = self._playback_stats_window()
-        offsets = self._ping_window_offsets(ping, window) if ping and window else None
-        if offsets is None:
-            return self.windowed_ping_stats
+        return (getattr(ping, "bg_stats", None) or {}) if ping else {}
 
-        window_start, window_end, _ = offsets
-        interval = float(ping.interval)
-        for device in ping.real_sta_list:
-            metadata = ping.bg_stats.get(device, {})
-            samples = {
-                sequence: value
-                for sequence, value in (ping.bg_packet_results.get(device) or {}).items()
-                if sequence * interval > window_start
-                and (sequence - 1) * interval < window_end
-            }
-            received_samples = [value for value in samples.values() if value > 0]
-            sent = len(samples)
-            received = len(received_samples)
-            self.windowed_ping_stats[device] = {
-                **metadata,
-                "samples": samples,
-                "sent": sent,
-                "recv": received,
-                "loss_percent": round(100 * (sent - received) / sent, 2) if sent else None,
-                "avg_rtt": round(sum(received_samples) / received, 3) if received else None,
-            }
-        return self.windowed_ping_stats
-
-    def _add_background_ping_stats_to_report(self, report, window):
-        """Build ping statistics only from samples inside the playback window."""
-        ping = self.background_ping
-        offsets = self._ping_window_offsets(ping, window)
-        if offsets is None:
-            return
-        _, _, duration = offsets
-        rows = []
-        for device in ping.real_sta_list:
-            result = self._windowed_ping_results().get(device, {})
-            rows.append({
-                "Wireless Client": result.get("name", device),
-                "MAC": result.get("mac", ""),
-                "RSSI (dBm)": result.get("rssi", ""),
-                "Channel": result.get("channel", ""),
-                "Packets Sent": result.get("sent", 0),
-                "Packets Received": result.get("recv", 0),
-                "Packet Loss %": result.get("loss_percent") if result.get("sent") else "NA",
-                "AVG RTT (ms)": result.get("avg_rtt") if result.get("recv") else "NA",
-            })
-        report.set_table_title(
-            "Ping statistics during observed YouTube playback "
-            "(target {}, duration {}, {}s interval)".format(
-                ping.target, str(timedelta(seconds=int(duration))), ping.interval))
-        report.build_table_title()
-        report.set_table_dataframe(pd.DataFrame(rows))
-        report.build_table()
-
-    def _add_background_ping_timeline_to_report(self, report, window):
-        """Add the ping timeline cropped to the playback-stat window."""
-        ping = self.background_ping
-        if not ping or not ping.bg_stats or ping.bg_start_time is None or ping.bg_stop_time is None:
-            return
-        try:
-            offsets = self._ping_window_offsets(ping, window)
-            if offsets is None:
-                return
-            window_start, window_end, test_seconds = offsets
-            interval = float(ping.interval)
-            clients, stations, segments = [], [], []
-            for device in ping.real_sta_list:
-                result = self._windowed_ping_results().get(device, {})
-                sequences = result.get("samples", {})
-                spans = []
-                for sequence in sorted(sequences):
-                    start = max(window_start, (sequence - 1) * interval)
-                    end = min(window_end, sequence * interval)
-                    if end <= start:
-                        continue
-                    spans.append([
-                        "drop" if sequences[sequence] == 0 else "up",
-                        start - window_start,
-                        end - window_start,
-                    ])
-                merged = []
-                for span in spans:
-                    if (merged and merged[-1][0] == span[0]
-                            and span[1] <= merged[-1][2]):
-                        merged[-1][2] = span[2]
-                    else:
-                        merged.append(span)
-                segments.extend({
-                    "clientIndex": len(clients), "start": round(start, 3),
-                    "end": round(end, 3), "status": status,
-                } for status, start, end in merged)
-                clients.append(result.get("name", device))
-                stations.append(device)
-            payload = {
-                "clients": clients, "stations": stations, "segments": segments,
-                "duration": round(test_seconds, 3),
-                "emptyMessage": "No time-series ping samples were collected",
-            }
-            report.set_obj_html(
-                _obj_title="Client Connectivity Results Throughout the Test Duration",
-                _obj="The graph illustrates connectivity between the first and latest YouTube playback "
-                     "statistics received by the test. Green segments represent "
-                     "successful responses, while red segments indicate packet loss or connectivity drops "
-                     "observed during the test.")
-            report.build_objective()
-            report.set_custom_html("""
-                <div class='chart-card'>
-                  <h3>Wireless Client Connectivity Status vs Time</h3>
-                  <div id='background-ping-connectivity-timeline' class='chart'></div>
-                  <script>
-                    window.__lfModernReport.renderConnectivityTimeline(
-                        'background-ping-connectivity-timeline', {payload});
-                  </script>
-                </div>
-                """.format(payload=json.dumps(payload)))
-            report.build_custom()
-            report.set_custom_html("")
-        except Exception as error:
-            logger.warning("Background ping timeline could not be added to the report: %s", error)
+    def _background_ping_loss(self, hostname, results=None):
+        """Return valid packet loss for a client, or ``None`` when unavailable."""
+        results = self._background_ping_results() if results is None else results
+        station = self.hostname_to_station_map.get(hostname)
+        row = results.get(station, {})
+        sent = pd.to_numeric(row.get("sent"), errors="coerce")
+        received = pd.to_numeric(row.get("recv"), errors="coerce")
+        if pd.notna(sent) and pd.notna(received) and sent > 0 and 0 <= received <= sent:
+            return 100 * (sent - received) / sent
+        return None
 
     def _build_configuration_card(self, report, configuration):
         items = []
