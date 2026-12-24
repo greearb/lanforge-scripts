@@ -2229,6 +2229,15 @@ class Youtube(Realm):
         return str(self.resolution).strip().lower() == "auto"
 
     @staticmethod
+    def _rssi_value(value):
+        """Return a valid negative RSSI value, or ``None`` when unavailable."""
+        signal = pd.to_numeric(
+            re.sub(r"\s*dBm\s*$", "", str(value), flags=re.IGNORECASE),
+            errors="coerce",
+        )
+        return float(signal) if pd.notna(signal) and -127 <= signal < 0 else None
+
+    @staticmethod
     def _elapsed_seconds(values):
         """Preserve sampling gaps and unwrap midnight in time-only CSV timestamps."""
         times = pd.to_datetime(values, format="%H:%M:%S", errors="coerce")
@@ -2367,8 +2376,8 @@ class Youtube(Realm):
         Frame drops: zero, <=0.1 negligible, <1 low, <10 elevated,
         <50 very high, otherwise extremely high. Ping loss <=2% is low.
         """
-        signal = pd.to_numeric(re.sub(r"\s*dBm\s*$", "", str(rssi), flags=re.IGNORECASE), errors="coerce")
-        valid_signal = pd.notna(signal) and -127 <= signal < 0
+        signal = self._rssi_value(rssi)
+        valid_signal = signal is not None
         if valid_signal:
             strength = "Strong" if signal >= -67 else "Moderate" if signal >= -75 else "Weak"
             network_text = f"{strength} measured RSSI ({signal:g} dBm)"
@@ -2432,8 +2441,8 @@ class Youtube(Realm):
                 labels.get(column, column) for column in item["missing"]))
         return observations
 
-    def _test_summary_findings(self, metrics, overall_rating):
-        """Describe this run in the reference's five-point order, without changing scores.
+    def _test_summary_findings(self, metrics):
+        """Summarize client ratings, buffer health, packet loss, and signal strength.
 
         Summary-only thresholds: low buffer <10 s (the scorer's full-credit
         boundary), minimal frame drops <1%, low ping loss <=2%, strong RSSI
@@ -2471,8 +2480,19 @@ class Youtube(Realm):
                 buffers.append(values.dropna())
         low_buffer_clients = sum(bool((values < 10).any()) for values in buffers)
         if averages:
-            buffer_text = (f"Per-client average buffer health ranged from {min(averages):.2f} to "
-                           f"{max(averages):.2f} seconds. ")
+            # Compare the same two-decimal values displayed in the report so
+            # visually identical averages are summarized as identical.
+            displayed_averages = [round(value, 2) for value in averages]
+            repeated_average, repeated_count = Counter(displayed_averages).most_common(1)[0]
+            if len(displayed_averages) == 1:
+                buffer_text = ("Single client with an average buffer health of "
+                               f"{displayed_averages[0]:.2f} seconds. ")
+            elif repeated_count > 1:
+                buffer_text = (f"{repeated_count} out of {len(displayed_averages)} clients have the same "
+                               f"average buffer health of {repeated_average:.2f} seconds. ")
+            else:
+                buffer_text = (f"Per-client average buffer health ranged from {min(displayed_averages):.2f} to "
+                               f"{max(displayed_averages):.2f} seconds. ")
             if low_buffer_clients:
                 buffer_text += (f"Buffer fell below 10 seconds on {low_buffer_clients} of "
                                 f"{len(buffers)} clients.")
@@ -2497,28 +2517,28 @@ class Youtube(Realm):
         else:
             connectivity = "Wireless connectivity could not be assessed because no valid transmitted-packet measurements were available."
 
-        signals = []
-        for index, _ in enumerate(names):
-            raw = self.rssi_list[index] if index < len(self.rssi_list) else None
-            value = pd.to_numeric(re.sub(r"\s*dBm\s*$", "", str(raw), flags=re.IGNORECASE), errors="coerce")
-            if pd.notna(value) and -127 <= value < 0:
-                signals.append(value)
+        signals = [value for index, _ in enumerate(names)
+                   if (value := self._rssi_value(
+                       self.rssi_list[index] if index < len(self.rssi_list) else None)) is not None]
         if signals:
             strong = sum(value >= -67 for value in signals)
-            signal = (f"Measured signal strength ranged from {min(signals):g} to {max(signals):g} dBm; "
-                      f"{strong} of {len(signals)} clients with RSSI measurements met the strong-signal "
-                      "summary threshold (at least -67 dBm).")
+            repeated_signal, repeated_count = Counter(signals).most_common(1)[0]
+            if len(signals) == 1:
+                signal = f"Measured signal strength of the single client is {signals[0]:g} dBm."
+            elif repeated_count > 1:
+                signal = (f"{repeated_count} out of {len(signals)} clients have a measured signal strength "
+                          f"of {repeated_signal:g} dBm.")
+            else:
+                signal = (f"Measured signal strength ranged from {min(signals):g} to "
+                          f"{max(signals):g} dBm.")
+            signal += (f" {strong} of {len(signals)} clients with RSSI measurements met the strong-signal "
+                       "summary threshold (at least -67 dBm).")
             if len(signals) < len(names):
                 signal += f" RSSI was unavailable or invalid for {len(names) - len(signals)} configured clients."
         else:
             signal = "Signal strength could not be assessed because no valid RSSI measurements were available."
 
-        if overall_rating in ("Excellent", "Good", "Average", "Poor"):
-            overall = (f"Overall, the AP demonstrated {overall_rating.lower()} "
-                       "YouTube streaming performance.")
-        else:
-            overall = "Overall, insufficient scoring data was available to rate the AP's YouTube streaming performance."
-        return [ratings, buffer_text, connectivity, signal, overall]
+        return [ratings, buffer_text, connectivity, signal]
 
     def _build_dropped_frames_percentage_graph(self, report, metrics):
         names = [name for name in self.real_sta_hostname if metrics.get(name)]
@@ -3022,7 +3042,7 @@ class Youtube(Realm):
             {"label": "Average YouTube Streaming Score (Scored Devices)", "value": average_text},
             {"label": "Overall Rating", "value": rating_html},
         ])
-        findings = self._test_summary_findings(metrics, overall_rating)
+        findings = self._test_summary_findings(metrics)
         self.report.set_obj_html(_obj_title="Key Findings", _obj="<ul>" + "".join(
             f"<li>{escape(finding)}</li>" for finding in findings) + "</ul>")
         self.report.build_objective()
