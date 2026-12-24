@@ -47,6 +47,18 @@
                 --upstream_port eth2 \
                 --cleanup
 
+        EXAMPLE-4:
+            Run a speed test with a background ping and Wi-Fi connectivity analysis on the clients
+            ./lf_interop_speedtest.py \
+                --mgr 192.168.204.74 \
+                --device_list 1.10,1.12 \
+                --instance_name SAMPLE_TEST \
+                --iteration 1 \
+                --upstream_port eth2 \
+                --enable_bg_ping \
+                --wifi_analysis \
+                --cleanup
+
 '''
 import json
 import sys
@@ -72,6 +84,7 @@ if 'py-json' not in sys.path:
 
 from report_v2.lf_graph_v2 import lf_bar_graph
 from report_v2.lf_report_v2 import lf_report
+from lf_wifi_msgs import ClientAnalysis
 try:
     pass
     from lf_base_robo import RobotClass  # REAL
@@ -89,6 +102,7 @@ if sys.version_info[0] != 3:
 
 realm = importlib.import_module("py-json.realm")
 Realm = realm.Realm
+lf_interop_ping = importlib.import_module("py-scripts.lf_interop_ping")
 
 
 class SpeedTest(Realm):
@@ -159,6 +173,9 @@ class SpeedTest(Realm):
         self.total_robot_tests = 0
         self.total_floors = 1
         self.result_wait_timeout = 180
+        self.background_ping = None
+        self.wifi_analysis_stats = {}
+        self.wifi_analysis_log = None
         if self.robot_test:
             if self.rotation_list and self.rotation_list[0] != "":
                 self.total_robot_tests = len(self.coordinate_list) * len(self.rotation_list)
@@ -1806,6 +1823,12 @@ class SpeedTest(Realm):
             report.set_obj_html("Notes", "<br>".join(missing_notes))
             report.build_objective()
 
+        port_to_name = {f"{res_id}.wlan0": res.get("hostname", res_id) for res_id, res in self.selected_resources.items()}
+        port_to_name.update({port: dev["hostname"] for port, dev in self.laptop_data.items()})
+        lf_interop_ping.Ping.build_wifi_analysis_section(report, self.wifi_analysis_stats, self.wifi_analysis_log, port_to_name)
+        if self.background_ping:
+            self.background_ping.add_background_ping_to_report(report)
+
         report.build_info_card(title="Test Configuration", items=config_items)
 
         # DONE
@@ -1952,6 +1975,30 @@ def main():
         help='cleans up generic cx after completion of the test')
 
     optional.add_argument(
+        '--wifi_analysis', '--wifi-analysis',
+        dest='wifi_analysis',
+        action='store_true',
+        help='Analyze real-client wifi-msgs (connects/disconnects/scans/association rejections) for the '
+             'duration of the test and include the results in the report')
+
+    background_ping = parser.add_argument_group('Background ping')
+    background_ping.add_argument(
+        '--enable_bg_ping', '--bg_ping',
+        dest='enable_bg_ping',
+        action='store_true',
+        help='Run a ping on the real clients in the background while the test runs and report its statistics at the end of the report')
+    background_ping.add_argument(
+        '--bg_ping_target',
+        type=str,
+        default=None,
+        help='IP, domain name or LANforge port the background ping should target. Defaults to the upstream port of the test when not given')
+    background_ping.add_argument(
+        '--bg_ping_interval',
+        type=float,
+        default=1,
+        help='Packet interval of the background ping in seconds. Defaults to 1')
+
+    optional.add_argument(
         '--robot_test',
         help='to trigger robot test',
         action='store_true')
@@ -2013,6 +2060,28 @@ def main():
     speedtest_obj.get_resource_data()
     speedtest_obj.create()
 
+    if args.enable_bg_ping and not args.robot_test:
+        ping_ports = list(speedtest_obj.laptop_data) + [
+            f"{res_id}.wlan0" for res_id, res in speedtest_obj.selected_resources.items() if res.get('device type', '').strip() == 'Android']
+        speedtest_obj.background_ping = lf_interop_ping.Ping(host=args.mgr, port=speedtest_obj.manager_port, target=args.bg_ping_target or args.upstream_port,
+                                                             interval=args.bg_ping_interval, sta_list=[], real=True, virtual=False, duration=0)
+        if not speedtest_obj.background_ping.start_background_ping(ping_ports):
+            speedtest_obj.background_ping = None
+
+    wifi_analysis_obj = None
+    if args.wifi_analysis:
+        try:
+            wifi_analysis_obj = ClientAnalysis(host=args.mgr, port=speedtest_obj.manager_port, device_list=list(speedtest_obj.selected_resources), debug=speedtest_obj.debug)
+            # start_monitoring() exits if no device is found
+            if wifi_analysis_obj.setup_device_entries():
+                wifi_analysis_obj.start_monitoring()
+            else:
+                logger.warning("None of the wifi connectivity analysis devices resolved to a device LANforge knows about")
+                wifi_analysis_obj = None
+        except (Exception, SystemExit) as error:
+            logger.warning("Wifi connectivity analysis could not be started: %s", error)
+            wifi_analysis_obj = None
+
     if args.robot_test:
         csv_file = f"speedtest_results_{args.instance_name}.csv"
         print(f"Starting robot testing with {speedtest_obj.total_robot_tests} total tests")
@@ -2038,10 +2107,23 @@ def main():
             time.sleep(5)   # TODO: Hardcoded wait time to allow all devices to be ready for next iteration.
             speedtest_obj.result_json = {}
 
+    if speedtest_obj.background_ping:
+        speedtest_obj.background_ping.stop_background_ping()
+    if wifi_analysis_obj:
+        if wifi_analysis_obj._monitor_file_name:
+            speedtest_obj.wifi_analysis_log = os.path.join("Wifi_Messages", wifi_analysis_obj._monitor_file_name)
+        try:
+            speedtest_obj.wifi_analysis_stats = wifi_analysis_obj.stop_monitoring()
+        except (Exception, SystemExit) as error:
+            logger.warning("Wifi connectivity analysis results could not be collected: %s", error)
+
     if args.cleanup:
         speedtest_obj.cleanup()
 
     speedtest_obj.generate_report(result_dir_name=args.instance_name, do_webgui=args.do_webgui)
+
+    if speedtest_obj.background_ping:
+        speedtest_obj.background_ping.cleanup()
 
 
 if __name__ == "__main__":
