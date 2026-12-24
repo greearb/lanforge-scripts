@@ -402,13 +402,12 @@ class Adb:
             "Device Serial": r"Device:\s*(.*?)\s*CPN:",
             "video_format": r"Video format:\s*(.*?)\s*Audio format:",
             "audio_format": r"Audio format:\s*(.*?)\s*Volume/Normalized:",
-            "bandwidth (kbps)": r"Bandwidth:\s*([0-9.]+)\s*(kbps|mbps)",
+            "Bandwidth (Mbps)": r"Bandwidth:\s*([0-9.]+)\s*(kbps|mbps)",
             "readahead (s)": r"Readahead:\s*([0-9.]+)\s*s",
             "viewport": r"Viewport:\s*(.*?)\s*Dropped frames:",
             "dropped_frames": r"Dropped frames:\s*([0-9]+)\s*/\s*([0-9]+)",
         }
 
-        stats = {}
         for key, pattern in patterns.items():
             match = re.search(pattern, raw_stats, re.IGNORECASE | re.DOTALL)
             if match:
@@ -416,7 +415,7 @@ class Adb:
                     stats["DroppedFrames"] = int(match.group(1))
                     stats["TotalFrames"] = int(match.group(2))
 
-                elif key == "bandwidth (kbps)":
+                elif key == "Bandwidth (Mbps)":
                     value = float(match.group(1))
                     unit = match.group(2).lower()
                     if unit == "kbps":
