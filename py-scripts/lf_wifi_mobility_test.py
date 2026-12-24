@@ -97,11 +97,14 @@ dl_rate: 10000000
 ul_rate: 0
 
 """
+import csv
+import datetime
 import random
 import sys
 import os
 import importlib
 import argparse
+import threading
 import time
 import logging
 
@@ -165,6 +168,11 @@ class WifiMobility(cv_test):
                  traffic_type="UDP",
                  dl_rate="10000000",
                  ul_rate="0",
+                 port_reset=False,
+                 port_reset_interval=30.0,
+                 port_reset_batch_size=0,
+                 port_reset_initial_delay=10.0,
+                 port_reset_csv="",
                  ):
         super().__init__(lfclient_host=lfclient_host, lfclient_port=lf_port)
 
@@ -220,12 +228,131 @@ class WifiMobility(cv_test):
         self.traffic_type = traffic_type
         self.dl_rate = dl_rate
         self.ul_rate = ul_rate
+        self.port_reset = port_reset
+        self.port_reset_interval = port_reset_interval
+        self.port_reset_batch_size = port_reset_batch_size
+        self.port_reset_initial_delay = port_reset_initial_delay
+        self.port_reset_csv = port_reset_csv
+        self.port_reset_stats = {
+            "cycles": 0,
+            "total_attempts": 0,
+            "total_success": 0,
+            "total_failed": 0,
+            "csv_path": "",
+        }
 
     def create_scenario(self, scenario_name="Automation", raw_line=""):
         self.pass_raw_lines_to_cv(scenario_name=scenario_name, Rawline=raw_line)  # creates a dummy scenario
 
     def clean_cv_scenario(self, cv_type="Network-Connectivity", scenario_name=None):
         self.rm_cv_text_blob(cv_type, scenario_name)
+
+    def _get_port_reset_csv_path(self):
+        if self.port_reset_csv:
+            return self.port_reset_csv
+        report_root = self.local_lf_report_dir if self.local_lf_report_dir else os.getcwd()
+        timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
+        return os.path.join(report_root, f"port_reset_kpi_{timestamp}.csv")
+
+    def _run_port_resets(self, port_list, stop_event):
+        csv_path = self._get_port_reset_csv_path()
+        csv_dir = os.path.dirname(csv_path)
+        if csv_dir:
+            os.makedirs(csv_dir, exist_ok=True)
+
+        stats = {
+            "cycles": 0,
+            "total_attempts": 0,
+            "total_success": 0,
+            "total_failed": 0,
+            "csv_path": csv_path,
+        }
+        self.port_reset_stats = stats
+
+        # Use a dedicated cv_test/Realm instance so HTTP calls do not share state with the main thread.
+        reset_client = cv_test(lfclient_host=self.lfclient_host, lfclient_port=self.lf_port)
+
+        logger.info("Port reset worker started; waiting for Roam Test instance '%s' to enter running state",
+                    self.instance_name)
+        while not stop_event.is_set():
+            try:
+                if reset_client.get_is_running(self.instance_name):
+                    break
+            except Exception as e:
+                logger.debug("Waiting for Roam Test '%s' to start: %s", self.instance_name, e)
+            stop_event.wait(1.0)
+
+        if stop_event.is_set():
+            logger.info("Port reset worker stopped before Roam Test started")
+            return
+
+        if self.port_reset_initial_delay > 0:
+            logger.info("Roam Test running; waiting %.1fs before first port reset cycle",
+                        self.port_reset_initial_delay)
+            if stop_event.wait(self.port_reset_initial_delay):
+                logger.info("Port reset worker stopped during initial delay")
+                return
+
+        batch_size = self.port_reset_batch_size if self.port_reset_batch_size > 0 else len(port_list)
+        cursor = 0
+        cycle = 0
+
+        logger.info("Starting port reset loop: stations=%d, batch_size=%d, interval=%.1fs, csv=%s",
+                    len(port_list), batch_size, self.port_reset_interval, csv_path)
+
+        with open(csv_path, "w", newline="", encoding="utf-8") as csv_file:
+            writer = csv.writer(csv_file)
+            writer.writerow(["timestamp", "cycle", "station", "status", "http_status", "elapsed_ms", "error"])
+            csv_file.flush()
+
+            while not stop_event.is_set():
+                cycle += 1
+                stats["cycles"] = cycle
+                if batch_size >= len(port_list):
+                    batch = port_list
+                else:
+                    batch = [port_list[(cursor + i) % len(port_list)] for i in range(batch_size)]
+                    cursor = (cursor + batch_size) % len(port_list)
+
+                logger.info("Port reset cycle %d: resetting %d station(s)", cycle, len(batch))
+                for port_eid in batch:
+                    if stop_event.is_set():
+                        break
+                    start_time = time.monotonic()
+                    timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    http_status = ""
+                    error_msg = ""
+                    success = False
+                    try:
+                        resp = reset_client.reset_port(port_eid)
+                        if resp is not None:
+                            http_status = getattr(resp, "status", "")
+                            success = isinstance(http_status, int) and 200 <= http_status < 300
+                            if not success:
+                                error_msg = f"unexpected HTTP status: {http_status}"
+                        else:
+                            error_msg = "no HTTP response from LANforge"
+                    except Exception as e:
+                        error_msg = str(e)
+
+                    elapsed_ms = round((time.monotonic() - start_time) * 1000.0, 2)
+                    stats["total_attempts"] += 1
+                    if success:
+                        stats["total_success"] += 1
+                        status_str = "PASS"
+                    else:
+                        stats["total_failed"] += 1
+                        status_str = "FAIL"
+                        logger.warning("Port reset failed for %s (cycle %d): %s", port_eid, cycle, error_msg)
+
+                    writer.writerow([timestamp, cycle, port_eid, status_str, http_status, elapsed_ms, error_msg])
+                csv_file.flush()
+
+                if stop_event.wait(self.port_reset_interval):
+                    break
+
+        logger.info("Port reset summary: cycles=%d, attempts=%d, success=%d, failed=%d, csv=%s",
+                    stats["cycles"], stats["total_attempts"], stats["total_success"], stats["total_failed"], csv_path)
 
     def run(self):
         self.sync_cv()
@@ -319,6 +446,21 @@ class WifiMobility(cv_test):
         cmd = "cv click '%s' 'Generate Script'" % self.instance_name
         cv_cmds.append(cmd)
 
+        stop_event = None
+        reset_thread = None
+        if self.port_reset:
+            if port_list:
+                stop_event = threading.Event()
+                reset_thread = threading.Thread(
+                    target=self._run_port_resets,
+                    args=(list(port_list), stop_event),
+                    name="wifi-mobility-port-reset",
+                    daemon=True,
+                )
+                reset_thread.start()
+            else:
+                logger.warning("--port_reset enabled, but no stations were found; skipping port reset")
+
         try:
             self.create_and_run_test(self.load_old_cfg, self.test_name, self.instance_name,
                                      self.config_name, self.sets,
@@ -328,6 +470,13 @@ class WifiMobility(cv_test):
         except Exception as e:
             logger.error(str(e))
             exit(0)
+        finally:
+            if stop_event is not None:
+                stop_event.set()
+            if reset_thread is not None:
+                reset_thread.join(timeout=15)
+                if reset_thread.is_alive():
+                    logger.warning("Port reset worker did not exit within 15s timeout")
 
         self.rm_text_blob(self.config_name, self.blob_test)  # To delete old config with same name
 
@@ -457,6 +606,16 @@ INCLUDE_IN_README: False
     optional.add_argument("--traffic_type", default="UDP", help="Specify the traffic type to run traffic on")
     optional.add_argument("--dl_rate", default=10000000, help="Specify the download rate for traffic")
     optional.add_argument("--ul_rate", default=0, help="Specify the upload rate for traffic")
+    optional.add_argument("--port_reset", action="store_true", default=False,
+                          help="Enable simultaneous port reset on selected stations during the roaming test")
+    optional.add_argument("--port_reset_interval", type=float, default=30.0,
+                          help="Fixed interval in seconds between port reset cycles (default: 30.0)")
+    optional.add_argument("--port_reset_batch_size", type=int, default=0,
+                          help="Number of stations to reset per cycle; 0 resets all selected stations (default: 0)")
+    optional.add_argument("--port_reset_initial_delay", type=float, default=10.0,
+                          help="Seconds to wait after the Roam Test starts running before the first reset (default: 10.0)")
+    optional.add_argument("--port_reset_csv", type=str, default="",
+                          help="Optional output path for the port reset KPI CSV summary")
 
     args = parser.parse_args()
     print(args)
@@ -479,6 +638,17 @@ INCLUDE_IN_README: False
     if args.run_traffic and not args.upstream_port:
         logger.error("'--upstream_port' is required when '--run_traffic' is enabled")
         exit(1)
+
+    if args.port_reset:
+        if args.port_reset_interval <= 0:
+            logger.error("'--port_reset_interval' must be greater than 0")
+            exit(1)
+        if args.port_reset_batch_size < 0:
+            logger.error("'--port_reset_batch_size' must be 0 or greater")
+            exit(1)
+        if args.port_reset_initial_delay < 0:
+            logger.error("'--port_reset_initial_delay' must be 0 or greater")
+            exit(1)
 
     wifi_mobility_obj = WifiMobility(lfclient_host=args.mgr,
                                      lf_port=args.port,
@@ -514,6 +684,11 @@ INCLUDE_IN_README: False
                                      traffic_type=args.traffic_type,
                                      dl_rate=args.dl_rate,
                                      ul_rate=args.ul_rate,
+                                     port_reset=args.port_reset,
+                                     port_reset_interval=args.port_reset_interval,
+                                     port_reset_batch_size=args.port_reset_batch_size,
+                                     port_reset_initial_delay=args.port_reset_initial_delay,
+                                     port_reset_csv=args.port_reset_csv,
                                      )
     if wifi_mobility_obj.instance_name.endswith('-0'):
         wifi_mobility_obj.instance_name = wifi_mobility_obj.instance_name + str(random.randint(1, 9999))
