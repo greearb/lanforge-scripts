@@ -1326,6 +1326,9 @@ class Mixed_Traffic(Realm):
                         # removing the iOS devices from station list
                         self.ftp_test_obj.input_devices_list, self.ftp_test_obj.real_client_list1, self.ftp_test_obj.mac_id_list = self.filter_iOS_devices(
                             self.ftp_test_obj.input_devices_list, self.ftp_test_obj.real_client_list1, self.ftp_test_obj.mac_id_list)
+                        # monitor_cx() also reads these two lists when a CX is not ready
+                        self.ftp_test_obj.device_list = ['.'.join(port.split('.')[:2]) for port in self.ftp_test_obj.input_devices_list]
+                        self.ftp_test_obj.real_client_list = list(self.ftp_test_obj.real_client_list1)
                         self.ftp_device = self.ftp_test_obj.real_client_list1
                         if (len(self.ftp_test_obj.input_devices_list) == 0):
                             logger.error("No device available to run the FTP Test. Skipping the FTP Test.")
@@ -1462,6 +1465,8 @@ class Mixed_Traffic(Realm):
                 self.http_obj.macid_list = self.user_query[2]
                 # removing the iOS devices from station list
                 self.http_obj.port_list, self.http_obj.devices_list, self.http_obj.macid_list = self.filter_iOS_devices(self.user_query[0], self.user_query[1], self.user_query[2])  # noqa: E501
+                # monitor_cx() also reads this list when a CX is not ready
+                self.http_obj.device_list = ['.'.join(port.split('.')[:2]) for port in self.http_obj.port_list]
                 self.http_dev = self.http_obj.devices_list
                 self.http_mac = self.http_obj.macid_list
                 if (len(self.http_obj.port_list) == 0):
