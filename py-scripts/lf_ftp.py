@@ -4182,7 +4182,7 @@ class FtpTest(LFCliBase):
         for cx in failed_cx:
             self.cx_list.remove(cx)
         for i in range(len(del_input_devices_list)):
-            logger.info(f'Cross connection not created for {self.input_devices_list[i]}')
+            logger.info(f'Cross connection not created for {del_input_devices_list[i]}')
             self.input_devices_list.remove(del_input_devices_list[i])
             self.mac_id_list.remove(del_mac_list[i])
             self.device_list.remove(del_device_list[i])
