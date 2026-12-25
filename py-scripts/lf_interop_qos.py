@@ -797,20 +797,21 @@ class ThroughputQOS(Realm):
             logger.info(f"Try {current_retry + 1} out of 20: Waiting for the cross-connection to be created.")
             time.sleep(2)
             current_retry += 1
+        # A device with several missing CXs (one per TOS) is listed once per missing CX: keep each device once.
+        not_running_cx = list(dict.fromkeys(not_running_cx))
         cxs_to_remove = []
 
         # Collect all CXs related to the failed device (from `not_running_cx`),
-        # including those created for other TOS types, and add them to `cxs_to_remove`.
+        # including those created for other TOS types, and add them to `cxs_to_remove` (each CX once).
         for cx in self.cx_profile.created_cx:
-            for not_created_cx in not_running_cx:
-                if not_created_cx in cx:
-                    cxs_to_remove.append(cx)
+            if any(not_created_cx in cx for not_created_cx in not_running_cx):
+                cxs_to_remove.append(cx)
 
         # Remove each failed CX and delete it from the created CX tracking dictionary.
         for cx in cxs_to_remove:
             logger.info(f"Removing failed CX: {cx}")
             super().rm_cx(cx)
-            del self.cx_profile.created_cx[cx]
+            self.cx_profile.created_cx.pop(cx, None)
 
         devices_to_be_removed = []
         for item in not_running_cx:
