@@ -2043,8 +2043,6 @@ class HttpDownload(Realm):
             # Red=Disconnected, Yellow=Scans, Orange=Association Attempts, Grey=Rejected, Green=Connected.
             colors = ['#e74c3c', '#f1c40f', '#e67e22', '#95a5a6', '#27ae60']
 
-            report.set_custom_html('<div style="page-break-before: always;"></div>')
-            report.build_custom()
             report.set_obj_html(
                 _obj_title="Client Connectivity Event Summary",
                 _obj="This graph summarizes connection-related events observed during the HTTP test. "
@@ -2104,6 +2102,198 @@ class HttpDownload(Realm):
                                         _show_legend=False)
         report.set_graph_image(graph.build_bar_graph_horizontal())
         report.build_graph()
+
+    def prepare_real_report_data(self, avg_times_ms, download_counts):
+        """Works out, from the average download time (ms) and the download count of each client, the
+        per-client scores and the overall HTTP efficiency and rating, and keeps them in self.http_report_data.
+        Called by generate_report(); lf_mixed_traffic.py uses them again for its own report."""
+        # the device entry looks like '1.5 Win DESKTOP-JQD13SJ'
+        os_labels = {"android": "Android", "Win": "Windows", "Lin": "Linux", "Mac": "Mac"}
+        # virtual stations (lf_mixed_traffic.py) have no device entry, they are listed by station name
+        client_labels = list(self.devices_list) if self.client_type == "Real" else list(self.devices)
+        client_names = [str(entry).split(" ")[-1] for entry in client_labels]
+        device_types = [next((label for key, label in os_labels.items() if key in str(entry).split(" ")), "-") for entry in client_labels]
+        downloads = [int(count) for count in download_counts]
+        avg_time_ms = [float(avg_time) for avg_time in avg_times_ms]
+        total_err = list(self.data.get("total_err") or [0] * len(downloads))
+        avg_time_sec = [round(avg_time / 1000.0, 2) for avg_time in avg_time_ms]
+
+        # Download Score (0-5), Time Stability Score (0-5), Reliability Score (0-5), Final Score (%) and Rating per client
+        max_downloads = max(downloads) if downloads else 0
+        active_times = [avg_time for count, avg_time in zip(downloads, avg_time_ms) if count > 0 and avg_time > 0]
+        group_avg_time = sum(active_times) / len(active_times) if active_times else 0.0
+        download_scores, time_scores, reliability_scores, final_pcts, ratings = [], [], [], [], []
+        for count, avg_time, failures in zip(downloads, avg_time_ms, total_err):
+            download_score = (count / max_downloads) * 5.0 if max_downloads > 0 else 0.0
+            reliability_score = max(0.0, min(5.0, 5.0 - (int(failures) * 0.1)))
+            if count > 0 and avg_time > 0:
+                time_score = 5.0 if avg_time <= group_avg_time else 5.0 * (group_avg_time / avg_time)
+            else:
+                time_score = 0.0
+            final_score = (download_score * 0.7) + (time_score * 0.2) + (reliability_score * 0.1)
+            final_pct = int(round((final_score / 5.0) * 100))
+            download_scores.append(round(download_score, 1))
+            time_scores.append(round(time_score, 1))
+            reliability_scores.append(round(reliability_score, 1))
+            final_pcts.append(final_pct)
+            ratings.append(self._classify_score_rating(final_pct)[0])
+        efficiency_pct = int(round(sum(final_pcts) / len(final_pcts))) if final_pcts else 0
+        overall_rating, overall_color = self._classify_score_rating(efficiency_pct)
+        zero_download_count = downloads.count(0)
+        rating_colors = {label: color for _, label, color in self.SCORE_RATING_BANDS}
+        self.http_report_data = {
+            'client_labels': client_labels,
+            'client_names': client_names,
+            'device_types': device_types,
+            'downloads': downloads,
+            'avg_time_sec': avg_time_sec,
+            'total_err': total_err,
+            'max_downloads': max_downloads,
+            'download_scores': download_scores,
+            'time_scores': time_scores,
+            'reliability_scores': reliability_scores,
+            'final_pcts': final_pcts,
+            'ratings': ratings,
+            'efficiency_pct': efficiency_pct,
+            'overall_rating': overall_rating,
+            'overall_color': overall_color,
+            'zero_download_count': zero_download_count,
+            'rating_colors': rating_colors,
+        }
+
+    def get_verdict_summary(self):
+        """The overall result of the test as {'rating', 'score'}, for a report that sums up several tests (lf_mixed_traffic.py).
+        Needs prepare_real_report_data()."""
+        data = self.http_report_data
+        return {'rating': data['overall_rating'], 'score': "{}%".format(data['efficiency_pct'])}
+
+    def add_verdict_to_report(self, report, title="Overall Test Verdict"):
+        """Adds the verdict card (devices, clients with zero downloads, HTTP efficiency and rating) and the Key Findings.
+        Needs prepare_real_report_data()."""
+        data = self.http_report_data
+        client_labels = data['client_labels']
+        client_names = data['client_names']
+        device_types = data['device_types']
+        downloads = data['downloads']
+        max_downloads = data['max_downloads']
+        efficiency_pct = data['efficiency_pct']
+        overall_rating = data['overall_rating']
+        overall_color = data['overall_color']
+        zero_download_count = data['zero_download_count']
+
+        report.build_info_card(
+            title=title,
+            items=[
+                {"label": "Total Devices Tested", "value": str(len(client_labels))},
+                {"label": "Clients with Zero Downloads", "value": str(zero_download_count)},
+                {"label": "Maximum Downloads (Single Client)", "value": str(max_downloads)},
+                {"label": "Overall HTTP Efficiency", "value": "{}%".format(efficiency_pct)},
+                {"label": "Overall Rating",
+                 "value": "<span style='color:{}; font-weight:800;'>{}</span>".format(overall_color, overall_rating)},
+            ])
+
+        # Key findings: a short plain-English summary of the test results
+        total = len(client_names)
+        platforms = sorted(set(device_types) - {"-"})
+        platform_text = "the tested"
+        if platforms:
+            platform_text = platforms[0] if len(platforms) == 1 else "{} and {}".format(", ".join(platforms[:-1]), platforms[-1])
+        summary = ["The test was conducted with {} Wi-Fi client{} across {} platform{}.".format(
+            total, "" if total == 1 else "s", platform_text, "" if len(platforms) == 1 else "s")]
+        failed = [name for name, count in zip(client_names, downloads) if count == 0]
+        active = [count for count in downloads if count > 0]
+        if failed:
+            summary.append("{} client{} completed HTTP downloads, while {} client{} ({}) recorded no successful downloads.".format(
+                total - len(failed), "" if total - len(failed) == 1 else "s", len(failed), "" if len(failed) == 1 else "s",
+                ", ".join(failed)))
+        else:
+            summary.append("All {} client{} completed HTTP downloads successfully.".format(total, "" if total == 1 else "s"))
+        if len(active) == 1:
+            succeeded = next(name for name, count in zip(client_names, downloads) if count > 0)
+            summary.append("{} was the only client with successful downloads, completing {} download{}.".format(
+                succeeded, active[0], "" if active[0] == 1 else "s"))
+        elif active and min(active) == max(active):
+            summary.append("HTTP performance was consistent across clients, with each of the {} clients that downloaded successfully completing {} download{}.".format(
+                len(active), active[0], "" if active[0] == 1 else "s"))
+        elif active:
+            summary.append("HTTP performance {} across clients, with successful downloads ranging from {} to {} per client.".format(
+                "varied significantly" if min(active) < 0.5 * max(active) else "was consistent", min(active), max(active)))
+        items = "".join("<li style='font-size:14px; line-height:1.5;'>{}</li>".format(point) for point in summary)
+        report.set_custom_html("<div class='info-card'><div class='info-card-header'>Key Findings</div>"
+                               "<ul style='margin:0; padding-left:20px;'>{}</ul></div>".format(items))
+        report.build_custom()
+
+    def add_results_to_report(self, report):
+        """Adds the Test Results: File Download Count and Average File Download Time per Wi-Fi Client graphs.
+        Needs prepare_real_report_data()."""
+        data = self.http_report_data
+        client_labels = data['client_labels']
+        downloads = data['downloads']
+        avg_time_sec = data['avg_time_sec']
+
+        report.set_obj_html(_obj_title="Test Results", _obj="")
+        report.build_objective()
+
+        report.set_obj_html(
+            _obj_title="File Download Count per Wi-Fi Client",
+            _obj="The graph below illustrates the number of successful file downloads recorded for each Wi-Fi client "
+                 "during the test. The X-axis represents the total download count, while the Y-axis lists the individual "
+                 "client identifiers.")
+        report.build_objective()
+        self.add_client_graph(
+            report, downloads, client_labels, "Number of times file downloaded", "File Download Count per Wi-Fi Client",
+            "Total-url_http", '#f2994a')
+
+        report.set_obj_html(
+            _obj_title="Average File Download Time per Wi-Fi Client",
+            _obj="The graph below shows the average time taken by each Wi-Fi client to complete a file download during "
+                 "the test. The X-axis represents the average download time in seconds, while the Y-axis lists the "
+                 "individual client identifiers.")
+        report.build_objective()
+        self.add_client_graph(
+            report, avg_time_sec, client_labels, "Average Time Taken to Download file (s)", "Average File Download Time per Wi-Fi Client",
+            "ucg-avg_http", '#2f80ed')
+
+    def add_results_table_to_report(self, report):
+        """Adds the Overall Tabular Results for all Wi-Fi Clients. Needs prepare_real_report_data()."""
+        data = self.http_report_data
+        client_names = data['client_names']
+        device_types = data['device_types']
+        downloads = data['downloads']
+        avg_time_sec = data['avg_time_sec']
+        download_scores = data['download_scores']
+        time_scores = data['time_scores']
+        reliability_scores = data['reliability_scores']
+        final_pcts = data['final_pcts']
+        ratings = data['ratings']
+        rating_colors = data['rating_colors']
+
+        report.set_table_title("Overall Tabular Results for all Wi-Fi Clients")
+        report.build_table_title()
+        report.set_custom_html("<p align='left'>The table below lists the connection details and HTTP download results "
+                               "recorded for each Wi-Fi client.</p>")
+        report.build_custom()
+        if self.expected_passfail_value or self.device_csv_name:
+            test_input_list, pass_fail_list = self.get_pass_fail_list(downloads)
+        dataframe = {
+            "Device Type": device_types,
+            "Device Name": client_names,
+            "MAC Address": self.macid_list,
+            "Channel": self.channel_list,
+            "SSID": self.ssid_list,
+            "File Downloads": downloads,
+            "Download Completion Ratio": download_scores,
+            "Average Download Time (sec)": avg_time_sec,
+            "Average Download Time Stability": time_scores,
+            "Transfer Reliability (Failures)": reliability_scores,
+            "Final Score (%)": final_pcts,
+            "Rating": ratings,
+        }
+        if self.expected_passfail_value or self.device_csv_name:
+            dataframe["Expected value of no of times file downloaded"] = test_input_list
+            dataframe["Status"] = pass_fail_list
+        report.set_table_dataframe(pd.DataFrame(dataframe))
+        report.rating_build_table("Rating", rating_colors)
 
     def generate_report(self, date, num_stations, duration, test_setup_info, dataset, lis, bands, threshold_2g,
                         threshold_5g, threshold_both, dataset2, dataset1,  # summary_table_value,
@@ -2245,40 +2435,8 @@ class HttpDownload(Realm):
                     kpi_csv.kpi_dict['numeric-score'] = kpi_scores[stat][index]
                     kpi_csv.kpi_csv_write_dict(kpi_csv.kpi_dict)
 
-            # the device entry looks like '1.5 Win DESKTOP-JQD13SJ'
-            os_labels = {"android": "Android", "Win": "Windows", "Lin": "Linux", "Mac": "Mac"}
-            client_labels = list(self.devices_list)
-            client_names = [str(entry).split(" ")[-1] for entry in client_labels]
-            device_types = [next((label for key, label in os_labels.items() if key in str(entry).split(" ")), "-") for entry in client_labels]
-            downloads = [int(x) for x in dataset2]
-            avg_time_ms = [float(t) for t in dataset]
-            total_err = list(self.data["total_err"])
-            avg_time_sec = [round(t / 1000.0, 2) for t in avg_time_ms]
             background_ping = self.background_ping
-
-            # Download Score (0-5), Time Stability Score (0-5), Reliability Score (0-5), Final Score (%) and Rating per client
-            max_downloads = max(downloads) if downloads else 0
-            active_times = [t for d, t in zip(downloads, avg_time_ms) if d > 0 and t > 0]
-            group_avg_time = sum(active_times) / len(active_times) if active_times else 0.0
-            download_scores, time_scores, reliability_scores, final_pcts, ratings = [], [], [], [], []
-            for count, avg_time, failures in zip(downloads, avg_time_ms, total_err):
-                download_score = (count / max_downloads) * 5.0 if max_downloads > 0 else 0.0
-                reliability_score = max(0.0, min(5.0, 5.0 - (int(failures) * 0.1)))
-                if count > 0 and avg_time > 0:
-                    time_score = 5.0 if avg_time <= group_avg_time else 5.0 * (group_avg_time / avg_time)
-                else:
-                    time_score = 0.0
-                final_score = (download_score * 0.7) + (time_score * 0.2) + (reliability_score * 0.1)
-                final_pct = int(round((final_score / 5.0) * 100))
-                download_scores.append(round(download_score, 1))
-                time_scores.append(round(time_score, 1))
-                reliability_scores.append(round(reliability_score, 1))
-                final_pcts.append(final_pct)
-                ratings.append(self._classify_score_rating(final_pct)[0])
-            efficiency_pct = int(round(sum(final_pcts) / len(final_pcts))) if final_pcts else 0
-            overall_rating, overall_color = self._classify_score_rating(efficiency_pct)
-            zero_download_count = downloads.count(0)
-            rating_colors = {label: color for _, label, color in self.SCORE_RATING_BANDS}
+            self.prepare_real_report_data(dataset, dataset2)
 
             # Hide global table search bar in the report
             report.set_custom_html('<style>.table-search-bar { display: none !important; }'
@@ -2287,50 +2445,7 @@ class HttpDownload(Realm):
                                    'table.data-table { font-size: 10px; } table.data-table th, table.data-table td { padding: 4px; } }</style>')
             report.build_custom()
 
-            report.build_info_card(
-                title="Overall Test Verdict",
-                items=[
-                    {"label": "Total Devices Tested", "value": str(len(client_labels))},
-                    {"label": "Clients with Zero Downloads", "value": str(zero_download_count)},
-                    {"label": "Maximum Downloads (Single Client)", "value": str(max_downloads)},
-                    {"label": "Overall HTTP Efficiency", "value": "{}%".format(efficiency_pct)},
-                    {"label": "Overall Rating",
-                     "value": "<span style='color:{}; font-weight:800;'>{}</span>".format(overall_color, overall_rating)},
-                ])
-
-            # Key findings: a short plain-English summary of the test results
-            total = len(client_names)
-            platforms = sorted(set(device_types) - {"-"})
-            platform_text = "the tested"
-            if platforms:
-                platform_text = platforms[0] if len(platforms) == 1 else "{} and {}".format(", ".join(platforms[:-1]), platforms[-1])
-            summary = ["The test was conducted with {} Wi-Fi client{} across {} platform{}.".format(
-                total, "" if total == 1 else "s", platform_text, "" if len(platforms) == 1 else "s")]
-            failed = [name for name, count in zip(client_names, downloads) if count == 0]
-            active = [count for count in downloads if count > 0]
-            if failed:
-                summary.append("{} client{} completed HTTP downloads, while {} client{} ({}) recorded no successful downloads.".format(
-                    total - len(failed), "" if total - len(failed) == 1 else "s", len(failed), "" if len(failed) == 1 else "s",
-                    ", ".join(failed)))
-            else:
-                summary.append("All {} client{} completed HTTP downloads successfully.".format(total, "" if total == 1 else "s"))
-            if len(active) == 1:
-                succeeded = next(name for name, count in zip(client_names, downloads) if count > 0)
-                summary.append("{} was the only client with successful downloads, completing {} download{}.".format(
-                    succeeded, active[0], "" if active[0] == 1 else "s"))
-            elif active and min(active) == max(active):
-                summary.append("HTTP performance was consistent across clients, with each of the {} clients that downloaded successfully completing {} download{}.".format(
-                    len(active), active[0], "" if active[0] == 1 else "s"))
-            elif active:
-                summary.append("HTTP performance {} across clients, with successful downloads ranging from {} to {} per client.".format(
-                    "varied significantly" if min(active) < 0.5 * max(active) else "was consistent", min(active), max(active)))
-            items = "".join("<li style='font-size:14px; line-height:1.5;'>{}</li>".format(point) for point in summary)
-            report.set_custom_html("<div class='info-card'><div class='info-card-header'>Key Findings</div>"
-                                   "<ul style='margin:0; padding-left:20px;'>{}</ul></div>".format(items))
-            report.build_custom()
-
-            report.set_custom_html('<div style="page-break-before: always;"></div>')
-            report.build_custom()
+            self.add_verdict_to_report(report)
 
             if (self.do_bandsteering or self.do_roaming) and self.robo_coordinates.has_valid_coordinates():
                 self.add_robo_coordinates_images_to_report(report)
@@ -2364,60 +2479,12 @@ class HttpDownload(Realm):
                 }))
                 report.build_table()
 
-            report.set_obj_html(_obj_title="Test Results", _obj="")
-            report.build_objective()
-
-            report.set_obj_html(
-                _obj_title="File Download Count per Wi-Fi Client",
-                _obj="The graph below illustrates the number of successful file downloads recorded for each Wi-Fi client "
-                     "during the test. The X-axis represents the total download count, while the Y-axis lists the individual "
-                     "client identifiers.")
-            report.build_objective()
-            self.add_client_graph(
-                report, downloads, client_labels, "Number of times file downloaded", "File Download Count per Wi-Fi Client",
-                "Total-url_http", '#f2994a')
-
-            report.set_custom_html('<div style="page-break-before: always;"></div>')
-            report.build_custom()
-            report.set_obj_html(
-                _obj_title="Average File Download Time per Wi-Fi Client",
-                _obj="The graph below shows the average time taken by each Wi-Fi client to complete a file download during "
-                     "the test. The X-axis represents the average download time in seconds, while the Y-axis lists the "
-                     "individual client identifiers.")
-            report.build_objective()
-            self.add_client_graph(
-                report, avg_time_sec, client_labels, "Average Time Taken to Download file (s)", "Average File Download Time per Wi-Fi Client",
-                "ucg-avg_http", '#2f80ed')
+            self.add_results_to_report(report)
 
             if self.dowebgui and self.get_live_view:
                 self.add_live_view_images_to_report(report)
 
-            report.set_table_title("Overall Tabular Results for all Wi-Fi Clients")
-            report.build_table_title()
-            report.set_custom_html("<p align='left'>The table below lists the connection details and HTTP download results "
-                                   "recorded for each Wi-Fi client.</p>")
-            report.build_custom()
-            if self.expected_passfail_value or self.device_csv_name:
-                test_input_list, pass_fail_list = self.get_pass_fail_list(downloads)
-            dataframe = {
-                "Device Type": device_types,
-                "Device Name": client_names,
-                "MAC Address": self.macid_list,
-                "Channel": self.channel_list,
-                "SSID": self.ssid_list,
-                "File Downloads": downloads,
-                "Download Completion Ratio": download_scores,
-                "Average Download Time (sec)": avg_time_sec,
-                "Average Download Time Stability": time_scores,
-                "Transfer Reliability (Failures)": reliability_scores,
-                "Final Score (%)": final_pcts,
-                "Rating": ratings,
-            }
-            if self.expected_passfail_value or self.device_csv_name:
-                dataframe["Expected value of no of times file downloaded"] = test_input_list
-                dataframe["Status"] = pass_fail_list
-            report.set_table_dataframe(pd.DataFrame(dataframe))
-            report.rating_build_table("Rating", rating_colors)
+            self.add_results_table_to_report(report)
 
             if self.do_bandsteering:
                 self.add_bandsteering_summary_to_report(report)
@@ -2579,7 +2646,8 @@ class HttpDownload(Realm):
 
             # Device summary card (device type breakdown plus per device table), same as the other modern reports
             report.build_device_summary_card(
-                [{"name": name, "platform": platform} for name, platform in zip(client_names, device_types)])
+                [{"name": name, "platform": platform}
+                 for name, platform in zip(self.http_report_data['client_names'], self.http_report_data['device_types'])])
             if self.device_issue_log:
                 issues_df = pd.DataFrame(self.device_issue_log)
                 issues_df.to_csv(os.path.join(report_path_date_time, "clients_issue.csv"), index=False)
