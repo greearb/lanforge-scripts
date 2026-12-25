@@ -561,6 +561,8 @@ table:not(.noborder) th {
   .chart-card p { margin-top: 4px; margin-bottom: 6px; }
   .chart.pdf-compact-chart { height: var(--pdf-chart-height, 95mm) !important; }
   .chart-card:has(.chart), .chart-card:has(img), .device-summary-row { break-inside: avoid; }
+  /* a heading block (build_objective) stays on the page of the graph or table after it */
+  .chart-card:has(> h3):not(:has(.chart)):not(:has(img)) { break-inside: avoid; break-after: avoid; }
   .chart-card img { max-width: 100%; max-height: 165mm; object-fit: contain; }
   #BannerBack { padding: 16px 20px; break-inside: avoid; }
   .FooterStyle { margin: 10px 0; padding: 8px; break-inside: avoid; }
