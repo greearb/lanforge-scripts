@@ -15,6 +15,10 @@ PURPOSE:
         Tune it with --pr_duration/--duration_min/--duration_max/--batch_size and pull the generated report
         with --pull_report.
 
+        With real clients, use --enable_bg_ping to report the client connectivity (ping) during the tests: for each
+        test in a serial run, once for the whole run with --parallel. The Ping test needs no background ping, its own
+        pings are reported instead.
+
 EXAMPLE:
 
         # CLI for Mixed Traffic Test: Run with Real Clients without connecting to a specified SSID
@@ -35,6 +39,14 @@ EXAMPLE:
             --ftp_file_sizes 10MB --http_file_size 5MB --direction Download --mc_tos "BE" --real --mixed_traffic_loop 1
             --ping_test_duration 1m --qos_test_duration 30s --ftp_test_duration 30s --http_test_duration 30s --multicast_test_duration 30s
             --pre_cleanup --parallel --test_duration 1m
+
+        # CLI for Mixed Traffic Test: Run with Real Clients with the background ping
+        # (serial: for each test, the Ping test using its own pings; with --parallel: once for the whole run)
+
+            python3 lf_mixed_traffic.py --mgr 192.168.212.100 --tests 1 2 3 --target 10.0.0.10 --ping_interval 5 --upstream_port 1.1.eth1
+            --side_a_min 1000000 --side_b_min 1000000 --traffic_type lf_tcp --tos "VI,VO,BE,BK" --ftp_file_sizes 10MB --direction Download
+            --real --mixed_traffic_loop 1 --ping_test_duration 1m --qos_test_duration 1m --ftp_test_duration 1m --use_default_config
+            --enable_bg_ping --bg_ping_target 1.1.eth1 --bg_ping_interval 1
 
         # CLI for Mixed Traffic Test: Run with Real Clients on 2.4GHz & 5GHz Bands, Single Iteration per Band.
 
@@ -173,6 +185,7 @@ from multiprocessing import Process, Pipe, Event
 import shutil
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 
 
 # import traceback
@@ -314,6 +327,10 @@ class Mixed_Traffic(Realm):
                  get_live_view: bool = False,
                  total_floors: int = 0,
                  cv_scenario=None,
+                 # real clients only: background ping while the tests run
+                 enable_bg_ping=False,
+                 bg_ping_target=None,
+                 bg_ping_interval=1,
                  debug=False):
         super().__init__(lfclient_host=host,
                          lfclient_port=port)
@@ -466,6 +483,16 @@ class Mixed_Traffic(Realm):
         self.rx_rate = []
         self.get_live_view = get_live_view
         self.total_floors = total_floors
+        # Background ping (real clients only): for each test in a serial run, once for all the tests in a parallel
+        # run. When the Ping test runs at the same time, its own pings are the connectivity data and no background
+        # ping is created.
+        self.enable_bg_ping = enable_bg_ping
+        self.bg_ping_target = bg_ping_target
+        self.bg_ping_interval = bg_ping_interval
+        self.wifi_bgping_obj = None
+        self.wifi_bgping_test_id = None
+        # Ping objects (lf_interop_ping.Ping) with the background ping results, by test id ('1'-'5', or 'overall' in a parallel run)
+        self.wifi_bgping_results = {}
         # multicast result of each client (device name, intended and achieved Mbps, RSSI...), saved for the final report
         self.multicast_report_data = {}
         if self.dowebgui:
@@ -562,6 +589,72 @@ class Mixed_Traffic(Realm):
                                                    _path=path,
                                                    _results_dir_name=f"Mixed_Traffic_Test_Report_{band}")
         self.report_path = self.lf_report_mt.path_date_time
+
+    def wifi_analysis_or_bg_ping_enabled(self):
+        """True when --enable_bg_ping is given with real clients (it is not supported with virtual clients)."""
+        return bool(self.real and self.enable_bg_ping)
+
+    def ping_test_runs_during(self, test_id):
+        """True when the Ping test's own pings cover the time of test_id ('1'-'5', or 'overall' for a
+        parallel run, where every test runs for the same --test_duration), so no background ping is needed."""
+        return test_id == "1" or (test_id == "overall" and "1" in self.tests)
+
+    def start_wifi_analysis_and_bg_ping(self, test_id):
+        """Starts the background ping on the real clients, when requested, for
+        test_id ('1'-'5' in a serial run, 'overall' in a parallel run). Uses lf_interop_ping.Ping, as the individual
+        tests do. A problem here is logged and never stops the traffic test."""
+        if not self.wifi_analysis_or_bg_ping_enabled():
+            return
+        devices = list(self.user_query[0]) if self.user_query else []
+        if not devices:
+            logger.warning("No real clients found, skipping the background ping")
+            return
+        wifi_bgping_obj = ping_test.Ping(host=self.host, port=self.port, target=self.bg_ping_target or self.upstream_port,
+                                         interval=self.bg_ping_interval, sta_list=[], real=True, virtual=False, duration=0,
+                                         debug=self.debug)
+        wifi_bgping_obj.bg_ping_started = False
+        if self.ping_test_runs_during(test_id):
+            logger.info("The Ping test runs during this time, so its own pings are used and no background ping is started")
+        else:
+            try:
+                wifi_bgping_obj.bg_ping_started = wifi_bgping_obj.start_background_ping(devices)
+            except (Exception, SystemExit) as error:
+                logger.warning("Background ping could not be started: {}".format(error))
+            if not wifi_bgping_obj.bg_ping_started:
+                self.cleanup_background_ping(wifi_bgping_obj)
+        self.wifi_bgping_obj, self.wifi_bgping_test_id = wifi_bgping_obj, test_id
+
+    def stop_wifi_analysis_and_bg_ping(self):
+        """Stops what start_wifi_analysis_and_bg_ping() started, removes the background ping endpoints and keeps the
+        results in self.wifi_bgping_results for the report. Does nothing if nothing was started."""
+        wifi_bgping_obj, self.wifi_bgping_obj = self.wifi_bgping_obj, None
+        if wifi_bgping_obj is None:
+            return
+        if wifi_bgping_obj.bg_ping_started:
+            try:
+                wifi_bgping_obj.stop_background_ping()
+            except (Exception, SystemExit) as error:
+                logger.warning("Background ping results could not be collected: {}".format(error))
+            self.cleanup_background_ping(wifi_bgping_obj)
+        self.wifi_bgping_results[self.wifi_bgping_test_id] = wifi_bgping_obj
+
+    @staticmethod
+    def cleanup_background_ping(wifi_bgping_obj):
+        """Removes the background ping endpoints (named bgping-<port>; the Ping test's own endpoints are not touched)."""
+        try:
+            wifi_bgping_obj.cleanup()
+        except (Exception, SystemExit) as error:
+            logger.warning("Background ping endpoints could not be removed: {}".format(error))
+
+    @contextmanager
+    def wifi_analysis_and_bg_ping(self, test_id):
+        """Runs the background ping while the tests in the 'with' block run. It is always
+        stopped at the end of the block, also when a test fails."""
+        self.start_wifi_analysis_and_bg_ping(test_id)
+        try:
+            yield
+        finally:
+            self.stop_wifi_analysis_and_bg_ping()
 
     def pre_cleanup(self):  # cleaning pre-existing stations and cross connections
         if not self.real:
@@ -2214,7 +2307,7 @@ class Mixed_Traffic(Realm):
     # Mixed traffic report (report_v2). Each test's results are added by the helpers of its own script, so
     # they look the same as in that test's own report.
     #   Serial:   Banner > Test Overview > Overall Test Verdict > Port Reset > for each test: verdict, results,
-    #             table, Test Configuration > IoT > Overall Test
+    #             table, Client Connectivity, Test Configuration > IoT > Overall Test
     #             Configuration > Device Summary
     #   Parallel: the same, but Client Connectivity comes once, after all the tests.
     # ------------------------------------------------------------------------------------------------
@@ -2360,6 +2453,17 @@ class Mixed_Traffic(Realm):
                     report.set_custom_html(f"<div class='chart-card'><img src='data:image/png;base64,{image_base64}' alt='' /></div>")
                     report.build_custom()
 
+    def add_wifi_analysis_and_bg_ping_sections(self, report, key):
+        """Client Connectivity of the time key ('1'-'5' for a test of a serial run,
+        'overall' for a parallel run). Connectivity comes from the Ping test when it ran during that time, else from
+        the background ping."""
+        suffix = "_mt_{}".format(key)
+        wifi_bgping_obj = self.wifi_bgping_results.get(key)
+        if self.ping_test_runs_during(key) and self.test_executed('1') and self.ping_test_obj:
+            self.ping_test_obj.add_connectivity_timeline_to_report(report)
+        elif wifi_bgping_obj is not None and getattr(wifi_bgping_obj, 'bg_stats', None):
+            wifi_bgping_obj.add_background_ping_to_report(report, suffix=suffix)
+
     def add_ping_section(self, report):
         self.ping_test_obj.add_verdict_to_report(report, title="Ping Test Verdict")
         self.ping_test_obj.add_results_to_report(report)
@@ -2424,8 +2528,8 @@ class Mixed_Traffic(Realm):
                 {"label": "Polling Interval", "value": self.MULTICAST_POLLING_INTERVAL}]
 
     def add_test_section(self, report, test_id):
-        """One test: heading, verdict, results and table (from the test's own script), and the
-        Test Configuration."""
+        """One test: heading, verdict, results and table (from the test's own script), then in a serial run the
+        Client Connectivity of that test, and the Test Configuration."""
         name, heading = self.TEST_TITLES[test_id]
         self.add_page_break(report)
         report.set_obj_html(_obj_title=heading, _obj="")
@@ -2440,6 +2544,11 @@ class Mixed_Traffic(Realm):
             report.set_custom_html("<p><i>The results of the {} test could not be added to this report, "
                                    "see its own report.</i></p>".format(name))
             report.build_custom()
+        if not self.parallel:
+            try:
+                self.add_wifi_analysis_and_bg_ping_sections(report, test_id)
+            except Exception:
+                logger.exception("The connectivity results of the {} test could not be added to the report".format(name))
         config_items = list(config_items or []) + [{"label": "Test Duration", "value": self.test_duration_text(test_id)}]
         report.build_info_card(title="Test Configuration", items=config_items)
 
@@ -2456,8 +2565,14 @@ class Mixed_Traffic(Realm):
         return devices
 
     def overall_configuration_items(self, iot_summary=None):
-        """Overall Test Configuration card items: DUT, SSID, tests and duration.
+        """Overall Test Configuration card items: DUT, SSID, tests, duration and background ping settings.
         Items without a value (e.g. a DUT that was not given) are left out."""
+        if not self.wifi_analysis_or_bg_ping_enabled() or not self.enable_bg_ping:
+            connectivity = "Ping test" if "1" in self.tests else "Disabled"
+        elif self.parallel or len(self.tests) == 1:
+            connectivity = "Ping test" if "1" in self.tests else "Background ping"
+        else:
+            connectivity = "Ping test (Ping), background ping (other tests)" if "1" in self.tests else "Background ping"
         items = {
             "Test Name": self.test_name or "Mixed Traffic Test",
             "DUT Model": self.dut_model,
@@ -2468,7 +2583,13 @@ class Mixed_Traffic(Realm):
             "Tests": ", ".join(self.TEST_TITLES[test_id][0] for test_id in sorted(self.tests) if test_id in self.TEST_TITLES),
             "Run": "Parallel" if self.parallel else "Serial",
             "Total Duration (HH:MM:SS)": self.time_formate,
+            "Client Connectivity": connectivity,
         }
+        # no background ping runs when the Ping test covers the whole run (parallel with Ping, or only Ping selected)
+        ping_test_covers_run = self.ping_test_runs_during("overall") and (self.parallel or len(self.tests) == 1)
+        if self.wifi_analysis_or_bg_ping_enabled() and self.enable_bg_ping and not ping_test_covers_run:
+            items["Background Ping Target"] = self.bg_ping_target or self.upstream_port
+            items["Background Ping Interval (s)"] = self.bg_ping_interval
         if self.port_reset and self.port_reset_args:
             items["Port Reset Duration (ms)"] = self.port_reset_args.get("duration")
             items["Port Reset Duration Min (ms)"] = self.port_reset_args.get("duration_min")
@@ -2517,6 +2638,11 @@ class Mixed_Traffic(Realm):
             for test_id in sorted(self.tests):
                 if test_id in self.TEST_TITLES and self.test_executed(test_id):
                     self.add_test_section(report, test_id)
+            if self.parallel:
+                try:
+                    self.add_wifi_analysis_and_bg_ping_sections(report, 'overall')
+                except Exception:
+                    logger.exception("The connectivity results of the test could not be added to the report")
         if iot_summary:
             self.build_iot_report_section(report, iot_summary)
         report.build_info_card(title="Overall Test Configuration", items=self.overall_configuration_items(iot_summary))
@@ -2907,6 +3033,14 @@ EXAMPLE:
             --ping_test_duration 1m --qos_test_duration 30s --ftp_test_duration 30s --http_test_duration 30s --multicast_test_duration 30s
             --pre_cleanup --parallel
 
+        # CLI for Mixed Traffic Test: Run with Real Clients with the background ping
+        # (serial: for each test, the Ping test using its own pings; with --parallel: once for the whole run)
+
+            python3 lf_mixed_traffic.py --mgr 192.168.212.100 --tests 1 2 3 --target 10.0.0.10 --ping_interval 5 --upstream_port 1.1.eth1
+            --side_a_min 1000000 --side_b_min 1000000 --traffic_type lf_tcp --tos "VI,VO,BE,BK" --ftp_file_sizes 10MB --direction Download
+            --real --mixed_traffic_loop 1 --ping_test_duration 1m --qos_test_duration 1m --ftp_test_duration 1m --use_default_config
+            --enable_bg_ping --bg_ping_target 1.1.eth1 --bg_ping_interval 1
+
         # CLI for Mixed Traffic Test: Run with Real Clients on 2.4GHz & 5GHz Bands, Single Iteration per Band.
 
             python3 lf_mixed_traffic.py --mgr 192.168.212.100
@@ -3038,6 +3172,22 @@ INCLUDE_IN_README: False
                                'Test arguments to tune batch_size, duration, duration_min, duration_max, etc.')
     optional.add_argument('-pull_report', '--pull_report', default=False, action='store_true',
                           help='pull the Port Reset report from lanforge (by default: False)')
+
+    bg_ping_args = parser.add_argument_group('Background ping')
+    bg_ping_args.add_argument('--enable_bg_ping', '--bg_ping',
+                              dest='enable_bg_ping',
+                              action='store_true',
+                              help='Run a ping on the real clients in the background and report the client connectivity: for each '
+                                   'test in a serial run, once for the whole run with --parallel. The Ping test (test 1) needs no '
+                                   'background ping, its own pings are reported instead')
+    bg_ping_args.add_argument('--bg_ping_target',
+                              type=str,
+                              default=None,
+                              help='IP, host name or LANforge port the background ping should target. Defaults to the upstream port when not given')
+    bg_ping_args.add_argument('--bg_ping_interval',
+                              type=float,
+                              default=1,
+                              help='Packet interval of the background ping in seconds. Defaults to 1')
     # virtual stations
     # optional.add_argument('--start_id',
     #                       help='Specify the station starting id \n e.g: --start_id <value> default 0',
@@ -3558,8 +3708,13 @@ INCLUDE_IN_README: False
                               get_live_view=args.get_live_view,
                               total_floors=args.total_floors,
                               cv_scenario=args.scenario,
+                              enable_bg_ping=args.enable_bg_ping,
+                              bg_ping_target=args.bg_ping_target,
+                              bg_ping_interval=args.bg_ping_interval,
                               # path=path
                               )
+    if args.enable_bg_ping and not args.real:
+        logger.warning("--enable_bg_ping is only supported with real clients (--real), skipping it")
     # pre-cleaning & creating / selecting clients for both real and virtual
     twog_selected_devices, fiveg_selected_devices, sixg_selected_devices = None, None, None
     if args.pre_cleanup:
@@ -4017,6 +4172,8 @@ INCLUDE_IN_README: False
 
                         start_port_reset_after_checkpoints(mixed_obj, port_reset_process, checkpoint_events,
                                                            resume_event, test_processes)
+                        # started after every process: a process must not be forked while the background ping threads run
+                        mixed_obj.start_wifi_analysis_and_bg_ping("overall")
 
                         if "1" in args.tests:
                             mixed_obj.ping_test_obj, mixed_obj.ping_test_status = recv_or_default(
@@ -4038,26 +4195,32 @@ INCLUDE_IN_README: False
                             # the multicast test object cannot be sent back, so only its results come back
                             mixed_obj.multicast_report_data, mixed_obj.multicast_test_status = recv_or_default(
                                 t5_parent, t5, ({}, False), "Multicast test")
+                        mixed_obj.stop_wifi_analysis_and_bg_ping()
                     else:
                         if "1" in args.tests:
-                            mixed_obj.ping_test(ssid=ssid, password=password, security=security, target=args.target,
-                                                interval=args.ping_interval)
+                            with mixed_obj.wifi_analysis_and_bg_ping("1"):
+                                mixed_obj.ping_test(ssid=ssid, password=password, security=security, target=args.target,
+                                                    interval=args.ping_interval)
                         if "2" in args.tests:
-                            mixed_obj.qos_test(ssid=ssid, password=password, security=security, ap_name=args.dut_model,
-                                               upstream=args.upstream_port, tos=args.tos, traffic_type=args.traffic_type,
-                                               side_a_min=args.side_a_min, side_b_min=args.side_b_min,
-                                               side_a_max=args.side_a_max, side_b_max=args.side_b_min)
+                            with mixed_obj.wifi_analysis_and_bg_ping("2"):
+                                mixed_obj.qos_test(ssid=ssid, password=password, security=security, ap_name=args.dut_model,
+                                                   upstream=args.upstream_port, tos=args.tos, traffic_type=args.traffic_type,
+                                                   side_a_min=args.side_a_min, side_b_min=args.side_b_min,
+                                                   side_a_max=args.side_a_max, side_b_max=args.side_b_min)
                         if "3" in args.tests:
-                            mixed_obj.ftp_test(ssid=ssid, password=password, security=security,
-                                               bands=mixed_obj.band,
-                                               directions=args.direction, file_sizes=args.ftp_file_sizes)
+                            with mixed_obj.wifi_analysis_and_bg_ping("3"):
+                                mixed_obj.ftp_test(ssid=ssid, password=password, security=security,
+                                                   bands=mixed_obj.band,
+                                                   directions=args.direction, file_sizes=args.ftp_file_sizes)
                         if "4" in args.tests:
-                            mixed_obj.http_test(ssid=ssid, password=password, security=security,
-                                                http_file_size=args.http_file_size, target_per_ten=args.target_per_ten)
+                            with mixed_obj.wifi_analysis_and_bg_ping("4"):
+                                mixed_obj.http_test(ssid=ssid, password=password, security=security,
+                                                    http_file_size=args.http_file_size, target_per_ten=args.target_per_ten)
                         if "5" in args.tests:
-                            mixed_obj.multicast_test(endp_types=args.mc_traffic_type, mc_tos=args.mc_tos,
-                                                     side_a_min=args.side_a_min_bps, side_b_min=args.side_b_min_bps,
-                                                     side_a_pdu=args.side_a_min_pdu, side_b_pdu=args.side_b_min_pdu)
+                            with mixed_obj.wifi_analysis_and_bg_ping("5"):
+                                mixed_obj.multicast_test(endp_types=args.mc_traffic_type, mc_tos=args.mc_tos,
+                                                         side_a_min=args.side_a_min_bps, side_b_min=args.side_b_min_bps,
+                                                         side_a_pdu=args.side_a_min_pdu, side_b_pdu=args.side_b_min_pdu)
                     collect_port_reset(mixed_obj, port_reset_process, port_reset_parent)
                     # generating overall report
                     mixed_obj.generate_all_report()
@@ -4247,6 +4410,8 @@ INCLUDE_IN_README: False
 
                     start_port_reset_after_checkpoints(mixed_obj, port_reset_process, checkpoint_events,
                                                        resume_event, test_processes)
+                    # started after every process: a process must not be forked while the background ping threads run
+                    mixed_obj.start_wifi_analysis_and_bg_ping("overall")
 
                     if "1" in args.tests:
                         mixed_obj.ping_test_obj, mixed_obj.ping_test_status = recv_or_default(
@@ -4268,6 +4433,7 @@ INCLUDE_IN_README: False
                         # the multicast test object cannot be sent back, so only its results come back
                         mixed_obj.multicast_report_data, mixed_obj.multicast_test_status = recv_or_default(
                             t5_parent, t5, ({}, False), "Multicast test")
+                    mixed_obj.stop_wifi_analysis_and_bg_ping()
                 else:
                     if "1" in args.tests:
                         if mixed_obj.dowebgui:
@@ -4284,8 +4450,9 @@ INCLUDE_IN_README: False
                                     df1 = pd.DataFrame(overall_csv)
                                     df1.to_csv('{}/overall_status.csv'.format(mixed_obj.result_dir), index=False)
                                     mixed_obj.ping_execution = True
-                                    mixed_obj.ping_test(ssid=ssid, password=password, security=security, target=args.target,
-                                                        interval=args.ping_interval, all_bands=True)
+                                    with mixed_obj.wifi_analysis_and_bg_ping("1"):
+                                        mixed_obj.ping_test(ssid=ssid, password=password, security=security, target=args.target,
+                                                            interval=args.ping_interval, all_bands=True)
                             except Exception as e:
                                 logger.info("Error while running for webui during ping execution: {}".format(e))
                             try:
@@ -4297,8 +4464,9 @@ INCLUDE_IN_README: False
                             except Exception as e:
                                 logger.info(e)
                         else:
-                            mixed_obj.ping_test(ssid=ssid, password=password, security=security, target=args.target,
-                                                interval=args.ping_interval, all_bands=True)
+                            with mixed_obj.wifi_analysis_and_bg_ping("1"):
+                                mixed_obj.ping_test(ssid=ssid, password=password, security=security, target=args.target,
+                                                    interval=args.ping_interval, all_bands=True)
                     if "2" in args.tests:
                         if mixed_obj.dowebgui:
                             try:
@@ -4314,10 +4482,11 @@ INCLUDE_IN_README: False
                                     df1 = pd.DataFrame(overall_csv)
                                     df1.to_csv('{}/overall_status.csv'.format(mixed_obj.result_dir), index=False)
                                     mixed_obj.qos_execution = True
-                                    mixed_obj.qos_test(ssid=ssid, password=password, security=security, ap_name=args.dut_model,
-                                                       upstream=args.upstream_port, tos=args.tos, traffic_type=args.traffic_type,
-                                                       side_a_min=args.side_a_min, side_b_min=args.side_b_min,
-                                                       side_a_max=args.side_a_max, side_b_max=args.side_b_min, all_bands=True)
+                                    with mixed_obj.wifi_analysis_and_bg_ping("2"):
+                                        mixed_obj.qos_test(ssid=ssid, password=password, security=security, ap_name=args.dut_model,
+                                                           upstream=args.upstream_port, tos=args.tos, traffic_type=args.traffic_type,
+                                                           side_a_min=args.side_a_min, side_b_min=args.side_b_min,
+                                                           side_a_max=args.side_a_max, side_b_max=args.side_b_min, all_bands=True)
                             except Exception as e:
                                 logger.info("Error while running for webui during qos execution: {}".format(e))
                             try:
@@ -4329,10 +4498,11 @@ INCLUDE_IN_README: False
                             except Exception as e:
                                 logger.info(e)
                         else:
-                            mixed_obj.qos_test(ssid=ssid, password=password, security=security, ap_name=args.dut_model,
-                                               upstream=args.upstream_port, tos=args.tos, traffic_type=args.traffic_type,
-                                               side_a_min=args.side_a_min, side_b_min=args.side_b_min,
-                                               side_a_max=args.side_a_max, side_b_max=args.side_b_min, all_bands=True)
+                            with mixed_obj.wifi_analysis_and_bg_ping("2"):
+                                mixed_obj.qos_test(ssid=ssid, password=password, security=security, ap_name=args.dut_model,
+                                                   upstream=args.upstream_port, tos=args.tos, traffic_type=args.traffic_type,
+                                                   side_a_min=args.side_a_min, side_b_min=args.side_b_min,
+                                                   side_a_max=args.side_a_max, side_b_max=args.side_b_min, all_bands=True)
                     if "3" in args.tests:
                         if mixed_obj.dowebgui:
                             try:
@@ -4348,8 +4518,9 @@ INCLUDE_IN_README: False
                                     df1 = pd.DataFrame(overall_csv)
                                     df1.to_csv('{}/overall_status.csv'.format(mixed_obj.result_dir), index=False)
                                     mixed_obj.ftp_execution = True
-                                    mixed_obj.ftp_test(ssid=ssid, password=password, security=security, bands=Bands,
-                                                       directions=args.direction, file_sizes=args.ftp_file_sizes, all_bands=True)
+                                    with mixed_obj.wifi_analysis_and_bg_ping("3"):
+                                        mixed_obj.ftp_test(ssid=ssid, password=password, security=security, bands=Bands,
+                                                           directions=args.direction, file_sizes=args.ftp_file_sizes, all_bands=True)
                             except Exception as e:
                                 logger.info("Error while running for webui during ftp execution: {}".format(e))
                             try:
@@ -4361,8 +4532,9 @@ INCLUDE_IN_README: False
                             except Exception as e:
                                 logger.info(e)
                         else:
-                            mixed_obj.ftp_test(ssid=ssid, password=password, security=security, bands=Bands,
-                                               directions=args.direction, file_sizes=args.ftp_file_sizes, all_bands=True)
+                            with mixed_obj.wifi_analysis_and_bg_ping("3"):
+                                mixed_obj.ftp_test(ssid=ssid, password=password, security=security, bands=Bands,
+                                                   directions=args.direction, file_sizes=args.ftp_file_sizes, all_bands=True)
                     if "4" in args.tests:
                         if mixed_obj.dowebgui:
                             try:
@@ -4378,9 +4550,10 @@ INCLUDE_IN_README: False
                                     df1 = pd.DataFrame(overall_csv)
                                     df1.to_csv('{}/overall_status.csv'.format(mixed_obj.result_dir), index=False)
                                     mixed_obj.http_execution = True
-                                    mixed_obj.http_test(ssid=ssid, password=password, security=security,
-                                                        http_file_size=args.http_file_size, target_per_ten=args.target_per_ten,
-                                                        all_bands=True)
+                                    with mixed_obj.wifi_analysis_and_bg_ping("4"):
+                                        mixed_obj.http_test(ssid=ssid, password=password, security=security,
+                                                            http_file_size=args.http_file_size, target_per_ten=args.target_per_ten,
+                                                            all_bands=True)
                             except Exception as e:
                                 logger.info("Error while running for webui during http execution: {}".format(e))
                             try:
@@ -4392,9 +4565,10 @@ INCLUDE_IN_README: False
                             except Exception as e:
                                 logger.info(e)
                         else:
-                            mixed_obj.http_test(ssid=ssid, password=password, security=security,
-                                                http_file_size=args.http_file_size, target_per_ten=args.target_per_ten,
-                                                all_bands=True)
+                            with mixed_obj.wifi_analysis_and_bg_ping("4"):
+                                mixed_obj.http_test(ssid=ssid, password=password, security=security,
+                                                    http_file_size=args.http_file_size, target_per_ten=args.target_per_ten,
+                                                    all_bands=True)
                     if "5" in args.tests:
                         if mixed_obj.dowebgui:
                             try:
@@ -4410,10 +4584,11 @@ INCLUDE_IN_README: False
                                     df1 = pd.DataFrame(overall_csv)
                                     df1.to_csv('{}/overall_status.csv'.format(mixed_obj.result_dir), index=False)
                                     mixed_obj.mc_execution = True
-                                    mixed_obj.multicast_test(endp_types=args.mc_traffic_type, mc_tos=args.mc_tos,
-                                                             side_a_min=args.side_a_min_bps, side_b_min=args.side_b_min_bps,
-                                                             side_a_pdu=args.side_a_min_pdu, side_b_pdu=args.side_b_min_pdu,
-                                                             all_bands=True)
+                                    with mixed_obj.wifi_analysis_and_bg_ping("5"):
+                                        mixed_obj.multicast_test(endp_types=args.mc_traffic_type, mc_tos=args.mc_tos,
+                                                                 side_a_min=args.side_a_min_bps, side_b_min=args.side_b_min_bps,
+                                                                 side_a_pdu=args.side_a_min_pdu, side_b_pdu=args.side_b_min_pdu,
+                                                                 all_bands=True)
                             except Exception as e:
                                 logger.info(e)
                             try:
@@ -4425,10 +4600,11 @@ INCLUDE_IN_README: False
                             except Exception as e:
                                 logger.info(e)
                         else:
-                            mixed_obj.multicast_test(endp_types=args.mc_traffic_type, mc_tos=args.mc_tos,
-                                                     side_a_min=args.side_a_min_bps, side_b_min=args.side_b_min_bps,
-                                                     side_a_pdu=args.side_a_min_pdu, side_b_pdu=args.side_b_min_pdu,
-                                                     all_bands=True)
+                            with mixed_obj.wifi_analysis_and_bg_ping("5"):
+                                mixed_obj.multicast_test(endp_types=args.mc_traffic_type, mc_tos=args.mc_tos,
+                                                         side_a_min=args.side_a_min_bps, side_b_min=args.side_b_min_bps,
+                                                         side_a_pdu=args.side_a_min_pdu, side_b_pdu=args.side_b_min_pdu,
+                                                         all_bands=True)
                 collect_port_reset(mixed_obj, port_reset_process, port_reset_parent)
                 iot_summary = None
                 if args.iot_test and args.iot_testname:
