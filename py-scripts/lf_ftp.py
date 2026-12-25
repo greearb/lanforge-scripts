@@ -1734,7 +1734,7 @@ class FtpTest(LFCliBase):
             json.dump(data, file, indent=4)
 
     def get_layer4_report_data(self, fields=('uc-avg', 'uc-max', 'uc-min', 'total-urls',
-                                             'bytes-rd', 'rx rate (1m)')):
+                                             'bytes-rd', 'rx rate (1m)', 'total-err')):
         """Read all report fields for every CX in one layer4 call, in cx_list order (0 if missing)."""
         result = {field: [] for field in fields}
         if not self.cx_list:
@@ -1821,6 +1821,7 @@ class FtpTest(LFCliBase):
             self.uc_min = report_data['uc-min']
             self.url_data = report_data['total-urls']
             self.rx_rate = report_data['rx rate (1m)']
+            self.total_err = report_data['total-err']
             dataset = report_data['bytes-rd']
             self.bytes_rd = [float(f"{(i / 1000000): .4f}") for i in dataset]
             if self.dowebgui == "True":
@@ -2468,8 +2469,6 @@ class FtpTest(LFCliBase):
 
     def build_test_configuration_card(self, test_setup_info, duration, no_of_stations, total_devices="", all_devices_names=None, device_type=None):
         """Builds Test Configuration info card and Device Summary card at the end of the report."""
-        self.report.set_custom_html('<div style="page-break-before: always;"></div>')
-        self.report.build_custom()
 
         formatted_duration = duration
         try:
@@ -2771,9 +2770,6 @@ class FtpTest(LFCliBase):
             categories = ["Disconnected", "Scans", "Association Attempts", "Association Rejected", "Connected"]
             totals = [sum(disconnected), sum(scanning), sum(connect_attempt), sum(association_rejection), sum(connected)]
             colors = ['#e67e22', '#1e824c', '#2980b9', '#8e44ad', '#27ae60']
-
-            report.set_custom_html('<div style="page-break-before: always;"></div>')
-            report.build_custom()
 
             report.set_obj_html(
                 _obj_title="Client Connectivity Event Summary",
@@ -3101,6 +3097,225 @@ class FtpTest(LFCliBase):
         except Exception as e:
             logger.warning("Key findings could not be added to the report: %s", e)
 
+    # OS shown in the report for the OS of a "<eid> <OS> <name>" client entry
+    REPORT_OS_NAMES = {"android": "Android", "Win": "Windows", "Lin": "Linux", "Mac": "Mac"}
+
+    def get_report_clients(self):
+        """(client_list, client_names, device_type) of the report: the "<eid> <OS> <name>" entries (station names for
+        virtual clients), the names shown for them, and the OS of each real device."""
+        if self.clients_type != "Real":
+            stations = list(self.station_list)
+            return stations, stations, ["Virtual"] * len(stations)
+        client_list = self.real_client_list1
+        client_names = [entry.split(" ")[-1] for entry in client_list]
+        device_type = []
+        # real_client_list can be empty when another script runs this test; real_client_list1 has the same entries
+        for entry in (self.real_client_list or self.real_client_list1):
+            os_name = next((name for key, name in self.REPORT_OS_NAMES.items() if key in entry.split(" ")), None)
+            if os_name:
+                device_type.append(os_name)
+        return client_list, client_names, device_type
+
+    def get_ftp_scores(self):
+        """Per-client scores and the overall FTP efficiency and rating of the test."""
+        zero_dl_count = sum(1 for count in self.url_data if int(count) == 0)
+        dl_scores, time_scores, rel_scores, final_pcts, ratings = self.build_ftp_client_scores(
+            self.url_data, self.uc_avg, self.total_err)
+        avg_score_pct = int(round(sum(final_pcts) / len(final_pcts))) if final_pcts else 0
+        overall_rating_label, overall_rating_color = self.classify_score_rating(avg_score_pct)
+        if zero_dl_count > 0 and overall_rating_label == "Excellent":
+            overall_rating_label, overall_rating_color = "Good", "#28a745"
+        return {'zero_dl_count': zero_dl_count, 'dl_scores': dl_scores, 'time_scores': time_scores, 'rel_scores': rel_scores,
+                'final_pcts': final_pcts, 'ratings': ratings, 'avg_score_pct': avg_score_pct,
+                'rating': overall_rating_label, 'color': overall_rating_color}
+
+    def get_verdict_summary(self):
+        """The overall result of the test as {'rating', 'score'}, for a report that sums up several tests (lf_mixed_traffic.py)."""
+        scores = self.get_ftp_scores()
+        return {'rating': scores['rating'], 'score': "{}%".format(scores['avg_score_pct'])}
+
+    def add_verdict_to_report(self, report, title="Overall Test Verdict", platforms=None):
+        """Adds the verdict card (devices, clients with zero downloads, FTP efficiency and rating) and the Key Findings.
+        platforms: the OS of each device, for the Key Findings (default: from the client list)."""
+        _, client_names, device_type = self.get_report_clients()
+        if platforms is None:
+            platforms = device_type
+        scores = self.get_ftp_scores()
+        zero_dl_count, avg_score_pct = scores['zero_dl_count'], scores['avg_score_pct']
+        overall_rating_label, overall_rating_color = scores['rating'], scores['color']
+
+        max_dl_single = max([int(count) for count in self.url_data]) if self.url_data else 0
+
+        # Color-code only the rating text in the Overall Test Verdict card (matching QoS style).
+        _rating_colors = {
+            "Excellent": "#1a7a2e",   # Dark Green
+            "Good": "#4caf50",   # Light Green
+            "Average": "#f0c040",   # Yellow
+            "Acceptable": "#f0c040",  # Yellow
+            "Poor": "#e53935",  # Red
+        }
+        _rating_color = _rating_colors.get(overall_rating_label, overall_rating_color)
+        overall_rating_html = (
+            f"<span style='color:{_rating_color}; font-weight:800;'>{overall_rating_label}</span>"
+        )
+
+        verdict_items = [
+            {"label": "Total Devices Tested", "value": str(len(client_names))},
+            {"label": "Clients with Zero Downloads", "value": str(zero_dl_count)},
+            {"label": "Maximum Downloads (Single Client)", "value": str(max_dl_single)},
+            {"label": "Overall FTP Efficiency", "value": f"{avg_score_pct}%"},
+            {"label": "Overall Rating", "value": overall_rating_html},
+        ]
+        report.build_info_card(
+            title=title,
+            items=verdict_items
+        )
+
+        # Key Findings (QA-format narrative bullets, generated from this test's results)
+        self.add_test_summary_to_report(
+            report,
+            platforms=platforms,
+            url_data=self.url_data,
+            direction="Download",
+            overall_rating=overall_rating_label)
+
+    def add_results_to_report(self, report):
+        """Adds the Test Results: File Download Count and Average File Download Time per Wi-Fi Client graphs."""
+        _, client_names, _ = self.get_report_clients()
+        x_fig_size = 18
+        y_fig_size = len(client_names) * .5 + 4
+
+        # Test Results: File Download Count per Wi-Fi Client
+        report.set_obj_html(
+            _obj_title="Test Results",
+            _obj="")
+        report.build_objective()
+
+        report.set_obj_html(
+            _obj_title="File Download Count per Wi-Fi Client",
+            _obj="The graph below illustrates the number of successful file downloads recorded for each Wi-Fi client "
+                 "during the test. The X-axis represents the total download count, while the Y-axis lists the individual "
+                 "client identifiers.")
+        report.build_objective()
+
+        graph = lf_bar_graph_horizontal(_data_set=[self.url_data],
+                                        _xaxis_name="Number of times file downloaded",
+                                        _yaxis_name="Wireless Clients",
+                                        _yaxis_categories=[str(name) for name in client_names],
+                                        _yaxis_label=[str(name) for name in client_names],
+                                        _yaxis_step=1,
+                                        _yticks_font=8,
+                                        _yticks_rotation=None,
+                                        _graph_title="File Download Count per Wi-Fi Client",
+                                        _title_size=16,
+                                        _figsize=(x_fig_size, y_fig_size),
+                                        _legend_loc="best",
+                                        _legend_box=(1.0, 1.0),
+                                        _color_name=['orange'],
+                                        _show_bar_value=True,
+                                        _enable_csv=False,
+                                        _graph_image_name="Total-url_ftp",
+                                        _color=['#f2994a'],
+                                        _label=['Download'])
+        graph_png = graph.build_bar_graph_horizontal()
+        report.set_graph_image(graph_png)
+        report.move_graph_image()
+        report.build_graph()
+
+        uc_avg_sec = [round(float(avg_time) / 1000.0, 2) for avg_time in self.uc_avg]
+        report.set_obj_html(
+            _obj_title="Average File Download Time per Wi-Fi Client",
+            _obj="The graph below shows the average time taken by each Wi-Fi client to complete a file download "
+                 "during the test. The X-axis represents the average download time, while the Y-axis lists the individual "
+                 "client identifiers.")
+        report.build_objective()
+
+        graph = lf_bar_graph_horizontal(_data_set=[uc_avg_sec],
+                                        _xaxis_name="Average Time Taken to Download file (s)",
+                                        _yaxis_name="Wireless Clients",
+                                        _yaxis_categories=[str(name) for name in client_names],
+                                        _yaxis_label=[str(name) for name in client_names],
+                                        _yaxis_step=1,
+                                        _yticks_font=8,
+                                        _yticks_rotation=None,
+                                        _graph_title="Average File Download Time per Wi-Fi Client",
+                                        _title_size=16,
+                                        _figsize=(x_fig_size, y_fig_size),
+                                        _legend_loc="best",
+                                        _legend_box=(1.0, 1.0),
+                                        _color_name=['steelblue'],
+                                        _show_bar_value=True,
+                                        _enable_csv=False,
+                                        _graph_image_name="ucg-avg_ftp",
+                                        _color=['#2f80ed'],
+                                        _label=['Download'])
+        graph_png = graph.build_bar_graph_horizontal()
+        report.set_graph_image(graph_png)
+        report.move_graph_image()
+        report.build_graph()
+
+    def add_results_table_to_report(self, report, rssi_vals=None):
+        """Adds the Overall Tabular Results for all Wi-Fi Clients (one table per group when groups are given).
+        rssi_vals: RSSI of each client (default: the one generate_report() used, or read again)."""
+        client_list, client_names, _ = self.get_report_clients()
+        if rssi_vals is None:
+            rssi_vals = getattr(self, 'report_rssi_vals', None) or self.get_rssi_data(client_names)
+        scores = self.get_ftp_scores()
+        dl_scores, time_scores, rel_scores = scores['dl_scores'], scores['time_scores'], scores['rel_scores']
+        final_pcts, ratings = scores['final_pcts'], scores['ratings']
+
+        report.set_table_title("Overall Tabular Results for all Wi-Fi Clients")
+        report.build_table_title()
+
+        if self.group_name:
+            for key, val in self.group_device_map.items():
+                if self.expected_passfail_val or self.csv_name:
+                    dataframe = self.generate_dataframe(val, client_list, self.mac_id_list, self.channel_list, self.ssid_list, self.mode_list,
+                                                        self.url_data, self.test_input_list, self.uc_avg, self.bytes_rd, self.rx_rate, self.pass_fail_list, self.total_err)
+                else:
+                    dataframe = self.generate_dataframe(val, client_list, self.mac_id_list, self.channel_list, self.ssid_list,
+                                                        self.mode_list, self.url_data, [], self.uc_avg, self.bytes_rd, self.rx_rate, [], self.total_err)
+
+                if dataframe:
+                    report.set_obj_html("", "Group: {}".format(key))
+                    report.build_objective()
+                    dataframe1 = pd.DataFrame(dataframe)
+                    report.set_table_dataframe(dataframe1)
+                    report.build_table()
+        else:
+            # OS of each row, taken from the same "<eid> <OS> <name>" entries as the Clients column
+            row_device_types = [next((name for key, name in self.REPORT_OS_NAMES.items() if key in entry.split(" ")), "-")
+                                for entry in client_list]
+            # uc_avg is in milliseconds; the report shows seconds
+            avg_download_sec = [round(float(avg_time) / 1000, 2) for avg_time in self.uc_avg]
+            dataframe = {
+                "Clients": client_names,
+                "Device Type": row_device_types,
+                "MAC": self.mac_id_list,
+                "RSSI": rssi_vals,
+                "Channel": self.channel_list,
+                "File Downloads": self.url_data,
+                "Average Download Time (sec)": avg_download_sec,
+                "Bytes-rd (Mega Bytes)": self.bytes_rd,
+                "RX RATE (Mbps)": self.rx_rate,
+                "Failed Urls": self.total_err,
+                "Download Completion Ratio": dl_scores,
+                "Average Download Time Stability": time_scores,
+                "Transfer Reliability (Failures)": rel_scores,
+                "Final Score (%)": final_pcts,
+                "Rating": ratings
+            }
+            if self.expected_passfail_val or self.csv_name:
+                dataframe["Expected output"] = self.test_input_list
+                dataframe["Status"] = self.pass_fail_list
+
+            dataframe1 = pd.DataFrame(dataframe)
+            report.set_table_dataframe(dataframe1)
+            if hasattr(report, 'rating_build_table'):
+                report.rating_build_table("Rating", {label: color for _, label, color in self.SCORE_RATING_BANDS})
+            else:
+                report.build_table()
+
     def generate_report(self, ftp_data, date, input_setup_info, test_rig, test_tag, dut_hw_version,
                         dut_sw_version, dut_model_num, dut_serial_num, test_id, bands,
                         csv_outfile, local_lf_report_dir, _results_dir_name='ftp_test', report_path='', config_devices="", iot_summary=None):
@@ -3330,15 +3545,6 @@ class FtpTest(LFCliBase):
             # =========================================================================
             # MODERN REPORT FOR REAL CLIENTS
             # =========================================================================
-            # --- Page 1: Overall Test Verdict Card ---
-            zero_dl_count = sum(1 for x in self.url_data if int(x) == 0)
-            dl_scores, time_scores, rel_scores, final_pcts, ratings = self.build_ftp_client_scores(
-                self.url_data, self.uc_avg, self.total_err)
-            avg_score_pct = int(round(sum(final_pcts) / len(final_pcts))) if final_pcts else 0
-            overall_rating_label, overall_rating_color = self.classify_score_rating(avg_score_pct)
-            if zero_dl_count > 0 and overall_rating_label == "Excellent":
-                overall_rating_label, overall_rating_color = "Good", "#28a745"
-
             # Hide global table search bar in FTP report (and keep the wide tables inside the page when printing)
             self.report.set_custom_html('<style>.table-search-bar { display: none !important; }'
                                         '@media print { .table-wrap { overflow: visible !important; } '
@@ -3346,119 +3552,19 @@ class FtpTest(LFCliBase):
                                         'table.data-table { font-size: 10px; } table.data-table th, table.data-table td { padding: 4px; } }</style>')
             self.report.build_custom()
 
-            max_dl_single = max([int(x) for x in self.url_data]) if self.url_data else 0
-
-            # Color-code only the rating text in the Overall Test Verdict card (matching QoS style).
-            _rating_colors = {
-                "Excellent": "#1a7a2e",   # Dark Green
-                "Good": "#4caf50",   # Light Green
-                "Average": "#f0c040",   # Yellow
-                "Acceptable": "#f0c040",  # Yellow
-                "Poor": "#e53935",  # Red
-            }
-            _rating_color = _rating_colors.get(overall_rating_label, overall_rating_color)
-            overall_rating_html = (
-                f"<span style='color:{_rating_color}; font-weight:800;'>{overall_rating_label}</span>"
-            )
-
+            # --- Overall Test Verdict Card and Key Findings ---
             if not self.robot_test and not self.do_bandsteering:
-                verdict_items = [
-                    {"label": "Total Devices Tested", "value": str(len(client_names))},
-                    {"label": "Clients with Zero Downloads", "value": str(zero_dl_count)},
-                    {"label": "Maximum Downloads (Single Client)", "value": str(max_dl_single)},
-                    {"label": "Overall FTP Efficiency", "value": f"{avg_score_pct}%"},
-                    {"label": "Overall Rating", "value": overall_rating_html},
-                ]
-                self.report.build_info_card(
-                    title="Overall Test Verdict",
-                    items=verdict_items
-                )
+                self.add_verdict_to_report(self.report, platforms=device_type)
 
-                # Key Findings (QA-format narrative bullets, generated from this test's results)
-                self.add_test_summary_to_report(
-                    self.report,
-                    platforms=device_type,
-                    url_data=self.url_data,
-                    direction="Download",
-                    overall_rating=overall_rating_label)
-
-            # Page 1: Test Results -> File Download Count per Wi-Fi Client
-            self.report.set_obj_html(
-                _obj_title="Test Results",
-                _obj="")
-            self.report.build_objective()
-
-            self.report.set_obj_html(
-                _obj_title="File Download Count per Wi-Fi Client",
-                _obj="The graph below illustrates the number of successful file downloads recorded for each Wi-Fi client "
-                     "during the test. The X-axis represents the total download count, while the Y-axis lists the individual "
-                     "client identifiers.")
-            self.report.build_objective()
-
-            graph = lf_bar_graph_horizontal(_data_set=[self.url_data],
-                                            _xaxis_name="Number of times file downloaded",
-                                            _yaxis_name="Wireless Clients",
-                                            _yaxis_categories=[str(i) for i in client_names],
-                                            _yaxis_label=[str(i) for i in client_names],
-                                            _yaxis_step=1,
-                                            _yticks_font=8,
-                                            _yticks_rotation=None,
-                                            _graph_title="File Download Count per Wi-Fi Client",
-                                            _title_size=16,
-                                            _figsize=(x_fig_size, y_fig_size),
-                                            _legend_loc="best",
-                                            _legend_box=(1.0, 1.0),
-                                            _color_name=['orange'],
-                                            _show_bar_value=True,
-                                            _enable_csv=False,
-                                            _graph_image_name="Total-url_ftp",
-                                            _color=['#f2994a'],
-                                            _label=['Download'])
-            graph_png = graph.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_png)
-            self.report.move_graph_image()
-            self.report.build_graph()
-
-            # --- Page 2: Average File Download Time & Tabular Results ---
-            self.report.set_custom_html('<div style="page-break-before: always;"></div>')
-            self.report.build_custom()
-
-            uc_avg_sec = [round(float(t) / 1000.0, 2) for t in self.uc_avg]
-            self.report.set_obj_html(
-                _obj_title="Average File Download Time per Wi-Fi Client",
-                _obj="The graph below shows the average time taken by each Wi-Fi client to complete a file download "
-                     "during the test. The X-axis represents the average download time, while the Y-axis lists the individual "
-                     "client identifiers.")
-            self.report.build_objective()
-
-            graph = lf_bar_graph_horizontal(_data_set=[uc_avg_sec],
-                                            _xaxis_name="Average Time Taken to Download file (s)",
-                                            _yaxis_name="Wireless Clients",
-                                            _yaxis_categories=[str(i) for i in client_names],
-                                            _yaxis_label=[str(i) for i in client_names],
-                                            _yaxis_step=1,
-                                            _yticks_font=8,
-                                            _yticks_rotation=None,
-                                            _graph_title="Average File Download Time per Wi-Fi Client",
-                                            _title_size=16,
-                                            _figsize=(x_fig_size, y_fig_size),
-                                            _legend_loc="best",
-                                            _legend_box=(1.0, 1.0),
-                                            _color_name=['steelblue'],
-                                            _show_bar_value=True,
-                                            _enable_csv=False,
-                                            _graph_image_name="ucg-avg_ftp",
-                                            _color=['#2f80ed'],
-                                            _label=['Download'])
-            graph_png = graph.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_png)
-            self.report.move_graph_image()
-            self.report.build_graph()
+            # --- Test Results: File Download Count and Average File Download Time per Wi-Fi Client ---
+            self.add_results_to_report(self.report)
 
             if (self.dowebgui and self.get_live_view):
                 self.add_live_view_images_to_report()
 
             rssi_vals = self.get_rssi_data(client_names)
+            # kept for lf_mixed_traffic.py, which adds this table to its own report after the test
+            self.report_rssi_vals = rssi_vals
             if self.expected_passfail_val or self.csv_name:
                 self.get_pass_fail_list(client_list)
 
@@ -3514,59 +3620,7 @@ class FtpTest(LFCliBase):
                     self.report.set_table_dataframe(dataframe1)
                     self.report.build_table()
             else:
-                self.report.set_table_title("Overall Tabular Results for all Wi-Fi Clients")
-                self.report.build_table_title()
-
-                if self.group_name:
-                    for key, val in self.group_device_map.items():
-                        if self.expected_passfail_val or self.csv_name:
-                            dataframe = self.generate_dataframe(val, client_list, self.mac_id_list, self.channel_list, self.ssid_list, self.mode_list,
-                                                                self.url_data, self.test_input_list, self.uc_avg, self.bytes_rd, self.rx_rate, self.pass_fail_list, self.total_err)
-                        else:
-                            dataframe = self.generate_dataframe(val, client_list, self.mac_id_list, self.channel_list, self.ssid_list,
-                                                                self.mode_list, self.url_data, [], self.uc_avg, self.bytes_rd, self.rx_rate, [], self.total_err)
-
-                        if dataframe:
-                            self.report.set_obj_html("", "Group: {}".format(key))
-                            self.report.build_objective()
-                            dataframe1 = pd.DataFrame(dataframe)
-                            self.report.set_table_dataframe(dataframe1)
-                            self.report.build_table()
-                else:
-                    # OS of each row, taken from the same "<eid> <OS> <name>" entries as the Clients column
-                    # (device_type above is built from real_client_list and may not line up row for row).
-                    os_names = {"android": "Android", "Win": "Windows", "Lin": "Linux", "Mac": "Mac"}
-                    row_device_types = [next((os_names[k] for k in os_names if k in entry.split(" ")), "-")
-                                        for entry in client_list]
-                    # uc_avg is in milliseconds; the report shows seconds
-                    avg_download_sec = [round(float(ms) / 1000, 2) for ms in self.uc_avg]
-                    dataframe = {
-                        "Clients": client_names,
-                        "Device Type": row_device_types,
-                        "MAC": self.mac_id_list,
-                        "RSSI": rssi_vals,
-                        "Channel": self.channel_list,
-                        "File Downloads": self.url_data,
-                        "Average Download Time (sec)": avg_download_sec,
-                        "Bytes-rd (Mega Bytes)": self.bytes_rd,
-                        "RX RATE (Mbps)": self.rx_rate,
-                        "Failed Urls": self.total_err,
-                        "Download Completion Ratio": dl_scores,
-                        "Average Download Time Stability": time_scores,
-                        "Transfer Reliability (Failures)": rel_scores,
-                        "Final Score (%)": final_pcts,
-                        "Rating": ratings
-                    }
-                    if self.expected_passfail_val or self.csv_name:
-                        dataframe["Expected output"] = self.test_input_list
-                        dataframe["Status"] = self.pass_fail_list
-
-                    dataframe1 = pd.DataFrame(dataframe)
-                    self.report.set_table_dataframe(dataframe1)
-                    if hasattr(self.report, 'rating_build_table'):
-                        self.report.rating_build_table("Rating", {label: color for _, label, color in self.SCORE_RATING_BANDS})
-                    else:
-                        self.report.build_table()
+                self.add_results_table_to_report(self.report, rssi_vals=rssi_vals)
 
             # To add charging timestamps of robot in report for a continuous robot run
             if self.is_continuous_run:
@@ -3779,8 +3833,6 @@ class FtpTest(LFCliBase):
             self.build_iot_report_section(self.report, iot_summary)
         self.add_wifi_analysis_to_report(self.report)
         # --- Test Configuration ---
-        self.report.set_custom_html('<div style="page-break-before: always;"></div>')
-        self.report.build_custom()
         self.report.build_info_card(
             title="Test Configuration",
             items=[{"label": label, "value": str(value)} for label, value in test_setup_info.items()]
