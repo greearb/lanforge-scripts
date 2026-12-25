@@ -15,9 +15,9 @@ PURPOSE:
         Tune it with --pr_duration/--duration_min/--duration_max/--batch_size and pull the generated report
         with --pull_report.
 
-        With real clients, use --enable_bg_ping to report the client connectivity (ping) during the tests: for each
-        test in a serial run, once for the whole run with --parallel. The Ping test needs no background ping, its own
-        pings are reported instead.
+        With real clients, use --wifi_analysis and --enable_bg_ping to report the Wi-Fi connectivity events and the
+        client connectivity (ping) during the tests: for each test in a serial run, once for the whole run with
+        --parallel. The Ping test needs no background ping, its own pings are reported instead.
 
 EXAMPLE:
 
@@ -40,13 +40,13 @@ EXAMPLE:
             --ping_test_duration 1m --qos_test_duration 30s --ftp_test_duration 30s --http_test_duration 30s --multicast_test_duration 30s
             --pre_cleanup --parallel --test_duration 1m
 
-        # CLI for Mixed Traffic Test: Run with Real Clients with the background ping
+        # CLI for Mixed Traffic Test: Run with Real Clients with the Wi-Fi analysis and the background ping
         # (serial: for each test, the Ping test using its own pings; with --parallel: once for the whole run)
 
             python3 lf_mixed_traffic.py --mgr 192.168.212.100 --tests 1 2 3 --target 10.0.0.10 --ping_interval 5 --upstream_port 1.1.eth1
             --side_a_min 1000000 --side_b_min 1000000 --traffic_type lf_tcp --tos "VI,VO,BE,BK" --ftp_file_sizes 10MB --direction Download
             --real --mixed_traffic_loop 1 --ping_test_duration 1m --qos_test_duration 1m --ftp_test_duration 1m --use_default_config
-            --enable_bg_ping --bg_ping_target 1.1.eth1 --bg_ping_interval 1
+            --wifi_analysis --enable_bg_ping --bg_ping_target 1.1.eth1 --bg_ping_interval 1
 
         # CLI for Mixed Traffic Test: Run with Real Clients on 2.4GHz & 5GHz Bands, Single Iteration per Band.
 
@@ -327,7 +327,8 @@ class Mixed_Traffic(Realm):
                  get_live_view: bool = False,
                  total_floors: int = 0,
                  cv_scenario=None,
-                 # real clients only: background ping while the tests run
+                 # real clients only: Wi-Fi connectivity analysis and background ping while the tests run
+                 wifi_analysis=False,
                  enable_bg_ping=False,
                  bg_ping_target=None,
                  bg_ping_interval=1,
@@ -483,15 +484,16 @@ class Mixed_Traffic(Realm):
         self.rx_rate = []
         self.get_live_view = get_live_view
         self.total_floors = total_floors
-        # Background ping (real clients only): for each test in a serial run, once for all the tests in a parallel
-        # run. When the Ping test runs at the same time, its own pings are the connectivity data and no background
-        # ping is created.
+        # Wi-Fi connectivity analysis and background ping (real clients only): for each test in a serial
+        # run, once for all the tests in a parallel run. When the Ping test runs at the same time, its own pings
+        # are the connectivity data and no background ping is created.
+        self.wifi_analysis = wifi_analysis
         self.enable_bg_ping = enable_bg_ping
         self.bg_ping_target = bg_ping_target
         self.bg_ping_interval = bg_ping_interval
         self.wifi_bgping_obj = None
         self.wifi_bgping_test_id = None
-        # Ping objects (lf_interop_ping.Ping) with the background ping results, by test id ('1'-'5', or 'overall' in a parallel run)
+        # Ping objects (lf_interop_ping.Ping) with the Wi-Fi analysis and background ping results, by test id ('1'-'5', or 'overall' in a parallel run)
         self.wifi_bgping_results = {}
         # multicast result of each client (device name, intended and achieved Mbps, RSSI...), saved for the final report
         self.multicast_report_data = {}
@@ -591,8 +593,8 @@ class Mixed_Traffic(Realm):
         self.report_path = self.lf_report_mt.path_date_time
 
     def wifi_analysis_or_bg_ping_enabled(self):
-        """True when --enable_bg_ping is given with real clients (it is not supported with virtual clients)."""
-        return bool(self.real and self.enable_bg_ping)
+        """True when --wifi_analysis or --enable_bg_ping is given with real clients (they are not supported with virtual clients)."""
+        return bool(self.real and (self.wifi_analysis or self.enable_bg_ping))
 
     def ping_test_runs_during(self, test_id):
         """True when the Ping test's own pings cover the time of test_id ('1'-'5', or 'overall' for a
@@ -600,28 +602,34 @@ class Mixed_Traffic(Realm):
         return test_id == "1" or (test_id == "overall" and "1" in self.tests)
 
     def start_wifi_analysis_and_bg_ping(self, test_id):
-        """Starts the background ping on the real clients, when requested, for
+        """Starts the Wi-Fi connectivity analysis and the background ping on the real clients, as requested, for
         test_id ('1'-'5' in a serial run, 'overall' in a parallel run). Uses lf_interop_ping.Ping, as the individual
         tests do. A problem here is logged and never stops the traffic test."""
         if not self.wifi_analysis_or_bg_ping_enabled():
             return
         devices = list(self.user_query[0]) if self.user_query else []
         if not devices:
-            logger.warning("No real clients found, skipping the background ping")
+            logger.warning("No real clients found, skipping the Wi-Fi analysis and the background ping")
             return
         wifi_bgping_obj = ping_test.Ping(host=self.host, port=self.port, target=self.bg_ping_target or self.upstream_port,
                                          interval=self.bg_ping_interval, sta_list=[], real=True, virtual=False, duration=0,
                                          debug=self.debug)
         wifi_bgping_obj.bg_ping_started = False
-        if self.ping_test_runs_during(test_id):
-            logger.info("The Ping test runs during this time, so its own pings are used and no background ping is started")
-        else:
+        if self.wifi_analysis:
             try:
-                wifi_bgping_obj.bg_ping_started = wifi_bgping_obj.start_background_ping(devices)
-            except (Exception, SystemExit) as error:
-                logger.warning("Background ping could not be started: {}".format(error))
-            if not wifi_bgping_obj.bg_ping_started:
-                self.cleanup_background_ping(wifi_bgping_obj)
+                wifi_bgping_obj.start_wifi_analysis(host=self.host, port=self.port, device_list=devices)
+            except Exception as error:
+                logger.warning("Wi-Fi analysis could not be started: {}".format(error))
+        if self.enable_bg_ping:
+            if self.ping_test_runs_during(test_id):
+                logger.info("The Ping test runs during this time, so its own pings are used and no background ping is started")
+            else:
+                try:
+                    wifi_bgping_obj.bg_ping_started = wifi_bgping_obj.start_background_ping(devices)
+                except (Exception, SystemExit) as error:
+                    logger.warning("Background ping could not be started: {}".format(error))
+                if not wifi_bgping_obj.bg_ping_started:
+                    self.cleanup_background_ping(wifi_bgping_obj)
         self.wifi_bgping_obj, self.wifi_bgping_test_id = wifi_bgping_obj, test_id
 
     def stop_wifi_analysis_and_bg_ping(self):
@@ -636,6 +644,11 @@ class Mixed_Traffic(Realm):
             except (Exception, SystemExit) as error:
                 logger.warning("Background ping results could not be collected: {}".format(error))
             self.cleanup_background_ping(wifi_bgping_obj)
+        if self.wifi_analysis:
+            try:
+                wifi_bgping_obj.stop_wifi_analysis()
+            except Exception as error:
+                logger.warning("Wi-Fi analysis results could not be collected: {}".format(error))
         self.wifi_bgping_results[self.wifi_bgping_test_id] = wifi_bgping_obj
 
     @staticmethod
@@ -648,7 +661,7 @@ class Mixed_Traffic(Realm):
 
     @contextmanager
     def wifi_analysis_and_bg_ping(self, test_id):
-        """Runs the background ping while the tests in the 'with' block run. It is always
+        """Runs the Wi-Fi analysis and the background ping while the tests in the 'with' block run. They are always
         stopped at the end of the block, also when a test fails."""
         self.start_wifi_analysis_and_bg_ping(test_id)
         try:
@@ -2307,9 +2320,9 @@ class Mixed_Traffic(Realm):
     # Mixed traffic report (report_v2). Each test's results are added by the helpers of its own script, so
     # they look the same as in that test's own report.
     #   Serial:   Banner > Test Overview > Overall Test Verdict > Port Reset > for each test: verdict, results,
-    #             table, Client Connectivity, Test Configuration > IoT > Overall Test
+    #             table, Wi-Fi analysis, Client Connectivity, Test Configuration > IoT > Overall Test
     #             Configuration > Device Summary
-    #   Parallel: the same, but Client Connectivity comes once, after all the tests.
+    #   Parallel: the same, but Wi-Fi analysis and Client Connectivity come once, after all the tests.
     # ------------------------------------------------------------------------------------------------
     TEST_TITLES = {'1': ("Ping", "1. Ping Test"),
                    '2': ("QoS", "2. Quality Of Service (QoS) Test"),
@@ -2453,12 +2466,25 @@ class Mixed_Traffic(Realm):
                     report.set_custom_html(f"<div class='chart-card'><img src='data:image/png;base64,{image_base64}' alt='' /></div>")
                     report.build_custom()
 
+    def port_to_name(self):
+        """Device name of each real client port, for the Wi-Fi analysis section."""
+        names = {}
+        for port, device in (getattr(self.base_interop_profile, 'devices_data', None) or {}).items():
+            if isinstance(device, dict):
+                names[port] = device.get('user') or device.get('hostname') or port
+        return names
+
     def add_wifi_analysis_and_bg_ping_sections(self, report, key):
-        """Client Connectivity of the time key ('1'-'5' for a test of a serial run,
+        """Wi-Fi Connectivity Analysis and Client Connectivity of the time key ('1'-'5' for a test of a serial run,
         'overall' for a parallel run). Connectivity comes from the Ping test when it ran during that time, else from
         the background ping."""
         suffix = "_mt_{}".format(key)
+        label = "the whole test" if key == 'overall' else "the {} test".format(self.TEST_TITLES[key][0])
         wifi_bgping_obj = self.wifi_bgping_results.get(key)
+        if wifi_bgping_obj is not None and self.wifi_analysis:
+            ping_test.Ping.build_wifi_analysis_section(report, getattr(wifi_bgping_obj, 'wifi_analysis_stats', None),
+                                                       getattr(wifi_bgping_obj, 'wifi_analysis_log', None), self.port_to_name(),
+                                                       suffix=suffix, test_label=label)
         if self.ping_test_runs_during(key) and self.test_executed('1') and self.ping_test_obj:
             self.ping_test_obj.add_connectivity_timeline_to_report(report)
         elif wifi_bgping_obj is not None and getattr(wifi_bgping_obj, 'bg_stats', None):
@@ -2529,7 +2555,7 @@ class Mixed_Traffic(Realm):
 
     def add_test_section(self, report, test_id):
         """One test: heading, verdict, results and table (from the test's own script), then in a serial run the
-        Client Connectivity of that test, and the Test Configuration."""
+        Wi-Fi analysis and Client Connectivity of that test, and the Test Configuration."""
         name, heading = self.TEST_TITLES[test_id]
         self.add_page_break(report)
         report.set_obj_html(_obj_title=heading, _obj="")
@@ -2565,7 +2591,7 @@ class Mixed_Traffic(Realm):
         return devices
 
     def overall_configuration_items(self, iot_summary=None):
-        """Overall Test Configuration card items: DUT, SSID, tests, duration and background ping settings.
+        """Overall Test Configuration card items: DUT, SSID, tests, duration, Wi-Fi analysis and background ping settings.
         Items without a value (e.g. a DUT that was not given) are left out."""
         if not self.wifi_analysis_or_bg_ping_enabled() or not self.enable_bg_ping:
             connectivity = "Ping test" if "1" in self.tests else "Disabled"
@@ -2583,6 +2609,7 @@ class Mixed_Traffic(Realm):
             "Tests": ", ".join(self.TEST_TITLES[test_id][0] for test_id in sorted(self.tests) if test_id in self.TEST_TITLES),
             "Run": "Parallel" if self.parallel else "Serial",
             "Total Duration (HH:MM:SS)": self.time_formate,
+            "Wi-Fi Analysis": "Enabled" if self.real and self.wifi_analysis else "Disabled",
             "Client Connectivity": connectivity,
         }
         # no background ping runs when the Ping test covers the whole run (parallel with Ping, or only Ping selected)
@@ -3033,13 +3060,13 @@ EXAMPLE:
             --ping_test_duration 1m --qos_test_duration 30s --ftp_test_duration 30s --http_test_duration 30s --multicast_test_duration 30s
             --pre_cleanup --parallel
 
-        # CLI for Mixed Traffic Test: Run with Real Clients with the background ping
+        # CLI for Mixed Traffic Test: Run with Real Clients with the Wi-Fi analysis and the background ping
         # (serial: for each test, the Ping test using its own pings; with --parallel: once for the whole run)
 
             python3 lf_mixed_traffic.py --mgr 192.168.212.100 --tests 1 2 3 --target 10.0.0.10 --ping_interval 5 --upstream_port 1.1.eth1
             --side_a_min 1000000 --side_b_min 1000000 --traffic_type lf_tcp --tos "VI,VO,BE,BK" --ftp_file_sizes 10MB --direction Download
             --real --mixed_traffic_loop 1 --ping_test_duration 1m --qos_test_duration 1m --ftp_test_duration 1m --use_default_config
-            --enable_bg_ping --bg_ping_target 1.1.eth1 --bg_ping_interval 1
+            --wifi_analysis --enable_bg_ping --bg_ping_target 1.1.eth1 --bg_ping_interval 1
 
         # CLI for Mixed Traffic Test: Run with Real Clients on 2.4GHz & 5GHz Bands, Single Iteration per Band.
 
@@ -3172,6 +3199,11 @@ INCLUDE_IN_README: False
                                'Test arguments to tune batch_size, duration, duration_min, duration_max, etc.')
     optional.add_argument('-pull_report', '--pull_report', default=False, action='store_true',
                           help='pull the Port Reset report from lanforge (by default: False)')
+    optional.add_argument('--wifi_analysis', '--wifi-analysis',
+                          dest='wifi_analysis',
+                          action='store_true',
+                          help='Analyze real-client wifi-msgs (connects/disconnects/scans/association rejections) and include '
+                               'the results in the report: for each test in a serial run, once for the whole run with --parallel')
 
     bg_ping_args = parser.add_argument_group('Background ping')
     bg_ping_args.add_argument('--enable_bg_ping', '--bg_ping',
@@ -3708,13 +3740,14 @@ INCLUDE_IN_README: False
                               get_live_view=args.get_live_view,
                               total_floors=args.total_floors,
                               cv_scenario=args.scenario,
+                              wifi_analysis=args.wifi_analysis,
                               enable_bg_ping=args.enable_bg_ping,
                               bg_ping_target=args.bg_ping_target,
                               bg_ping_interval=args.bg_ping_interval,
                               # path=path
                               )
-    if args.enable_bg_ping and not args.real:
-        logger.warning("--enable_bg_ping is only supported with real clients (--real), skipping it")
+    if (args.wifi_analysis or args.enable_bg_ping) and not args.real:
+        logger.warning("--wifi_analysis and --enable_bg_ping are only supported with real clients (--real), skipping them")
     # pre-cleaning & creating / selecting clients for both real and virtual
     twog_selected_devices, fiveg_selected_devices, sixg_selected_devices = None, None, None
     if args.pre_cleanup:
