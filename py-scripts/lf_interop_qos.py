@@ -2907,10 +2907,7 @@ class ThroughputQOS(Realm):
                     if (self.dowebgui and self.get_live_view) or multicast_exists:
                         if not self.robot_test:
                             for image_path in tos_images['BK']:
-                                report.set_custom_html('<div style="page-break-before: always;"></div>')
-                                report.build_custom()
-                                report.set_custom_html(f'<img src="file://{image_path}" style="width: 1200px; height: 800px;"></img>')
-                                report.build_custom()
+                                self.add_live_view_image_to_report(report, image_path, "BK heatmap")
                     individual_avgupload_list = []
                     individual_avgdownload_list = []
                     for i in range(len(individual_upload_list)):
@@ -3047,10 +3044,7 @@ class ThroughputQOS(Realm):
                     if (self.dowebgui and self.get_live_view) or multicast_exists:
                         if not self.robot_test:
                             for image_path in tos_images['BE']:
-                                report.set_custom_html('<div style="page-break-before: always;"></div>')
-                                report.build_custom()
-                                report.set_custom_html(f'<img src="file://{image_path}" style="width: 1200px; height: 800px;"></img>')
-                                report.build_custom()
+                                self.add_live_view_image_to_report(report, image_path, "BE heatmap")
                     individual_avgupload_list = []
                     individual_avgdownload_list = []
                     for i in range(len(individual_upload_list)):
@@ -3185,10 +3179,7 @@ class ThroughputQOS(Realm):
                     if (self.dowebgui and self.get_live_view) or multicast_exists:
                         if not self.robot_test:
                             for image_path in tos_images['VI']:
-                                report.set_custom_html('<div style="page-break-before: always;"></div>')
-                                report.build_custom()
-                                report.set_custom_html(f'<img src="file://{image_path}" style="width: 1200px; height: 800px;"></img>')
-                                report.build_custom()
+                                self.add_live_view_image_to_report(report, image_path, "VI heatmap")
                     individual_avgupload_list = []
                     individual_avgdownload_list = []
                     for i in range(len(individual_upload_list)):
@@ -3323,10 +3314,7 @@ class ThroughputQOS(Realm):
                     if (self.dowebgui and self.get_live_view) or multicast_exists:
                         if not self.robot_test:
                             for image_path in tos_images['VO']:
-                                report.set_custom_html('<div style="page-break-before: always;"></div>')
-                                report.build_custom()
-                                report.set_custom_html(f'<img src="file://{image_path}" style="width: 1200px; height: 800px;"></img>')
-                                report.build_custom()
+                                self.add_live_view_image_to_report(report, image_path, "VO heatmap")
                     individual_avgupload_list = []
                     individual_avgdownload_list = []
                     for i in range(len(individual_upload_list)):
@@ -3410,10 +3398,7 @@ class ThroughputQOS(Realm):
                 if not self.robot_test:
                     for _floor, rssi_image_path in rssi_images.items():
                         if os.path.exists(rssi_image_path):
-                            report.set_custom_html('<div style="page-break-before: always;"></div>')
-                            report.build_custom()
-                            report.set_custom_html(f'<img src="file://{rssi_image_path}" style="width: 1000px; height: 800px;"></img>')
-                            report.build_custom()
+                            self.add_live_view_image_to_report(report, rssi_image_path, "RSSI heatmap")
         else:
             print("No individual graph to generate.")
         # storing overall throughput CSV in the report directory
@@ -3579,9 +3564,9 @@ class ThroughputQOS(Realm):
                                    "closed before it was uploaded.</i></p>".format(title))
             report.build_custom()
             return
-        # the chart-card style sizes the image for the screen and for the PDF page
+        # max-width keeps a wide image inside the page
         report.set_custom_html("<div class='chart-card' style='page-break-before: always;'>"
-                               "<img src='data:image/png;base64,{}' alt='{}' /></div>".format(image_base64, title))
+                               "<img src='data:image/png;base64,{}' alt='{}' style='max-width: 100%;' /></div>".format(image_base64, title))
         report.build_custom()
 
     def generate_report_for_robo(self, coordinate_list=None, angle_list=None, passed_coordinates=None):
