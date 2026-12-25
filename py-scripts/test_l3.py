@@ -7180,6 +7180,15 @@ class L3VariableTime(Realm):
             rating_colors.append(color)
         return dl_scores, ratings, rating_colors
 
+    def get_verdict_summary(self, client_rows):
+        """The overall result of the multicast test as {'rating', 'score'} (score: the overall load achievement),
+        for a report that sums up several tests (lf_mixed_traffic.py). client_rows: the rows of the report."""
+        dl_scores, _, _ = self.build_multicast_client_scores([row['intended_dl_mbps'] for row in client_rows],
+                                                             [row['achieved_dl_mbps'] for row in client_rows])
+        average_dl_score = round(sum(dl_scores) / len(dl_scores), 2) if dl_scores else 0.0
+        rating, _ = self._classify_score_rating(average_dl_score)
+        return {'rating': rating, 'score': "{}%".format(average_dl_score)}
+
     def _mc_endp_port(self, endp_name, eid):
         """Device port ('1.65.wlan0') of a multicast endpoint: from the map filled while monitoring,
         else resource from its eid and port from its name (MLT-mrx-<tos>-<port>-<n>), as
@@ -7667,6 +7676,8 @@ class L3VariableTime(Realm):
         report = self._prepare_multicast_report(title)
         client_rows = self._multicast_client_rows()
         unique_clients = self._unique_multicast_clients(client_rows)
+        # kept for lf_mixed_traffic.py, which adds the results to its own report after the test
+        self.report_client_rows, self.report_unique_clients = client_rows, unique_clients
 
         # Heatmaps from the WebGUI (Testhouse scenario run)
         if self.dowebgui and self.get_live_view:
