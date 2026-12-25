@@ -158,11 +158,11 @@ INCLUDE_IN_README: False
 """
 import argparse
 import asyncio
+import base64
 import http.client
 import importlib
 import json
 import logging
-import platform
 import sys
 import os
 import requests
@@ -186,8 +186,8 @@ realm = importlib.import_module("py-json.realm")
 LFCliBase = realm.LFCliBase
 Realm = realm.Realm
 lf_kpi_csv = importlib.import_module("py-scripts.lf_kpi_csv")
-lf_graph = importlib.import_module("py-scripts.lf_graph")
-lf_report_pdf = importlib.import_module("py-scripts.lf_report")
+# Modern reporting (report_v2): the report module the individual tests (ping, QoS, FTP, HTTP, multicast) use
+lf_report_v2 = importlib.import_module("py-scripts.report_v2.lf_report_v2")
 lf_cleanup = importlib.import_module("py-scripts.lf_cleanup")
 LFUtils = importlib.import_module("py-json.LANforge.LFUtils")
 lf_logger_config = importlib.import_module("py-scripts.lf_logger_config")
@@ -225,6 +225,16 @@ def add_ports_in_port_reset_args(sta_list, port_reset_args):
     for idx in range(len(sta_list)):
         port_reset_args["sel_port-{}".format(idx + 1)] = sta_list[idx]
     return port_reset_args
+
+
+class MulticastReportResults(multicast_test.L3VariableTime):
+    """test_l3.py's report functions, without starting a multicast test.
+    In a parallel run the multicast test object cannot be sent back from its process (it holds open files),
+    so only its results come back, and these functions add them to the mixed traffic report."""
+
+    def __init__(self):
+        # holds no test state, so L3VariableTime.__init__ (which connects to the LANforge) is not called
+        pass
 
 
 class Mixed_Traffic(Realm):
@@ -456,6 +466,8 @@ class Mixed_Traffic(Realm):
         self.rx_rate = []
         self.get_live_view = get_live_view
         self.total_floors = total_floors
+        # multicast result of each client (device name, intended and achieved Mbps, RSSI...), saved for the final report
+        self.multicast_report_data = {}
         if self.dowebgui:
             self.stopped = False
             self.ping_execution = False
@@ -545,11 +557,11 @@ class Mixed_Traffic(Realm):
     def report_obj(self, band, path):
         if band is None:
             band = 'all'
-        self.lf_report_mt = lf_report_pdf.lf_report(_output_pdf=f"mixed_traffic_test_{band}.pdf",
-                                                    _output_html=f"mixed_traffic_test_{band}.html",
-                                                    _path=path,
-                                                    _results_dir_name=f"Mixed_Traffic_Test_Report_{band}")
-        self.report_path = self.lf_report_mt.get_path_date_time()
+        self.lf_report_mt = lf_report_v2.lf_report(_output_pdf=f"mixed_traffic_test_{band}.pdf",
+                                                   _output_html=f"mixed_traffic_test_{band}.html",
+                                                   _path=path,
+                                                   _results_dir_name=f"Mixed_Traffic_Test_Report_{band}")
+        self.report_path = self.lf_report_mt.path_date_time
 
     def pre_cleanup(self):  # cleaning pre-existing stations and cross connections
         if not self.real:
@@ -1131,6 +1143,9 @@ class Mixed_Traffic(Realm):
                     band = ''
                 else:
                     band = '_' + self.band
+                # the same (modern) report as a standalone lf_interop_qos.py run with real clients
+                self.qos_test_obj.real_modern = True
+                self.qos_test_obj.num_stations = len(self.user_query[0])
                 # included average download and upload values in the report
                 self.qos_test_obj.generate_report(data=self.data,
                                                   input_setup_info={"contact": "support@candelatech.com"},
@@ -1689,18 +1704,20 @@ class Mixed_Traffic(Realm):
 
             test_rig = "CT-ID-004"
             test_tag = "test_l3"
-            dut_hw_version = "AXE11000"
-            dut_sw_version = "3.0.0.4.386_44266"
-            dut_model_num = "1.0"
-            dut_serial_num = "123456"
+            # the report leaves out the DUT details that are empty
+            dut_hw_version = ""
+            dut_sw_version = self.dut_firmware
+            dut_model_num = self.dut_model
+            dut_serial_num = ""
             test_id = "test l3"
             if all_bands:
                 band = ''
             else:
                 band = '_' + self.band
-            report = lf_report_pdf.lf_report(_path=self.report_path, _results_dir_name=f"Multicast_Test{band}",
-                                             _output_html=f"multicast_test{band}.html",
-                                             _output_pdf=f"multicast_test{band}.pdf")
+            # the same (modern) report as a standalone test_l3.py multicast run
+            report = lf_report_v2.lf_report(_path=self.report_path, _results_dir_name=f"Multicast_Test{band}",
+                                            _output_html=f"multicast_test{band}.html",
+                                            _output_pdf=f"multicast_test{band}.pdf")
             kpi_path = self.report_path
             logger.info("Report and kpi_path :{kpi_path}".format(kpi_path=kpi_path))
             kpi_csv = lf_kpi_csv.lf_kpi_csv(_kpi_path=kpi_path,
@@ -1714,11 +1731,12 @@ class Mixed_Traffic(Realm):
 
             current_time = time.strftime("%Y-%m-%d-%H-%M-%S", time.localtime())
             csv_outfile = "_{}-test_l3.csv".format(current_time)
-            csv_outfile = report.file_add_path(csv_outfile)
+            csv_outfile = os.path.join(report.path_date_time, csv_outfile)
             logger.info("csv output file : {}".format(csv_outfile))
 
             # TODO: Add try/except if fails
             self.multicast_test_obj = multicast_test.L3VariableTime(endp_types=self.endp_types,
+                                                                    real=self.real,
                                                                     args="",
                                                                     tos=self.mc_tos,
                                                                     side_b=self.upstream_port,
@@ -1746,7 +1764,7 @@ class Mixed_Traffic(Realm):
                                                                     atten_vals=[-1],
                                                                     number_template="00",
                                                                     test_duration=str(self.multicast_test_duration) + "s",
-                                                                    polling_interval="5s",
+                                                                    polling_interval=self.MULTICAST_POLLING_INTERVAL,
                                                                     lfclient_host=self.host,
                                                                     lfclient_port=self.port,
                                                                     debug=True,
@@ -1816,28 +1834,24 @@ class Mixed_Traffic(Realm):
                 logger.critical("build step failed")
                 logger.critical(self.multicast_test_obj.get_fail_message())
                 if (conn):
-                    conn.send([[], [], False])
+                    conn.send([{}, False])
                 return
             logger.info("Start the Multicast test")
             # TODO: Check return value of start()
             self.multicast_test_obj.start(False, checkpoint_event=checkpoint_event, resume_event=resume_event)
             # csv_results_file = self.multicast_test_obj.get_results_csv()
             self.multicast_test_obj.get_results_csv()
-            report.set_title("Multicast Test")
-            report.build_banner_cover()
-            report.start_content_div2()
             # set dut information for reporting
             self.multicast_test_obj.set_dut_info(dut_model_num=dut_model_num, dut_hw_version=dut_hw_version,
                                                  dut_sw_version=dut_sw_version, dut_serial_num=dut_serial_num)
             self.multicast_test_obj.set_report_obj(report=report)
-            # generate report
-            self.multicast_test_obj.generate_report()
-            # generate html and pdf
-            report.write_report_location()
-            report.write_html_with_timestamp()
-            report.write_index_html()
-            if platform.system() == 'Linux':
-                report.write_pdf_with_timestamp(_page_size='A3', _orientation='Landscape')
+            # generate the multicast report (HTML and PDF), as test_l3.py does
+            self.multicast_test_obj.generate_multicast_report()
+            # the client rows of that report, for the mixed traffic report
+            self.multicast_report_data = {
+                'client_rows': list(getattr(self.multicast_test_obj, 'report_client_rows', None) or []),
+                'unique_clients': list(getattr(self.multicast_test_obj, 'report_unique_clients', None) or []),
+            }
 
             if not self.multicast_test_obj.passes():
                 logger.warning("Multicast test completed with failures")
@@ -1846,63 +1860,14 @@ class Mixed_Traffic(Realm):
             self.multicast_test_obj.multicast_profile.cleanup()
             if self.multicast_test_obj.passes():
                 logger.info("Multicast Test passed. All connections showed an increase in received bytes")
-            tos_list = ['VI', 'VO', 'BK', 'BE']
-            for tos in tos_list:
-                if (tos != mc_tos):
-                    self.multicast_test_obj.client_dict_A[tos]['ul_A'] = None
-                    self.multicast_test_obj.client_dict_A[tos]['dl_A'] = None
-
-                    self.multicast_test_obj.client_dict_B[tos]['ul_B'] = None
-                    self.multicast_test_obj.client_dict_B[tos]['dl_B'] = None
-
             self.multicast_test_status = True
             if (conn):
-                conn.send(
-                    [
-                        self.multicast_test_obj.client_dict_A,
-                        self.multicast_test_obj.client_dict_B,
-                        True
-                    ]
-                )
+                conn.send([self.multicast_report_data, True])
         except Exception as e:
             # traceback.print_exc()
             logging.exception(e)
             if (conn):
-                conn.send(
-                    [
-                        [],
-                        [],
-                        False
-                    ]
-                )
-
-    def build_http_graph(self, dataset, xaxis_name, graph_title, graph_image_name, color, what):
-        """Build a legacy PNG bar graph of per-client HTTP results for the combined mixed traffic report."""
-        if self.http_obj.client_type == "Real":
-            clients = self.http_obj.devices_list
-        else:
-            clients = self.http_obj.station_list[0]
-        dataset = self.http_obj.align_to_labels(dataset, clients, what)
-        graph = lf_graph.lf_bar_graph_horizontal(_data_set=[dataset],
-                                                 _xaxis_name=xaxis_name,
-                                                 _yaxis_name="Client names",
-                                                 _yaxis_categories=[i for i in clients],
-                                                 _yaxis_label=[i for i in clients],
-                                                 _yaxis_step=1,
-                                                 _yticks_font=8,
-                                                 _yticks_rotation=None,
-                                                 _graph_title=graph_title,
-                                                 _title_size=16,
-                                                 _figsize=(18, len(clients) * .5 + 4),
-                                                 _legend_loc="best",
-                                                 _legend_box=(1.0, 1.0),
-                                                 _color_name=[color],
-                                                 _show_bar_value=True,
-                                                 _enable_csv=True,
-                                                 _graph_image_name=graph_image_name, _color_edge=['black'],
-                                                 _color=[color],
-                                                 _label=['Download'])
-        return graph.build_bar_graph_horizontal()
+                conn.send([{}, False])
 
     def reached_checkpoint(self, test_label, checkpoint_event=None, resume_event=None):
         """Signal CXs started, then wait to continue. No-op unless --port_reset runs with --parallel."""
@@ -1931,7 +1896,7 @@ class Mixed_Traffic(Realm):
                                                                         duration="",
                                                                         upload_speed="",
                                                                         download_speed="",
-                                                                        dut=self.dut_model,
+                                                                        dut=self.dut_model or "Test_DUT",
                                                                         pull_report=self.pull_report,
                                                                         local_lf_report_dir=self.report_path,
                                                                         port_reset_args=port_reset_args)
@@ -2055,6 +2020,18 @@ class Mixed_Traffic(Realm):
                         'ssid': (details.get('ssid') or '').strip(),
                     }
         return ports
+
+    def connected_ssids(self):
+        """The SSID(s) the clients of the test are connected to, as LANforge reports them (e.g. 'ssid_2g, ssid_5g'), or ''."""
+        clients = self.user_query[0] if self.real else self.station_list
+        try:
+            ports = self._sta_port_fields()
+        except Exception as error:
+            logger.warning("The SSID of the clients could not be read: {}".format(error))
+            return ''
+        ssids = {ports[client]['ssid'] for client in clients if client in ports}
+        # a client with no SSID can be reported as '-', 'NA' or '<unknown ssid>'
+        return ', '.join(sorted(ssid for ssid in ssids if ssid not in ('', '-', 'NA') and not ssid.startswith('<')))
 
     def _real_device_resources(self):
         """Resource ids ('shelf.resource') of real devices, i.e. not running ct-kernel."""
@@ -2233,734 +2210,323 @@ class Mixed_Traffic(Realm):
             return 'wpa_enable'
         return None
 
-    def generate_all_report(self, iot_summary=None):
-        logger.info("Generate the Mixed Traffic report with all tests")
-        mode = "Parallel" if self.parallel else "Serial"
-        title = "Mixed Traffic Test Including IoT Devices" if iot_summary else "Mixed Traffic Test"
-        self.lf_report_mt.set_title(f"{title} ({mode})")
-        self.lf_report_mt.build_banner()
-        virtual_sta_count = len(self.station_list)
-        windows_count = self.base_interop_profile.windows
-        linux_count = self.base_interop_profile.linux
-        mac_count = self.base_interop_profile.mac
-        android_count = self.base_interop_profile.android
-        ios_count = self.base_interop_profile.ios
-        test_setup_info = {
+    # ------------------------------------------------------------------------------------------------
+    # Mixed traffic report (report_v2). Each test's results are added by the helpers of its own script, so
+    # they look the same as in that test's own report.
+    #   Serial:   Banner > Test Overview > Overall Test Verdict > Port Reset > for each test: verdict, results,
+    #             table, Test Configuration > IoT > Overall Test
+    #             Configuration > Device Summary
+    #   Parallel: the same, but Client Connectivity comes once, after all the tests.
+    # ------------------------------------------------------------------------------------------------
+    TEST_TITLES = {'1': ("Ping", "1. Ping Test"),
+                   '2': ("QoS", "2. Quality Of Service (QoS) Test"),
+                   '3': ("FTP", "3. File Transfer Protocol (FTP) Test"),
+                   '4': ("HTTP", "4. Hyper Text Transfer Protocol (HTTP) Test"),
+                   '5': ("Multicast", "5. Multicast Test")}
+    # what the Value column of the Overall Test Verdict table is, the label each test's own verdict card uses
+    TEST_METRICS = {'1': "Overall Ping Score",
+                    '2': "Priority Score",
+                    '3': "Overall FTP Efficiency",
+                    '4': "Overall HTTP Efficiency",
+                    '5': "Overall Load Achievement"}
+    MULTICAST_POLLING_INTERVAL = "5s"
+    RATING_COLORS = {"Excellent": "#1e7e34", "Good": "#28a745", "Average": "#f1c40f", "Poor": "#e74c3c",
+                     "Insufficient Data": "#757575", "Not Rated": "#757575"}
+
+    def test_executed(self, test_id):
+        """True when test test_id ('1'-'5') was selected and completed."""
+        status = {'1': self.ping_test_status, '2': self.qos_test_status, '3': self.ftp_test_status,
+                  '4': self.http_test_status, '5': self.multicast_test_status}[test_id]
+        return test_id in self.tests and bool(status)
+
+    def test_duration_text(self, test_id):
+        """Duration of test test_id as shown in the report (all the tests share --test_duration when it is given)."""
+        if self.test_duration:
+            seconds = self.test_duration
+        else:
+            seconds = {'1': self.ping_test_duration, '2': self.qos_test_duration, '3': self.ftp_test_duration,
+                       '4': self.http_test_duration, '5': self.multicast_test_duration}[test_id]
+        if test_id == '2' and self.qos_serial_run:
+            seconds = seconds * len(self.qos_tos_list)
+        return self.convert_seconds(seconds)
+
+    def report_qos_obj(self):
+        """The QoS test object: lf_interop_qos for real clients, throughput_qos for virtual stations."""
+        return self.qos_test_obj if self.real else self.throughput_qos_obj
+
+    def test_verdict_summary(self, test_id):
+        """{'rating', 'score'} of an executed test, from the test's own get_verdict_summary().
+        Virtual QoS has no rating or priority score (N/A)."""
+        if test_id == '1':
+            return self.ping_test_obj.get_verdict_summary()
+        if test_id == '2':
+            if not self.real:
+                return {'rating': "N/A", 'score': "-"}
+            return self.qos_test_obj.get_verdict_summary(self.data_set)
+        if test_id == '3':
+            return self.ftp_test_obj.get_verdict_summary()
+        if test_id == '4':
+            self.http_obj.prepare_real_report_data(self.dataset, self.dataset2)
+            return self.http_obj.get_verdict_summary()
+        return MulticastReportResults().get_verdict_summary(self.multicast_report_data.get('client_rows') or [])
+
+    def add_page_break(self, report):
+        report.set_custom_html('<div style="page-break-before: always;"></div>')
+        report.build_custom()
+
+    def add_overall_verdict(self, report):
+        """Overall Test Verdict: one row per selected test with its status, duration, main metric (the label of the
+        test's own verdict card), the value of that metric in % and the test's rating."""
+        rows = []
+        for test_id in sorted(self.tests):
+            if test_id not in self.TEST_TITLES:
+                continue
+            name = self.TEST_TITLES[test_id][0]
+            row = {"Test": name + " Test", "Status": "Not Executed", "Duration": "-", "Metric": "-", "Value": "-", "Rating": "-"}
+            if self.test_executed(test_id):
+                row["Status"] = "Executed"
+                row["Duration"] = self.test_duration_text(test_id)
+                try:
+                    summary = self.test_verdict_summary(test_id)
+                    if summary['score'] != "-":
+                        row["Metric"] = self.TEST_METRICS[test_id]
+                    row["Value"], row["Rating"] = summary['score'], summary['rating']
+                except Exception as error:
+                    logger.warning("The rating of the {} test could not be worked out: {}".format(name, error))
+            rows.append(row)
+        report.set_obj_html(_obj_title="Overall Test Verdict",
+                            _obj="The main result and rating of each test, as given in the verdict of that test's own report.")
+        report.build_objective()
+        report.set_table_dataframe(pd.DataFrame(rows))
+        report.rating_build_table("Rating", self.RATING_COLORS)
+
+    def add_port_reset_section(self, report):
+        """Port Reset stats (the KPI chart of the Port Reset report), or why they are missing."""
+        if not (self.port_reset and self.port_reset_args):
+            return
+        port_reset_lf_report_dir = getattr(self.port_reset_test_obj, 'lf_report_dir', None)
+        missing_reason = None
+        if not self.port_reset_test_status:
+            missing_reason = "The Port Reset test did not complete; see the console log for the error."
+        elif not port_reset_lf_report_dir:
+            missing_reason = "The Port Reset test ended without LANforge reporting a report location."
+        elif not self.pull_report:
+            missing_reason = ("The Port Reset report was left on LANforge at {}; run with --pull_report "
+                              "to include its stats here.".format(port_reset_lf_report_dir))
+        if missing_reason:
+            logger.error("Port Reset stats are not in the report: {}".format(missing_reason))
+            report.set_obj_html(_obj_title="Port Reset Test", _obj=missing_reason)
+            report.build_objective()
+            return
+        port_reset_report_dir = os.path.join(self.report_path, os.path.basename(port_reset_lf_report_dir))
+        port_reset_kpi_image = None
+        if os.path.isdir(port_reset_report_dir):
+            for fname in sorted(os.listdir(port_reset_report_dir)):
+                if fname.lower().endswith(".png") and "kpi" in fname.lower() and "print" not in fname.lower():
+                    port_reset_kpi_image = os.path.join(port_reset_report_dir, fname)
+                    break
+        if not port_reset_kpi_image:
+            logger.warning("Port Reset KPI image not found in {}".format(port_reset_report_dir))
+            report.set_obj_html(_obj_title="Port Reset Test",
+                                _obj="The Port Reset report was pulled, but no KPI chart was found in {}.".format(port_reset_report_dir))
+            report.build_objective()
+            return
+        report.set_obj_html(_obj_title="Port Reset Stats", _obj="")
+        report.build_objective()
+        port_reset_image_name = os.path.basename(port_reset_kpi_image)
+        shutil.copy(port_reset_kpi_image, os.path.join(report.path_date_time, port_reset_image_name))
+        report.set_graph_image(port_reset_image_name)
+        report.build_graph()
+
+    def add_live_view_images(self, report, image_names, timeout=60):
+        """Heatmap images of the WebGUI live view (testhouse), one set per floor. image_names are the file
+        names without their "_<floor>.png" ending."""
+        if not (self.dowebgui and self.get_live_view):
+            return
+        for floor in range(int(self.total_floors)):
+            image_paths = [os.path.join(self.result_dir, "live_view_images", f"{name}_{floor + 1}.png") for name in image_names]
+            start_time = time.time()
+            while not all(os.path.exists(path) for path in image_paths):
+                if time.time() - start_time > timeout:
+                    logger.warning("Timeout: live view images for floor {} not found within {} seconds".format(floor + 1, timeout))
+                    break
+                time.sleep(1)
+            for image_path in image_paths:
+                if os.path.exists(image_path):
+                    self.add_page_break(report)
+                    # embedded, so that it also shows when the HTML report is opened from the WebGUI
+                    with open(image_path, "rb") as image_file:
+                        image_base64 = base64.b64encode(image_file.read()).decode("ascii")
+                    report.set_custom_html(f"<div class='chart-card'><img src='data:image/png;base64,{image_base64}' alt='' /></div>")
+                    report.build_custom()
+
+    def add_ping_section(self, report):
+        self.ping_test_obj.add_verdict_to_report(report, title="Ping Test Verdict")
+        self.ping_test_obj.add_results_to_report(report)
+        self.add_live_view_images(report, [f"{self.test_name}_ping_packet_sent", f"{self.test_name}_ping_packet_recv",
+                                           f"{self.test_name}_ping_packet_loss"], timeout=120)
+        self.ping_test_obj.add_results_table_to_report(report, report_path=self.report_path)
+        # from the test object: in a parallel run the test ran in another process
+        return [{"label": "Website / IP", "value": self.ping_test_obj.target},
+                {"label": "Ping Interval (s)", "value": self.ping_test_obj.interval}]
+
+    def add_qos_section(self, report):
+        qos_obj = self.report_qos_obj()
+        # Helpful for testhouse when both QoS and multicast are checked, to avoid generating redundant RSSI heatmaps.
+        multicast_exists = "5" in self.tests and self.get_live_view
+        if self.real:
+            qos_obj.add_verdict_to_report(report, self.data_set, self.load, title="QoS Test Verdict")
+            qos_obj.add_results_to_report(report, self.data_set)
+            qos_obj.generate_individual_graph(self.res, report, qos_obj.connections_download_avg, qos_obj.connections_upload_avg,
+                                              qos_obj.avg_drop_a, qos_obj.avg_drop_b, self.total_floors, multicast_exists)
+        else:
+            report.set_table_title("Overall observed average {} throughput for all TOS i.e BK | BE | Video (VI) | Voice (VO)"
+                                   .format(qos_obj.direction.lower()))
+            report.build_table_title()
+            report.set_table_dataframe(pd.DataFrame(self.res["throughput_table_df"]))
+            report.build_table()
+            qos_obj.generate_individual_graph(self.res, report)
+        return [{"label": "Protocol", "value": qos_obj.traffic_type.strip("lf_").upper()},
+                {"label": "Traffic Direction", "value": qos_obj.direction},
+                {"label": "Type of Service (ToS)", "value": ", ".join(str(tos) for tos in self.qos_tos_list)},
+                {"label": "Per ToS Load", "value": self.load}]
+
+    def add_ftp_section(self, report):
+        self.ftp_test_obj.add_verdict_to_report(report, title="FTP Test Verdict")
+        self.ftp_test_obj.add_results_to_report(report)
+        self.add_live_view_images(report, [f"ftp_{self.test_name}"])
+        self.ftp_test_obj.add_results_table_to_report(report)
+        return [{"label": "Traffic Direction", "value": self.ftp_test_obj.direction},
+                {"label": "File Size", "value": self.ftp_test_obj.file_size},
+                {"label": "File Location", "value": "/home/lanforge"}]
+
+    def add_http_section(self, report):
+        # its report data was prepared by test_verdict_summary(), for the Overall Test Verdict
+        self.http_obj.add_verdict_to_report(report, title="HTTP Test Verdict")
+        self.http_obj.add_results_to_report(report)
+        self.add_live_view_images(report, [f"http_{self.test_name}"])
+        self.http_obj.add_results_table_to_report(report)
+        return [{"label": "Traffic Direction", "value": "Download"},
+                {"label": "File Size", "value": self.http_obj.file_size},
+                {"label": "File Location", "value": "/usr/local/lanforge/nginx/html"}]
+
+    def add_multicast_section(self, report):
+        client_rows = self.multicast_report_data.get('client_rows') or []
+        unique_clients = self.multicast_report_data.get('unique_clients') or []
+        MulticastReportResults()._add_multicast_results_section(report, client_rows, unique_clients,
+                                                                verdict_title="Multicast Test Verdict")
+        self.add_live_view_images(report, [f"{self.test_name}_throughput", f"{self.test_name}_rssi"])
+        protocol = {"mc_udp": "UDP", "mc_tcp": "TCP"}.get(self.multicast_endp_types, "")
+        offered_load = "{} Mbps".format(client_rows[0]['intended_dl_mbps']) if client_rows else "NA"
+        return [{"label": "Protocol", "value": protocol},
+                {"label": "Type of Service (ToS)", "value": self.multicast_tos},
+                {"label": "Download Rate", "value": offered_load},
+                {"label": "Polling Interval", "value": self.MULTICAST_POLLING_INTERVAL}]
+
+    def add_test_section(self, report, test_id):
+        """One test: heading, verdict, results and table (from the test's own script), and the
+        Test Configuration."""
+        name, heading = self.TEST_TITLES[test_id]
+        self.add_page_break(report)
+        report.set_obj_html(_obj_title=heading, _obj="")
+        report.build_objective()
+        add_results = {'1': self.add_ping_section, '2': self.add_qos_section, '3': self.add_ftp_section,
+                       '4': self.add_http_section, '5': self.add_multicast_section}[test_id]
+        config_items = []
+        try:
+            config_items = add_results(report)
+        except Exception:
+            logger.exception("The results of the {} test could not be added to the report".format(name))
+            report.set_custom_html("<p><i>The results of the {} test could not be added to this report, "
+                                   "see its own report.</i></p>".format(name))
+            report.build_custom()
+        config_items = list(config_items or []) + [{"label": "Test Duration", "value": self.test_duration_text(test_id)}]
+        report.build_info_card(title="Test Configuration", items=config_items)
+
+    def device_summary(self):
+        """[{'name', 'platform'}] of the clients of the test."""
+        if not self.real:
+            return [{"name": station, "platform": "Virtual"} for station in self.station_list]
+        os_names = {"android": "Android", "Win": "Windows", "Lin": "Linux", "Mac": "Mac", "iOS": "iOS", "ios": "iOS"}
+        devices = []
+        for entry in (self.user_query[1] if self.user_query else []):
+            words = str(entry).split(" ")
+            platform_name = next((os_names[word] for word in words[1:2] if word in os_names), words[1] if len(words) > 2 else "-")
+            devices.append({"name": words[-1], "platform": platform_name})
+        return devices
+
+    def overall_configuration_items(self, iot_summary=None):
+        """Overall Test Configuration card items: DUT, SSID, tests and duration.
+        Items without a value (e.g. a DUT that was not given) are left out."""
+        items = {
+            "Test Name": self.test_name or "Mixed Traffic Test",
             "DUT Model": self.dut_model,
             "DUT Firmware": self.dut_firmware,
-            "SSID": self.ssid,
-            "Security": self.security,
-            "No of Devices": f"{len(self.user_query[0]) if self.real else len(self.station_list)} (Virtual Clients: {virtual_sta_count}, Windows: {windows_count}, Linux: {linux_count}, Mac: {mac_count}, Android: {android_count} ,iOS: {ios_count})",  # noqa: E501
-            "Test Duration (HH:MM:SS)": self.time_formate}
+            # the SSIDs given per band are joined with commas, also the empty ones (e.g. 'ssid_2g,,')
+            "SSID": ", ".join(ssid.strip() for ssid in (self.ssid or "").split(",") if ssid.strip()),
+            "Upstream Port": self.upstream_port,
+            "Tests": ", ".join(self.TEST_TITLES[test_id][0] for test_id in sorted(self.tests) if test_id in self.TEST_TITLES),
+            "Run": "Parallel" if self.parallel else "Serial",
+            "Total Duration (HH:MM:SS)": self.time_formate,
+        }
         if self.port_reset and self.port_reset_args:
-            test_setup_info["Port Reset Duration (ms)"] = self.port_reset_args.get("duration")
-            test_setup_info["Port Reset Duration Min (ms)"] = self.port_reset_args.get("duration_min")
-            test_setup_info["Port Reset Duration Max (ms)"] = self.port_reset_args.get("duration_max")
-            test_setup_info["Port Reset Batch Size"] = self.port_reset_args.get("batch_size")
-        self.lf_report_mt.set_table_title("Test Setup Information")
-        self.lf_report_mt.build_table_title()
+            items["Port Reset Duration (ms)"] = self.port_reset_args.get("duration")
+            items["Port Reset Duration Min (ms)"] = self.port_reset_args.get("duration_min")
+            items["Port Reset Duration Max (ms)"] = self.port_reset_args.get("duration_max")
+            items["Port Reset Batch Size"] = self.port_reset_args.get("batch_size")
         if iot_summary:
-            test_setup_info = with_iot_params_in_table(test_setup_info, iot_summary)
-        self.lf_report_mt.test_setup_table(test_setup_data=test_setup_info, value="Overall Setup Info For all Tests")
-        # setting object for the mixed traffic
+            items = with_iot_params_in_table(items, iot_summary)
+        return [{"label": label, "value": value} for label, value in items.items()
+                if value is not None and str(value).strip() != ""]
+
+    def generate_all_report(self, iot_summary=None):
+        logger.info("Generate the Mixed Traffic report with all tests")
+        report = self.lf_report_mt
+        mode = "Parallel" if self.parallel else "Serial"
+        title = "Mixed Traffic Test Including IoT Devices" if iot_summary else "Mixed Traffic Test"
+        report.set_title("LANforge Interop<br>{} ({})".format(title, mode))
+        report.build_banner()
+        # Hide the global table search bar, as the individual reports do
+        report.set_custom_html('<style>.table-search-bar { display: none !important; }</style>')
+        report.build_custom()
         if iot_summary:
-            self.lf_report_mt.set_obj_html(
-                _obj_title="Objective",
-                _obj=(
-                    "The Candela Mixed Traffic Test Including IoT Devices is designed to evaluate an Access Point’s "
-                    "performance and stability when handling diverse traffic types across both Real clients "
-                    "(Android, Windows, Linux, iOS) and IoT devices (controlled via Home Assistant). "
-
-                    "For Real clients, the test runs multiple traffic types such as QoS, FTP, HTTP, Multicast, "
-                    "and Ping in series or parallel, measuring the AP’s ability to sustain performance and stability "
-                    "while ensuring all clients can run the selected traffic without degradation. "
-
-                    "For IoT clients, the test concurrently executes device-specific actions (e.g., camera streaming, "
-                    "switch toggling, lock/unlock) during mixed traffic operation and monitors success rate, latency, "
-                    "and failure rate. The goal is to validate that the AP can reliably manage heterogeneous traffic "
-                    "conditions for Real clients while maintaining consistent responsiveness and control of IoT devices."
-                )
-            )
+            overview = (
+                "The Candela Mixed Traffic Test Including IoT Devices is designed to evaluate an Access Point’s "
+                "performance and stability when handling diverse traffic types across both Real clients "
+                "(Android, Windows, Linux, iOS) and IoT devices (controlled via Home Assistant). "
+                "For Real clients, the test runs multiple traffic types such as QoS, FTP, HTTP, Multicast, "
+                "and Ping in series or parallel, measuring the AP’s ability to sustain performance and stability "
+                "while ensuring all clients can run the selected traffic without degradation. "
+                "For IoT clients, the test concurrently executes device-specific actions (e.g., camera streaming, "
+                "switch toggling, lock/unlock) during mixed traffic operation and monitors success rate, latency, "
+                "and failure rate. The goal is to validate that the AP can reliably manage heterogeneous traffic "
+                "conditions for Real clients while maintaining consistent responsiveness and control of IoT devices.")
         else:
-            self.lf_report_mt.set_obj_html(
-                _obj_title="Objective",
-                _obj=(
-                    "The Candela mixed traffic test is designed to measure the access point performance and stability by "
-                    "running multiple traffic on real clients like Android, Linux, Windows, and IOS connected to the access "
-                    "point. This test allows the user to choose multiple types of traffic like client capacity test, web "
-                    "browser test, video streaming test, ping test. Along with the performance measurements are client "
-                    "connection times, Station 4-Way Handshake time, DHCP times, and more. The expected behavior is for the "
-                    "AP to be able to handle all types of traffic on the several stations (within the limitations of the AP "
-                    "specs) and make sure all clients can run all types of traffic."
-                )
-            )
-        self.lf_report_mt.build_objective()
-        self.lf_report_mt.set_table_title("Traffic Details")
-        self.lf_report_mt.build_table_title()
-        test_duration = {'1': "", '2': "", '3': "", '4': "", '5': ""}
-        ping_test_status = ''
-        qos_test_status = ''
-        ftp_test_status = ''
-        http_test_status = ''
-        multicast_test_status = ''
+            overview = (
+                "The Candela mixed traffic test is designed to measure the access point performance and stability by "
+                "running multiple types of traffic (Ping, QoS, FTP, HTTP and Multicast) on the clients connected to the "
+                "access point, {}. The expected behavior is for the AP to be able to handle all types of traffic on the "
+                "several clients (within the limitations of the AP specs) and make sure all clients can run all types "
+                "of traffic.".format("all at the same time" if self.parallel else "one test after the other"))
+        report.set_obj_html(_obj_title="Test Overview", _obj=overview)
+        report.build_objective()
+
         if self.tests:
-            for test_option in self.tests:
-                if test_option == '1':
-                    if self.test_duration:
-                        self.test_duration1 = self.convert_seconds(self.test_duration)
-                    else:
-                        self.test_duration1 = self.convert_seconds(self.ping_test_duration)
-
-                    if (self.ping_test_status):
-                        ping_test_status = 'Executed'
-                    else:
-                        ping_test_status = 'Not Executed'
-
-                if test_option == '2':
-                    if self.test_duration:
-                        if self.qos_serial_run:
-                            self.test_duration1 = self.convert_seconds(self.test_duration * len(self.qos_tos_list))
-                        else:
-                            self.test_duration1 = self.convert_seconds(self.test_duration)
-                    else:
-                        if self.qos_serial_run:
-                            self.test_duration1 = self.convert_seconds(self.qos_test_duration * len(self.qos_tos_list))
-                        else:
-                            self.test_duration1 = self.convert_seconds(self.qos_test_duration)
-
-                    if (self.qos_test_status):
-                        qos_test_status = 'Executed'
-                    else:
-                        qos_test_status = 'Not Executed'
-
-                if test_option == '3':
-                    if self.test_duration:
-                        self.test_duration1 = self.convert_seconds(self.test_duration)
-                    else:
-                        self.test_duration1 = self.convert_seconds(self.ftp_test_duration)
-
-                    if (self.ftp_test_status):
-                        ftp_test_status = 'Executed'
-                    else:
-                        ftp_test_status = 'Not Executed'
-
-                if test_option == '4':
-                    if self.test_duration:
-                        self.test_duration1 = self.convert_seconds(self.test_duration)
-                    else:
-                        self.test_duration1 = self.convert_seconds(self.http_test_duration)
-
-                    if (self.http_test_status):
-                        http_test_status = 'Executed'
-                    else:
-                        http_test_status = 'Not Executed'
-
-                if test_option == '5':
-                    if self.test_duration:
-                        self.test_duration1 = self.convert_seconds(self.test_duration)
-                    else:
-                        self.test_duration1 = self.convert_seconds(self.multicast_test_duration)
-
-                    if (self.multicast_test_status):
-                        multicast_test_status = 'Executed'
-                    else:
-                        multicast_test_status = 'Not Executed'
-                test_duration[test_option] = self.test_duration1
-
-            df = pd.DataFrame({
-                "Sno": [1, 2, 3, 4, 5],
-                "Test Cases": ['Ping Test', 'Quality Of Service(QOS) Test {}'.format(self.qos_tos_list),
-                               'FTP Test', 'HTTP Test', 'Multicast Test'],
-                "Test Duration ": [test_duration['1'], test_duration['2'], test_duration['3'],
-                                   test_duration['4'], test_duration['5']],
-                "Test Status": [ping_test_status, qos_test_status, ftp_test_status, http_test_status, multicast_test_status]
-            })
-            self.lf_report_mt.set_table_dataframe(df)
-            self.lf_report_mt.build_table()
-
-            port_reset_lf_report_dir = getattr(self.port_reset_test_obj, 'lf_report_dir', None)
-            port_reset_missing_reason = None
-            if self.port_reset and self.port_reset_args and not self.port_reset_test_status:
-                port_reset_missing_reason = "The Port Reset test did not complete; see the console log for the error."
-            elif self.port_reset and self.port_reset_args and not port_reset_lf_report_dir:
-                port_reset_missing_reason = "The Port Reset test ended without LANforge reporting a report location."
-            elif self.port_reset and self.port_reset_args and not self.pull_report:
-                port_reset_missing_reason = ("The Port Reset report was left on LANforge at {}; run with --pull_report "
-                                             "to include its stats here.".format(port_reset_lf_report_dir))
-            if port_reset_missing_reason:
-                logger.error("Port Reset stats are not in the report: {}".format(port_reset_missing_reason))
-                self.lf_report_mt.set_obj_html(_obj_title="Port Reset Test", _obj=port_reset_missing_reason)
-                self.lf_report_mt.build_objective()
-            elif self.port_reset and self.port_reset_test_status and port_reset_lf_report_dir:
-                # Port Reset stats image reporting in mixed traffic, shown before the individual test reports
-                port_reset_report_dir = os.path.join(self.report_path, os.path.basename(port_reset_lf_report_dir))
-                port_reset_kpi_image = None
-                if os.path.isdir(port_reset_report_dir):
-                    for fname in sorted(os.listdir(port_reset_report_dir)):
-                        if fname.lower().endswith(".png") and "kpi" in fname.lower() and "print" not in fname.lower():
-                            port_reset_kpi_image = os.path.join(port_reset_report_dir, fname)
-                            break
-                if port_reset_kpi_image:
-                    self.lf_report_mt.set_obj_html(_obj_title="Port Reset Test", _obj="")
-                    self.lf_report_mt.build_objective()
-                    self.lf_report_mt.set_table_title("Port Reset Stats")
-                    self.lf_report_mt.build_table_title()
-                    port_reset_image_name = os.path.basename(port_reset_kpi_image)
-                    shutil.copy(port_reset_kpi_image, os.path.join(self.report_path, port_reset_image_name))
-                    self.lf_report_mt.set_graph_image(port_reset_image_name)
-                    self.lf_report_mt.build_graph()
-                else:
-                    logger.warning("Port Reset KPI image not found in {}".format(port_reset_report_dir))
-                    self.lf_report_mt.set_obj_html(
-                        _obj_title="Port Reset Test",
-                        _obj="The Port Reset report was pulled, but no KPI chart was found in {}.".format(port_reset_report_dir))
-                    self.lf_report_mt.build_objective()
-
-            if "1" in self.tests and self.ping_test_status:
-                # 1.Ping test reporting in mixed traffic
-                self.lf_report_mt.set_obj_html(_obj_title="1. Ping Test", _obj="")
-                self.lf_report_mt.build_objective()
-                self.lf_report_mt.set_table_title("Test Configuration")
-                self.lf_report_mt.build_table_title()
-                ping_test_config_df = {"IP / Website": self.target}
-                self.lf_report_mt.test_setup_table(test_setup_data=ping_test_config_df, value="Test Setup Information")
-                self.lf_report_mt.set_table_title('Packets sent vs packets received vs packets dropped')
-                self.lf_report_mt.build_table_title()
-                x_fig_size = 15
-                y_fig_size = len(self.ping_test_obj.device_names) * .5 + 4
-                graph = lf_graph.lf_bar_graph_horizontal(
-                    _data_set=[self.ping_test_obj.packets_dropped, self.ping_test_obj.packets_received, self.ping_test_obj.packets_sent],
-                    _xaxis_name='Packets Count',
-                    _yaxis_name='Wireless Clients',
-                    _label=['Packets Loss', 'Packets Received', 'Packets Sent'],
-                    _graph_image_name='Packets sent vs received vs dropped',
-                    _yaxis_label=self.ping_test_obj.report_names,
-                    _yaxis_categories=self.ping_test_obj.report_names,
-                    _yaxis_step=1,
-                    _yticks_font=8,
-                    _graph_title='Packets sent vs received vs dropped',
-                    _title_size=16,
-                    _color=['lightgrey', 'orange', 'steelblue'],
-                    _color_edge=['black'],
-                    _bar_height=0.15,
-                    _figsize=(x_fig_size, y_fig_size),
-                    _legend_loc="best",
-                    _legend_box=(1.0, 1.0),
-                    _dpi=96,
-                    _show_bar_value=False,
-                    _enable_csv=True,
-                    _color_name=['lightgrey', 'orange', 'steelblue'])
-                graph_png = graph.build_bar_graph_horizontal()
-                logger.debug("Ping Test Graph-1: {}".format(graph_png))
-                self.lf_report_mt.set_graph_image(graph_png)
-                self.lf_report_mt.move_graph_image()
-                self.lf_report_mt.set_csv_filename(graph_png)
-                self.lf_report_mt.move_csv_file()
-                self.lf_report_mt.build_graph()
-                if self.dowebgui and self.get_live_view:
-
-                    for floor in range(int(self.total_floors)):
-                        # Construct expected image paths
-                        packet_sent_image = os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_ping_packet_sent_{floor + 1}.png")
-                        packet_recv_image = os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_ping_packet_recv_{floor + 1}.png")
-                        packet_loss_image = os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_ping_packet_loss_{floor + 1}.png")
-
-                        # Wait for all required images to be generated (up to timeout)
-                        timeout = 120  # seconds
-                        start_time = time.time()
-
-                        while not (os.path.exists(packet_sent_image) and os.path.exists(packet_recv_image) and os.path.exists(packet_loss_image)):
-                            if time.time() - start_time > timeout:
-                                print(f"Timeout: Heatmap images for floor {floor + 1} not found within {timeout} seconds.")
-                                break
-                            time.sleep(1)
-
-                        self.lf_report_mt.set_custom_html("<h2>Ping Packet Sent vs Recevied vs Lost: </h2>")
-                        self.lf_report_mt.build_custom()
-
-                        # Generate report sections for each image if it exists
-                        for image_path in [packet_sent_image, packet_recv_image, packet_loss_image]:
-                            if os.path.exists(image_path):
-                                self.lf_report_mt.set_custom_html(f'<img src="file://{image_path}"  style="width:1200px; height:800px;"></img>')
-                                self.lf_report_mt.build_custom()
-                dataframe1 = pd.DataFrame({
-                    'Wireless Client': self.ping_test_obj.device_names,
-                    'MAC': self.ping_test_obj.device_mac,
-                    'Channel': self.ping_test_obj.device_channels,
-                    'SSID': self.ping_test_obj.device_ssid,
-                    'Mode': self.ping_test_obj.device_modes,
-                    'Packets Sent': self.ping_test_obj.packets_sent,
-                    'Packets Received': self.ping_test_obj.packets_received,
-                    'Packets Loss': self.ping_test_obj.packets_dropped})
-                self.lf_report_mt.set_table_dataframe(dataframe1)
-                self.lf_report_mt.build_table()
-                self.lf_report_mt.set_table_title('Ping Latency Graph')
-                self.lf_report_mt.build_table_title()
-                # the graph can't plot the text 'NA', so failed-ping devices show as 0 here;
-                # the Latency table below keeps 'NA' for those devices
-                plot_min = [0.0 if min_val == 'NA' else min_val for min_val in self.ping_test_obj.device_min]
-                plot_avg = [0.0 if avg_val == 'NA' else avg_val for avg_val in self.ping_test_obj.device_avg]
-                plot_max = [0.0 if max_val == 'NA' else max_val for max_val in self.ping_test_obj.device_max]
-                graph = lf_graph.lf_bar_graph_horizontal(
-                    _data_set=[plot_min, plot_avg, plot_max],
-                    _xaxis_name='Time (ms)',
-                    _yaxis_name='Wireless Clients',
-                    _label=['Min Latency (ms)', 'Average Latency (ms)', 'Max Latency (ms)'],
-                    _graph_image_name='Ping Latency per client',
-                    _yaxis_label=self.ping_test_obj.report_names,
-                    _yaxis_categories=self.ping_test_obj.report_names,
-                    _yaxis_step=1,
-                    _yticks_font=8,
-                    _graph_title='Ping Latency per client',
-                    _title_size=16,
-                    _color=['lightgrey', 'orange', 'steelblue'],
-                    _color_edge='black',
-                    _bar_height=0.15,
-                    _figsize=(x_fig_size, y_fig_size),
-                    _legend_loc="best",
-                    _legend_box=(1.0, 1.0),
-                    _dpi=96,
-                    _show_bar_value=False,
-                    _enable_csv=True,
-                    _color_name=['lightgrey', 'orange', 'steelblue'])
-                graph_png = graph.build_bar_graph_horizontal()
-                logger.debug("Ping Test Graph-2: {}".format(graph_png))
-                self.lf_report_mt.set_graph_image(graph_png)
-                self.lf_report_mt.move_graph_image()
-                self.lf_report_mt.set_csv_filename(graph_png)
-                self.lf_report_mt.move_csv_file()
-                self.lf_report_mt.build_graph()
-                dataframe2 = pd.DataFrame({
-                    'Wireless Client': self.ping_test_obj.device_names,
-                    'MAC': self.ping_test_obj.device_mac,
-                    'Channel': self.ping_test_obj.device_channels,
-                    'SSID': self.ping_test_obj.device_ssid,
-                    'Mode': self.ping_test_obj.device_modes,
-                    'Min Latency (ms)': self.ping_test_obj.device_min,
-                    'Average Latency (ms)': self.ping_test_obj.device_avg,
-                    'Max Latency (ms)': self.ping_test_obj.device_max})
-                self.lf_report_mt.set_table_dataframe(dataframe2)
-                self.lf_report_mt.build_table()
-
-                # only show the NA caveat when at least one device actually has NA latency
-                if ('NA' in self.ping_test_obj.device_min):
-                    self.lf_report_mt.set_text(
-                        "Note: Stations which are not reachable to the internet, and the ping failed to receive any packets, "
-                        "resulting in 100% packet loss. Hence, the latency is reported as NA.")
-                    self.lf_report_mt.build_text_simple()
-            if "2" in self.tests and self.qos_test_status:
-                # 2.QOS test reporting in mixed traffic
-                self.lf_report_mt.set_obj_html(_obj_title="2. Quality Of Service(QOS) Test", _obj="")
-                self.lf_report_mt.build_objective()
-                self.lf_report_mt.set_table_title("Test Configuration")
-                self.lf_report_mt.build_table_title()
-                qos_obj = None
-                if self.real:
-                    qos_obj = self.qos_test_obj
-                if self.virtual:
-                    qos_obj = self.throughput_qos_obj
-                qos_test_config_df = {
-                    "Protocol": (qos_obj.traffic_type.strip("lf_")).upper(),
-                    "Traffic Direction": qos_obj.direction,
-                    "Security": self.security,
-                    "TOS": self.qos_tos_list,
-                    "Per TOS Load": self.load}
-                self.lf_report_mt.test_setup_table(test_setup_data=qos_test_config_df, value="Test Setup Information")
-                if self.qos_serial_run:
-                    result_list = [self.result1, self.result2, self.result3, self.result4]
-                    for res, tos in zip(result_list, self.qos_tos_list):
-                        if res:
-                            self.data_set, self.load, res1 = qos_obj.generate_graph_data_set(res)
-                            qos_obj.tos = tos
-                            if self.virtual:
-                                qos_obj.generate_individual_graph(res1, self.lf_report_mt)
-                            else:
-                                qos_obj.generate_individual_graph(res1, self.lf_report_mt, qos_obj.connections_download_avg, qos_obj.connections_upload_avg, qos_obj.avg_drop_a, qos_obj.avg_drop_b)
-                else:
-                    df_throughput = pd.DataFrame(self.res["throughput_table_df"])
-                    self.lf_report_mt.set_table_dataframe(df_throughput)
-                    self.lf_report_mt.set_table_title(
-                        f"Overall observed average {qos_obj.direction.lower()} throughput for all TOS i.e BK | BE | Video (VI) | Voice (VO)")
-                    self.lf_report_mt.build_table_title()
-                    graph = lf_graph.lf_bar_graph(_data_set=self.data_set,
-                                                  _xaxis_name="Load per Type of Service",
-                                                  _yaxis_name="Throughput (Mbps)",
-                                                  _xaxis_categories=["BK,BE,VI,VO"],
-                                                  _xaxis_label=['1 Mbps', '2 Mbps', '3 Mbps', '4 Mbps', '5 Mbps'],
-                                                  _graph_image_name="tos_",
-                                                  _label=["BK", "BE", "VI", "VO"],
-                                                  _xaxis_step=1,
-                                                  _graph_title=f"Overall observed average {qos_obj.direction.lower()} throughput – BK,BE,VO,VI traffic streams",
-                                                  _title_size=16,
-                                                  _color=['orange', 'lightcoral', 'steelblue', 'lightgrey'],
-                                                  _color_edge='black',
-                                                  _bar_width=0.15,
-                                                  _figsize=(18, 6),
-                                                  _legend_loc="best",
-                                                  _legend_box=(1.0, 1.0),
-                                                  _dpi=96,
-                                                  _show_bar_value=True,
-                                                  _enable_csv=True,
-                                                  _color_name=['orange', 'lightcoral', 'steelblue', 'lightgrey'])
-                    graph_png = graph.build_bar_graph()
-                    logger.debug("QOS test name of the overall graph : {}".format(graph_png))
-                    self.lf_report_mt.set_graph_image(graph_png)
-                    self.lf_report_mt.move_graph_image()
-                    self.lf_report_mt.set_csv_filename(graph_png)
-                    self.lf_report_mt.move_csv_file()
-                    self.lf_report_mt.build_graph()
-                    # Helpful for testhouse when both QoS and multicast are checked, to avoid generating redundant RSSI heatmaps.
-                    multicast_exists = "5" in self.tests and self.get_live_view
-                    if self.virtual:
-                        qos_obj.generate_individual_graph(self.res, self.lf_report_mt)
-                    else:
-                        qos_obj.generate_individual_graph(self.res, self.lf_report_mt, qos_obj.connections_download_avg, qos_obj.connections_upload_avg, qos_obj.avg_drop_a,
-                                                          qos_obj.avg_drop_b, self.total_floors, multicast_exists)
-            if "3" in self.tests and self.ftp_test_status:
-                # 3.FTP test reporting in mixed traffic
-                self.lf_report_mt.set_obj_html(_obj_title="3. File Transfer Protocol (FTP) Test", _obj="")
-                self.lf_report_mt.build_objective()
-                self.lf_report_mt.set_table_title("Test Configuration")
-                self.lf_report_mt.build_table_title()
-                ftp_test_config_df = {
-                    "Traffic Direction": self.ftp_test_obj.direction,
-                    "File Size": self.ftp_test_obj.file_size,
-                    "File Location": "/home/lanforge"}
-                self.lf_report_mt.test_setup_table(test_setup_data=ftp_test_config_df, value="Test Setup Information")
-                self.lf_report_mt.set_obj_html(_obj_title=f"No.of times file {self.ftp_test_obj.direction}",
-                                               _obj=f"The below graph represents number of times a file {self.ftp_test_obj.direction} for each client"
-                                               f" (WiFi) traffic.  X-axis shows “No of times file {self.ftp_test_obj.direction}” and Y-axis shows "
-                                               f"“Client names“.")
-                self.lf_report_mt.build_objective()
-                sta_list = ""
-                if self.real:
-                    sta_list = self.ftp_test_obj.real_client_list1
-                elif self.virtual:
-                    sta_list = self.station_list
-                x_fig_size = 15
-                y_fig_size = len(sta_list) * .5 + 4
-                graph = lf_graph.lf_bar_graph_horizontal(_data_set=[self.ftp_test_obj.url_data],
-                                                         _xaxis_name=f"No of times file {self.ftp_test_obj.direction}",
-                                                         _yaxis_name="Client names",
-                                                         _yaxis_categories=[i for i in sta_list],
-                                                         _yaxis_label=[i for i in sta_list],
-                                                         _yaxis_step=1,
-                                                         _yticks_font=8,
-                                                         _yticks_rotation=None,
-                                                         _graph_title=f"No of times file {self.ftp_test_obj.direction} (Count)",
-                                                         _title_size=16,
-                                                         _figsize=(x_fig_size, y_fig_size),
-                                                         _legend_loc="best",
-                                                         _legend_box=(1.0, 1.0),
-                                                         _color_name=['orange'],
-                                                         _show_bar_value=True,
-                                                         _enable_csv=True,
-                                                         _graph_image_name="ftp_total-url", _color_edge=['black'],
-                                                         _color=['orange'],
-                                                         _label=[self.ftp_test_obj.direction])
-                ftp_graph1 = graph.build_bar_graph_horizontal()
-                logger.debug("FTP Graph-1: {}".format(ftp_graph1))
-                self.lf_report_mt.set_graph_image(ftp_graph1)
-                self.lf_report_mt.move_graph_image()
-                self.lf_report_mt.set_csv_filename(ftp_graph1)
-                self.lf_report_mt.move_csv_file()
-                self.lf_report_mt.build_graph()
-                self.lf_report_mt.set_obj_html(_obj_title=f"Average time taken to {self.ftp_test_obj.direction} file ",
-                                               _obj=f"The below graph represents average time taken to {self.ftp_test_obj.direction} for each client  "
-                                               f"(WiFi) traffic.  X-axis shows “Average time taken to {self.ftp_test_obj.direction} a file ” and Y-axis shows “Client names“.")
-                self.lf_report_mt.build_objective()
-                graph = lf_graph.lf_bar_graph_horizontal(_data_set=[self.ftp_test_obj.uc_avg],
-                                                         _xaxis_name=f"Average time taken to {self.ftp_test_obj.direction} file in ms",
-                                                         _yaxis_name="Client names",
-                                                         _yaxis_categories=[i for i in sta_list],
-                                                         _yaxis_label=[i for i in sta_list],
-                                                         _yaxis_step=1,
-                                                         _yticks_font=8,
-                                                         _yticks_rotation=None,
-                                                         _graph_title=f"Average time taken to {self.ftp_test_obj.direction} file",
-                                                         _title_size=16,
-                                                         _figsize=(x_fig_size, y_fig_size),
-                                                         _legend_loc="best",
-                                                         _legend_box=(1.0, 1.0),
-                                                         _color_name=['steelblue'],
-                                                         _show_bar_value=True,
-                                                         _enable_csv=True,
-                                                         _graph_image_name="ftp_ucg-avg", _color_edge=['black'],
-                                                         _color=['steelblue'],
-                                                         _label=[self.ftp_test_obj.direction])
-                ftp_graph2 = graph.build_bar_graph_horizontal()
-                logger.debug("FTP Graph-2: {}".format(ftp_graph2))
-                self.lf_report_mt.set_graph_image(ftp_graph2)
-                self.lf_report_mt.move_graph_image()
-                self.lf_report_mt.set_csv_filename(ftp_graph2)
-                self.lf_report_mt.move_csv_file()
-                self.lf_report_mt.build_graph()
-                if self.dowebgui and self.get_live_view:
-                    for floor in range(0, int(self.total_floors)):
-                        throughput_image_path = os.path.join(self.result_dir, "live_view_images", f"ftp_{self.test_name}_{floor + 1}.png")
-                        timeout = 60  # seconds
-                        start_time = time.time()
-
-                        while not (os.path.exists(throughput_image_path)):
-                            if time.time() - start_time > timeout:
-                                print("Timeout: Images not found within 60 seconds.")
-                                break
-                            time.sleep(1)
-                        while not os.path.exists(throughput_image_path):
-                            if os.path.exists(throughput_image_path):
-                                break
-                        if os.path.exists(throughput_image_path):
-                            self.lf_report_mt.set_custom_html('<div style="page-break-before: always;"></div>')
-                            self.lf_report_mt.build_custom()
-                            self.lf_report_mt.set_custom_html(f'<img src="file://{throughput_image_path}"></img>')
-                            self.lf_report_mt.build_custom()
-                self.lf_report_mt.set_table_title("Overall Results")
-                self.lf_report_mt.build_table_title()
-                dataframe = {
-                    " Clients": sta_list,
-                    " MAC ": self.ftp_test_obj.mac_id_list,
-                    " Channel": self.ftp_test_obj.channel_list,
-                    " SSID ": self.ftp_test_obj.ssid_list,
-                    " Mode": self.ftp_test_obj.mode_list,
-                    " No of times File downloaded ": self.ftp_test_obj.url_data,
-                    " Time Taken to Download file (ms)": self.ftp_test_obj.uc_avg,
-                    " Bytes-rd (Mega Bytes)": self.ftp_test_obj.bytes_rd,
-                    " RX RATE (Mbps) ": self.ftp_test_obj.rx_rate
-                }
-                dataframe1 = pd.DataFrame(dataframe)
-                self.lf_report_mt.set_table_dataframe(dataframe1)
-                self.lf_report_mt.build_table()
-            if "4" in self.tests and self.http_test_status:
-                # 4.Http test reporting in mixed traffic
-                self.lf_report_mt.set_obj_html(_obj_title="4. Hyper Text Transfer Protocol (HTTP) Test", _obj="")
-                self.lf_report_mt.build_objective()
-                self.lf_report_mt.set_table_title("Test Configuration")
-                self.lf_report_mt.build_table_title()
-                http_test_config_df = {"Traffic Direction": "Download",
-                                       "File Size": self.http_obj.file_size,
-                                       "File location": "/usr/local/lanforge/nginx/html", }
-                self.lf_report_mt.test_setup_table(test_setup_data=http_test_config_df, value="Test Setup Information")
-                self.lf_report_mt.set_obj_html("No of times file Downloads",
-                                               "The below graph represents number of times a file downloads for each client"
-                                               ". X- axis shows “No of times file downloads and Y-axis shows "
-                                               "Client names.")
-                self.lf_report_mt.build_objective()
-                http_count_graph = self.build_http_graph(dataset=self.dataset2,
-                                                         xaxis_name="No of times file Download",
-                                                         graph_title="No of times file Download (Count)",
-                                                         graph_image_name="Total-url_http",
-                                                         color="orange",
-                                                         what="Total URL count")
-                logger.debug("Http count graph: {}".format(http_count_graph))
-                self.lf_report_mt.set_graph_image(http_count_graph)
-                self.lf_report_mt.set_csv_filename(http_count_graph)
-                self.lf_report_mt.move_csv_file()
-                self.lf_report_mt.move_graph_image()
-                self.lf_report_mt.build_graph()
-                self.lf_report_mt.set_obj_html("Average time taken to download file ",
-                                               "The below graph represents average time taken to download for each client  "
-                                               ".  X- axis shows “Average time taken to download a file ” and Y-axis shows "
-                                               "Client names.")
-                self.lf_report_mt.build_objective()
-                http_time_graph = self.build_http_graph(dataset=self.dataset,
-                                                        xaxis_name="Average time taken to Download file in ms",
-                                                        graph_title="Average time taken to Download file",
-                                                        graph_image_name="ucg-avg_http",
-                                                        color="steelblue",
-                                                        what="Average download time")
-                logger.debug("Http time graph: {}".format(http_time_graph))
-                self.lf_report_mt.set_graph_image(http_time_graph)
-                self.lf_report_mt.set_csv_filename(http_time_graph)
-                self.lf_report_mt.move_csv_file()
-                self.lf_report_mt.move_graph_image()
-                self.lf_report_mt.build_graph()
-                if self.dowebgui and self.get_live_view:
-                    for floor in range(0, int(self.total_floors)):
-                        throughput_image_path = os.path.join(self.result_dir, "live_view_images", f"http_{self.test_name}_{floor + 1}.png")
-                        timeout = 60  # seconds
-                        start_time = time.time()
-
-                        while not (os.path.exists(throughput_image_path)):
-                            if time.time() - start_time > timeout:
-                                print("Timeout: Images not found within 60 seconds.")
-                                break
-                            time.sleep(1)
-                        while not os.path.exists(throughput_image_path):
-                            if os.path.exists(throughput_image_path):
-                                break
-                        if os.path.exists(throughput_image_path):
-                            self.lf_report_mt.set_custom_html('<div style="page-break-before: always;"></div>')
-                            self.lf_report_mt.build_custom()
-                            self.lf_report_mt.set_custom_html(f'<img src="file://{throughput_image_path}"></img>')
-                            self.lf_report_mt.build_custom()
-                self.lf_report_mt.set_table_title("Overall Results")
-                self.lf_report_mt.build_table_title()
-                dataframe = {
-                    " Clients": self.http_obj.devices_list if self.real else self.station_list,
-                    " MAC ": self.http_obj.macid_list if self.real else self.http_obj.macid_list,
-                    " Channel": self.http_obj.channel_list,
-                    " SSID ": self.http_obj.ssid_list,
-                    " Mode": self.http_obj.mode_list,
-                    " No of times File downloaded ": self.dataset2,
-                    " Average time taken to Download file (ms)": self.dataset,
-                    " Bytes-rd (Mega Bytes) ": self.dataset1,
-                    " Rx Rate (Mbps) ": self.rx_rate
-                }
-                dataframe1 = pd.DataFrame(dataframe)
-                self.lf_report_mt.set_table_dataframe(dataframe1)
-                self.lf_report_mt.build_table()
-            if "5" in self.tests and self.multicast_test_status:
-                # 5.Multicast test reporting in mixed traffic
-                self.lf_report_mt.set_obj_html(_obj_title="5. Multicast Test", _obj="")
-                self.lf_report_mt.build_objective()
-                self.lf_report_mt.set_table_title("Test Configuration")
-                self.lf_report_mt.build_table_title()
-                if self.multicast_endp_types == "mc_udp":
-                    protocol = "UDP"
-                elif self.multicast_endp_types == "mc_tcp":
-                    protocol = "TCP"
-                else:
-                    protocol = ""
-                tos_list = ['BK', 'BE', 'VI', 'VO']
-                self.client_dict_A = self.multicast_test_obj.client_dict_A
-                self.client_dict_B = self.multicast_test_obj.client_dict_B
-                multicast_test_config_df = {"Protocol": protocol,
-                                            "Type of Service (TOS)": self.multicast_tos,
-                                            "Upstream Port": self.upstream_port,
-                                            "Offered Load (Mbps)": round(int(self.client_dict_A['min_bps_b']) / 1000000, 2)}
-                self.lf_report_mt.test_setup_table(test_setup_data=multicast_test_config_df, value="Test Setup Information")
-                for tos in tos_list:
-                    if self.client_dict_A[tos]["ul_A"] and self.client_dict_A[tos]["dl_A"]:
-                        # min_bps_a = self.client_dict_A["min_bps_a"]
-                        min_bps_b = self.client_dict_A["min_bps_b"]
-
-                        client_ul_A_data = []
-                        client_dl_A_data = []
-                        clients_list = []
-                        client_names = []
-                        endp_names = []
-                        hw_versions = []
-                        port_names = []
-                        modes = []
-                        mac_list = []
-                        ssid_list = []
-                        channel_list = []
-                        per_client_download_rate = []
-                        traffic_types = []
-                        traffic_protocols = []
-                        download_rx_drop_percentages = []
-                        total_clients = 0
-                        print(self.client_dict_A[tos]["clients_A"], len(self.client_dict_A[tos]["clients_A"]))
-                        print(self.client_dict_A[tos]['labels'], len(self.client_dict_A[tos]['labels']))
-                        for client_index in range(len(self.client_dict_A[tos]["clients_A"])):
-                            if (self.client_dict_A[tos]["clients_A"][client_index].startswith('MLT')):
-                                total_clients += 1
-                                clients_list.append(self.client_dict_A[tos]["clients_A"][client_index])
-                                client_names.append(self.client_dict_A[tos]['resource_alias_A'][client_index])
-                                client_ul_A_data.append(self.client_dict_A[tos]["ul_A"][client_index])
-                                client_dl_A_data.append(self.client_dict_A[tos]["dl_A"][client_index])
-                                hw_versions.append(self.client_dict_A[tos]['resource_hw_ver_A'][client_index])
-                                endp_names.append(self.client_dict_A[tos]["clients_A"][client_index])
-                                port_names.append(self.client_dict_A[tos]['port_A'][client_index])
-                                modes.append(self.client_dict_A[tos]['mode_A'][client_index])
-                                mac_list.append(self.client_dict_A[tos]['mac_A'][client_index])
-                                ssid_list.append(self.client_dict_A[tos]['ssid_A'][client_index])
-                                channel_list.append(self.client_dict_A[tos]['channel_A'][client_index])
-                                traffic_types.append(self.client_dict_A[tos]['traffic_type_A'][client_index])
-                                traffic_protocols.append(self.client_dict_A[tos]['traffic_protocol_A'][client_index])
-                                per_client_download_rate.append(self.client_dict_A[tos]['dl_A'][client_index])
-                                download_rx_drop_percentages.append(self.client_dict_A[tos]['download_rx_drop_percent_A'][client_index])
-
-                        dataset_list = [client_ul_A_data, client_dl_A_data]
-                        bps_to_mbps_converter = 1000000
-                        dataset_list = [[round(value / bps_to_mbps_converter, 2) for value in sublist] for sublist in dataset_list]
-                        print("Report Dataset", dataset_list)
-                        dataset_length = total_clients
-                        x_fig_size = 15
-                        y_fig_size = total_clients * .5 + 4
-
-                        self.lf_report_mt.set_obj_html(
-                            _obj_title=f"Individual throughput with intended load {round(int(min_bps_b) / 1000000, 2)} Mbps station for traffic {tos} (WiFi).",
-                            _obj=f"The below graph represents individual throughput for {dataset_length} clients running {tos} "
-                            f"(WiFi) traffic.  Y- axis shows “Client names“ and X-axis shows “Throughput in Mbps”.")
-                        self.lf_report_mt.build_objective()
-                        graph = lf_graph.lf_bar_graph_horizontal(_data_set=dataset_list,
-                                                                 _xaxis_name="Throughput in Mbps",
-                                                                 _yaxis_name="Client names",
-                                                                 _yaxis_categories=clients_list,
-                                                                 _graph_image_name=f"{tos}_A",
-                                                                 _label=self.client_dict_A[tos]['labels'],
-                                                                 _color_name=self.client_dict_A[tos]['colors'],
-                                                                 _color_edge=['black'],
-                                                                 _graph_title=f"Individual {tos} client side traffic measurement - side a (downstream)",
-                                                                 _title_size=10,
-                                                                 _figsize=(x_fig_size, y_fig_size),
-                                                                 _show_bar_value=True,
-                                                                 _enable_csv=True,
-                                                                 _text_font=8,
-                                                                 _legend_loc="best",
-                                                                 _legend_box=(1.0, 1.0))
-                        graph_png = graph.build_bar_graph_horizontal()
-                        logger.debug("Multicast Test Graph: {}".format(graph_png))
-                        self.lf_report_mt.set_graph_image(graph_png)
-                        self.lf_report_mt.move_graph_image()
-                        self.lf_report_mt.build_graph()
-                        if self.dowebgui and self.get_live_view:
-                            for floor in range(0, int(self.total_floors)):
-                                throughput_image_path = os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_throughput_{floor + 1}.png")
-                                rssi_image_path = os.path.join(self.result_dir, "live_view_images", f"{self.test_name}_rssi_{floor + 1}.png")
-                                timeout = 60  # seconds
-                                start_time = time.time()
-
-                                while not (os.path.exists(throughput_image_path) and os.path.exists(rssi_image_path)):
-                                    if time.time() - start_time > timeout:
-                                        print("Timeout: Images not found within 60 seconds.")
-                                        break
-                                    time.sleep(1)
-                                while not os.path.exists(throughput_image_path) and not os.path.exists(rssi_image_path):
-                                    if os.path.exists(throughput_image_path) and os.path.exists(rssi_image_path):
-                                        break
-                                if os.path.exists(throughput_image_path):
-                                    self.lf_report_mt.set_custom_html('<div style="page-break-before: always;"></div>')
-                                    self.lf_report_mt.build_custom()
-                                    self.lf_report_mt.set_custom_html(f'<img src="file://{throughput_image_path}"></img>')
-                                    self.lf_report_mt.build_custom()
-
-                                if os.path.exists(rssi_image_path):
-                                    self.lf_report_mt.set_custom_html('<div style="page-break-before: always;"></div>')
-                                    self.lf_report_mt.build_custom()
-                                    self.lf_report_mt.set_custom_html(f'<img src="file://{rssi_image_path}"></img>')
-                                    self.lf_report_mt.build_custom()
-                        tos_dataframe_A = {
-                            " Client Name ": client_names,
-                            " Endp Name": endp_names,
-                            " HW Version ": hw_versions,
-                            " Port Name ": port_names,
-                            " Mode ": modes,
-                            " Mac ": mac_list,
-                            " SSID ": ssid_list,
-                            " Channel ": channel_list,
-                            " Type of traffic ": traffic_types,
-                            " Traffic Protocol ": traffic_protocols,
-                            # " Offered Upload Rate Per Client": self.client_dict_A['min_bps_a'],
-                            " Offered Download Rate Per Client (Mbps)": round(int(self.client_dict_A['min_bps_b']) / 1000000, 2),
-                            # " Upload Rate Per Client": self.client_dict_A[tos]['ul_A'],
-                            " Download Rate Per Client (Mbps)": [round(value / 1000000, 2) for value in per_client_download_rate],
-                            " Download Drop Percentage (%)": download_rx_drop_percentages
-                        }
-                        print(tos_dataframe_A)
-                        dataframe3 = pd.DataFrame(tos_dataframe_A)
-                        self.lf_report_mt.set_table_dataframe(dataframe3)
-                        self.lf_report_mt.build_table()
-            if iot_summary:
-                self.build_iot_report_section(self.lf_report_mt, iot_summary)
-            overall_setup_info = {"contact": "support@candelatech.com"}
-            self.lf_report_mt.test_setup_table(test_setup_data=overall_setup_info, value="Overall Info")
-            if not self.get_live_view:
-                self.lf_report_mt.build_custom()
-            self.lf_report_mt.build_footer()
-            self.lf_report_mt.write_html()
-            self.lf_report_mt.write_pdf_with_timestamp(_page_size='A4', _orientation='Portrait')
+            self.add_overall_verdict(report)
+            self.add_port_reset_section(report)
+            for test_id in sorted(self.tests):
+                if test_id in self.TEST_TITLES and self.test_executed(test_id):
+                    self.add_test_section(report, test_id)
+        if iot_summary:
+            self.build_iot_report_section(report, iot_summary)
+        report.build_info_card(title="Overall Test Configuration", items=self.overall_configuration_items(iot_summary))
+        devices = self.device_summary()
+        if devices:
+            report.build_device_summary_card(devices)
+        report.build_footer()
+        report.write_html()
+        logger.info("Mixed Traffic report generated at: {}".format(report.path_date_time))
+        report.write_pdf(_orientation='Landscape')
 
     def copy_reports_to_home_dir(self):
         curr_path = self.result_dir
@@ -3518,9 +3084,9 @@ INCLUDE_IN_README: False
     optional.add_argument('--sixg_start_id', help='Specify the station starting id for sixg stations.\n e.g: '
                                                   '--sixg_start_id <value> default 6000', default=6000)
 
-    optional.add_argument('--dut_model', help='Specify the Dut Name. eg: --dut_model EAP101', default="Test_DUT")
+    optional.add_argument('--dut_model', help='Specify the Dut Name. eg: --dut_model EAP101', default="")
     optional.add_argument('--dut_firmware', help='Specify the dut firmware. eg: --dut_firmware V1.0.0.10',
-                          default="NA")
+                          default="")
     optional.add_argument('--mixed_traffic_loop', type=int, help='Specify the number of times mixed traffic test should run', default=1)
 
     # Chamber View scenario based station creation
@@ -4469,14 +4035,9 @@ INCLUDE_IN_README: False
                              mixed_obj.bytes_rd, mixed_obj.rx_rate, mixed_obj.lis, mixed_obj.http_test_status) = recv_or_default(
                                 t4_parent, t4, ([], [], {}, {}, '', '', '', False), "HTTP test")
                         if "5" in args.tests:
-                            class temp_multi_cast_obj():
-                                def __init__(self, client_dict_A, client_dict_B):
-                                    self.client_dict_A = client_dict_A
-                                    self.client_dict_B = client_dict_B
-
-                            client_dict_A, client_dict_B, mixed_obj.multicast_test_status = recv_or_default(
-                                t5_parent, t5, ([], [], False), "Multicast test")
-                            mixed_obj.multicast_test_obj = temp_multi_cast_obj(client_dict_A, client_dict_B)
+                            # the multicast test object cannot be sent back, so only its results come back
+                            mixed_obj.multicast_report_data, mixed_obj.multicast_test_status = recv_or_default(
+                                t5_parent, t5, ({}, False), "Multicast test")
                     else:
                         if "1" in args.tests:
                             mixed_obj.ping_test(ssid=ssid, password=password, security=security, target=args.target,
@@ -4551,8 +4112,9 @@ INCLUDE_IN_README: False
                 ssid = ','.join(sorted({s for s in mixed_obj.sta_info['ssid_list'] if s}))
                 security = ','.join(sorted({s for s in mixed_obj.sta_info['security_list'] if s}))
             elif (args.use_default_config):
-                ssid = 'Test Configured'
-                security = 'Test Configured'
+                # no SSID or security is given, so the reports show the SSID the clients are connected to
+                ssid = mixed_obj.connected_ssids()
+                security = ''
             else:
                 ssid = str(args.twog_ssid + ',' + args.fiveg_ssid + ',' + args.sixg_ssid)
                 security = str(args.twog_security + ',' + args.fiveg_security + ',' + args.sixg_security)
@@ -4703,14 +4265,9 @@ INCLUDE_IN_README: False
                          mixed_obj.bytes_rd, mixed_obj.rx_rate, mixed_obj.lis, mixed_obj.http_test_status) = recv_or_default(
                             t4_parent, t4, ([], [], {}, {}, '', '', '', False), "HTTP test")
                     if "5" in args.tests:
-                        class temp_multi_cast_obj():
-                            def __init__(self, client_dict_A, client_dict_B):
-                                self.client_dict_A = client_dict_A
-                                self.client_dict_B = client_dict_B
-
-                        client_dict_A, client_dict_B, mixed_obj.multicast_test_status = recv_or_default(
-                            t5_parent, t5, ([], [], False), "Multicast test")
-                        mixed_obj.multicast_test_obj = temp_multi_cast_obj(client_dict_A, client_dict_B)
+                        # the multicast test object cannot be sent back, so only its results come back
+                        mixed_obj.multicast_report_data, mixed_obj.multicast_test_status = recv_or_default(
+                            t5_parent, t5, ({}, False), "Multicast test")
                 else:
                     if "1" in args.tests:
                         if mixed_obj.dowebgui:
