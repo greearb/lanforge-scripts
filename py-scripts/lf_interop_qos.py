@@ -2022,14 +2022,10 @@ class ThroughputQOS(Realm):
         except Exception as e:
             logger.warning("Key findings could not be added to the report: %s", e)
 
-    def build_real_summary(self, report, data_set, load):
-        """Real-client report (tdr content): Overall Test Verdict card, Key Findings, QoS throughput distribution chart and
-        Priority Validation table. Only called when self.real_modern is set (standalone real-client or continuous robot run); other scenarios keep their existing content.
-        """
-        # Hide global table search bar for cleaner report
-        report.set_custom_html('<style>.table-search-bar { display: none !important; }</style>')
-        report.build_custom()
-
+    def get_real_summary_values(self, data_set):
+        """Throughput per traffic class (VO, VI, BE, BK), total and the priority rating (get_priority_rating()) of a run,
+        from data_set (see generate_graph_data_set()). Used by the verdict card, Key Findings and the summary of
+        lf_mixed_traffic.py."""
         # Determine VO, VI, BE, BK values
         # data_set is always [BK_list, BE_list, VI_list, VO_list] regardless of
         # direction (see generate_graph_data_set/set_report_data).
@@ -2042,6 +2038,20 @@ class ThroughputQOS(Realm):
 
         # QA's priority rating of the selected TOS against VO > VI > BE > BK
         priority_result = self.get_priority_rating({'VO': vo_val, 'VI': vi_val, 'BE': be_val, 'BK': bk_val}, self.tos)
+        return {'vo': vo_val, 'vi': vi_val, 'be': be_val, 'bk': bk_val, 'total': total_aggregate, 'priority_result': priority_result}
+
+    def get_verdict_summary(self, data_set):
+        """The overall result of the test as {'rating', 'score'} (score: the priority score, N/A when it is not rated),
+        for a report that sums up several tests (lf_mixed_traffic.py)."""
+        priority_result = self.get_real_summary_values(data_set)['priority_result']
+        score = priority_result['score']
+        return {'rating': priority_result['rating'], 'score': "N/A" if score is None else "{:g}%".format(score)}
+
+    def add_verdict_to_report(self, report, data_set, load, title="Overall Test Verdict"):
+        """Adds the verdict card (achieved load per traffic class, total, priority order, score and rating) and the Key Findings."""
+        values = self.get_real_summary_values(data_set)
+        vo_val, vi_val, be_val, bk_val = values['vo'], values['vi'], values['be'], values['bk']
+        total_aggregate, priority_result = values['total'], values['priority_result']
         rating, expected_order, missing_tos = priority_result['rating'], priority_result['expected_order'], priority_result['missing_tos']
         priority_check_results, passed_priority_checks = priority_result['priority_check_results'], priority_result['passed_priority_checks']
         # Selected TOS by throughput, highest first, for the Key Findings bullets (expected order if all are 0 Mbps)
@@ -2073,7 +2083,7 @@ class ThroughputQOS(Realm):
             "Overall Rating": overall_rating_html
         }
         report.build_info_card(
-            title="Overall Test Verdict",
+            title=title,
             items=[{"label": label, "value": value} for label, value in verdict_data.items()]
         )
 
@@ -2083,37 +2093,11 @@ class ThroughputQOS(Realm):
                                         vo_val=vo_val, vi_val=vi_val, be_val=be_val, bk_val=bk_val,
                                         rssi_values=rssi_list)
 
-        if self.is_continuous_run and self.robo_coordinates.has_valid_coordinates():
-            self.add_robo_coordinates_images_to_report(report)
-        if self.do_roaming and self.roaming_bssids:
-            report.set_table_title("Roaming APs / BSSIDs")
-            report.build_table_title()
-            nodes, node_bands, ap_bssids = [], [], []
-            for node, band_map in self.roaming_bssids.items():
-                for band, bssid in band_map.items():
-                    nodes.append(node)
-                    node_bands.append(band.upper())
-                    ap_bssids.append(bssid)
-            report.set_table_dataframe(pd.DataFrame({
-                'AP / Node': nodes,
-                'Band': node_bands,
-                'BSSID': ap_bssids,
-            }))
-            report.build_table()
-
-        if self.do_bandsteering and self.bssids:
-            band_order = ["2.4 GHz", "5 GHz", "6 GHz"]
-            ap_bssids, node_bands = [], []
-            for index, bssid in enumerate(self.bssids):
-                ap_bssids.append(bssid)
-                node_bands.append(band_order[index] if index < len(band_order) else "Unknown")
-            report.set_table_title("Band Steering BSSIDs")
-            report.build_table_title()
-            report.set_table_dataframe(pd.DataFrame({
-                'BSSID': ap_bssids,
-                'Band': node_bands,
-            }))
-            report.build_table()
+    def add_results_to_report(self, report, data_set):
+        """Adds the Test Results: the QoS throughput distribution graph and the Priority Validation table."""
+        values = self.get_real_summary_values(data_set)
+        vo_val, vi_val, be_val, bk_val = values['vo'], values['vi'], values['be'], values['bk']
+        priority_result = values['priority_result']
 
         # --- Test Results - QoS Throughput Distribution ---
         report.set_obj_html(
@@ -2158,11 +2142,55 @@ class ThroughputQOS(Realm):
         report.build_graph()
 
         # --- Priority Validation Table: one row per priority level of the selected TOS (none when only one TOS ran) ---
-        if priority_check_results:
+        if priority_result['priority_check_results']:
             report.set_table_title("Priority Validation Table")
             report.build_table_title()
             report.set_table_dataframe(pd.DataFrame(self.get_priority_table(priority_result)))
             report.rating_build_table("Status", {"\u2714": "#1a7a2e", "\u2718": "#e53935", "Tie": "#f0c040", "No Data": "#757575"})
+
+    def build_real_summary(self, report, data_set, load):
+        """Real-client report (tdr content): Overall Test Verdict card, Key Findings, QoS throughput distribution chart and
+        Priority Validation table. Only called when self.real_modern is set (standalone real-client or continuous robot run); other scenarios keep their existing content.
+        """
+        # Hide global table search bar for cleaner report
+        report.set_custom_html('<style>.table-search-bar { display: none !important; }</style>')
+        report.build_custom()
+
+        self.add_verdict_to_report(report, data_set, load)
+
+        if self.is_continuous_run and self.robo_coordinates.has_valid_coordinates():
+            self.add_robo_coordinates_images_to_report(report)
+        if self.do_roaming and self.roaming_bssids:
+            report.set_table_title("Roaming APs / BSSIDs")
+            report.build_table_title()
+            nodes, node_bands, ap_bssids = [], [], []
+            for node, band_map in self.roaming_bssids.items():
+                for band, bssid in band_map.items():
+                    nodes.append(node)
+                    node_bands.append(band.upper())
+                    ap_bssids.append(bssid)
+            report.set_table_dataframe(pd.DataFrame({
+                'AP / Node': nodes,
+                'Band': node_bands,
+                'BSSID': ap_bssids,
+            }))
+            report.build_table()
+
+        if self.do_bandsteering and self.bssids:
+            band_order = ["2.4 GHz", "5 GHz", "6 GHz"]
+            ap_bssids, node_bands = [], []
+            for index, bssid in enumerate(self.bssids):
+                ap_bssids.append(bssid)
+                node_bands.append(band_order[index] if index < len(band_order) else "Unknown")
+            report.set_table_title("Band Steering BSSIDs")
+            report.build_table_title()
+            report.set_table_dataframe(pd.DataFrame({
+                'BSSID': ap_bssids,
+                'Band': node_bands,
+            }))
+            report.build_table()
+
+        self.add_results_to_report(report, data_set)
 
     # Real-client report look per traffic class (tdr): name, bar colour, colour of the upload bar in Bi-direction
     REAL_TOS_LOOK = {'VO': ('Voice (VO)', '#1f6f58', 'lightgrey'), 'VI': ('Video (VI)', '#2f80ed', 'lightskyblue'),
