@@ -886,12 +886,14 @@ class Ping(Realm):
                                          {port: data['name'] for port, data in self.result_json.items()})
 
     @staticmethod
-    def build_wifi_analysis_section(report, wifi_analysis_stats, wifi_analysis_log, port_to_name):
+    def build_wifi_analysis_section(report, wifi_analysis_stats, wifi_analysis_log, port_to_name, suffix='', test_label='the ping test'):
         """Adds the Wi-Fi connectivity event summary graph and stats table to the report, port_to_name maps a port to the name shown for it.
-        Also copies the Wi-Fi messages the analysis was based on to the report folder. Does nothing if there are no Wi-Fi analysis stats."""
+        Also copies the Wi-Fi messages the analysis was based on to the report folder. Does nothing if there are no Wi-Fi analysis stats.
+        suffix is added to the graph id and file names, so that a report with several of these sections (lf_mixed_traffic.py)
+        does not share them. test_label names the test in the section text."""
         if wifi_analysis_log and os.path.exists(wifi_analysis_log):
             try:
-                shutil.copy(wifi_analysis_log, os.path.join(report.path_date_time, "wifi_analysis_messages.json"))
+                shutil.copy(wifi_analysis_log, os.path.join(report.path_date_time, "wifi_analysis_messages{}.json".format(suffix)))
             except OSError as error:
                 logger.warning("Wifi analysis messages could not be copied to the report folder: {}".format(error))
         if not wifi_analysis_stats:
@@ -906,12 +908,10 @@ class Ping(Realm):
             # Red=Disconnected, Yellow=Scans, Orange=Association Attempts, Grey=Rejected, Green=Connected.
             colors = ['#e74c3c', '#f1c40f', '#e67e22', '#95a5a6', '#27ae60']
 
-            report.set_custom_html('<div style="page-break-before: always;"></div>')
-            report.build_custom()
             report.set_obj_html(
                 _obj_title="Client Connectivity Event Summary",
-                _obj="This graph summarizes connection-related events observed during the ping test. "
-                     "These metrics provide insight into client stability and wireless connectivity performance.")
+                _obj="This graph summarizes connection-related events observed during {}. "
+                     "These metrics provide insight into client stability and wireless connectivity performance.".format(test_label))
             report.build_objective()
             # One series per event, stacked, so every event has its own colour and legend entry
             data_set = [[value if index == series_index else 0 for index, value in enumerate(totals)]
@@ -920,7 +920,7 @@ class Ping(Realm):
                                  _xaxis_name="",
                                  _yaxis_name="Count",
                                  _xaxis_categories=categories,
-                                 _graph_image_name="wifi_connectivity_status",
+                                 _graph_image_name="wifi_connectivity_status" + suffix,
                                  _label=categories,
                                  _graph_title="Client Connectivity Status",
                                  _title_size=16,
@@ -993,8 +993,6 @@ class Ping(Realm):
                 return
             payload = {'clients': clients, 'stations': stations, 'segments': segments, 'duration': round(test_seconds, 3),
                        'emptyMessage': "No time-series ping samples were collected"}
-            report.set_custom_html('<div style="page-break-before: always;"></div>')
-            report.build_custom()
             report.set_obj_html(
                 _obj_title="Client Connectivity Results Throughout the Test Duration",
                 _obj=("The graph illustrates the connectivity status of all wireless clients during the test based on connectivity monitoring during the test execution. "
@@ -1082,8 +1080,6 @@ class Ping(Realm):
         if responding:
             rtts = [rtt for rtt, _ in responding]
             no_reply = len(names) - len(responding)
-            report.set_custom_html('<div style="page-break-before: always;"></div>')
-            report.build_custom()
             report.set_obj_html(
                 _obj_title="Per Client Average RTT",
                 _obj='The graph below illustrates the average round-trip time observed by each Wi-Fi client during the test. The X-axis represents '
@@ -1096,8 +1092,6 @@ class Ping(Realm):
                                  'Per Client Average RTT', 'per_client_rtt' + suffix, ['#2f80ed'], tidy)
 
         lossy = sorted((scores['loss'][i], names[i]) for i in range(len(names)) if scores['loss'][i] > 0)
-        report.set_custom_html('<div style="page-break-before: always;"></div>')
-        report.build_custom()
         if lossy:
             report.set_obj_html(
                 _obj_title="Per Client Packet Loss",
@@ -1112,8 +1106,6 @@ class Ping(Realm):
             report.build_objective()
 
         if names:
-            report.set_custom_html('<div style="page-break-before: always;"></div>')
-            report.build_custom()
             report.set_obj_html(
                 _obj_title="Per Client Packets Sent vs Received",
                 _obj='The graph below compares the number of ICMP packets sent and received by each Wi-Fi client during the test. The X-axis represents '
@@ -1152,34 +1144,9 @@ class Ping(Realm):
                                 indices.append(i)
         return sorted(set(indices))
 
-    def generate_report(self, result_json=None, result_dir='Ping_Test_Report', report_path='', config_devices='', group_device_map=None):
-        if result_json is not None:
-            self.result_json = result_json
-        logger.info('Generating Report')
-
-        report = lf_report(_output_pdf='interop_ping.pdf',
-                           _output_html='interop_ping.html',
-                           _results_dir_name=result_dir,
-                           _path=report_path)
-        report_path = report.path
-        report_path_date_time = report.path_date_time
-
-        self.write_client_issue_csv(report_path_date_time)
-
-        logger.info('path: {}'.format(report_path))
-        logger.info('path_date_time: {}'.format(report_path_date_time))
-
-        # setting report title
-        client_kind = 'Real' if self.real and not self.enable_virtual else 'Virtual' if self.enable_virtual and not self.real else 'Real and Virtual'
-        report.set_title("LANforge Interop<br>Ping Test<br>"
-                         "<span style='font-size:0.45em; font-weight:400;'>({} Client Connectivity Validation)</span>".format(client_kind))
-        report.build_banner()
-        report.set_custom_html('<style>.table-search-bar { display: none !important; }'
-                               '@media print { .table-wrap { overflow: visible !important; } '
-                               '.chart-card, .table-wrap, .info-card { page-break-inside: avoid; } '
-                               'table.data-table { font-size: 9px; } table.data-table th, table.data-table td { padding: 3px 4px; } }</style>')
-        report.build_custom()
-
+    def prepare_report_data(self):
+        """Fills, from self.result_json, the per-client lists (packets, RTT, MAC, ...) and scores the report is built from.
+        Called by generate_report(); lf_mixed_traffic.py then uses the same values for its own report."""
         self.packets_sent = []
         self.packets_received = []
         self.packets_dropped = []
@@ -1225,36 +1192,45 @@ class Ping(Realm):
                 self.devices_with_errors.append(device)
                 self.remarks.append(','.join(device_data['remarks']))
 
-        ports = list(self.result_json)
-        client_names = [device_data['name'] for device_data in self.result_json.values()]
-        scores = self.build_client_scores(self.packets_sent, self.packets_received, self.device_avg)
-        overall_score = round(sum(scores['ping']) / len(scores['ping']), 2) if scores['ping'] else 0.0
-        overall_rating, overall_color = lf_report.classify_score_rating(overall_score)
-        rating_colors = {label: color for _, label, color in lf_report.SCORE_RATING_BANDS}
+        self.report_ports = list(self.result_json)
+        self.report_os_type = os_type
+        self.report_client_names = [device_data['name'] for device_data in self.result_json.values()]
+        self.report_scores = self.build_client_scores(self.packets_sent, self.packets_received, self.device_avg)
+        self.report_overall_score = round(sum(self.report_scores['ping']) / len(self.report_scores['ping']), 2) if self.report_scores['ping'] else 0.0
 
-        # objective and description
-        report.set_obj_html(_obj_title='Test Overview',
-                            _obj='''The ping test assesses network connectivity for wireless clients, such as Android, Linux, Windows, and macOS
-                            devices and virtual stations, by sending ICMP echo requests from each client to a target host and measuring the round-trip
-                            time (RTT) of every reply. The test detects packet loss, delays, and response-time variations across clients, ensuring
-                            effective device communication and helping identify connectivity problems. The expected behavior is for every associated
-                            client to receive replies consistently, with low packet loss and stable RTT for the duration of the test.
-                            ''')
-        report.build_objective()
+    def get_verdict_summary(self):
+        """The overall result of the test as {'rating', 'score'}, for a report that sums up several tests (lf_mixed_traffic.py).
+        Needs prepare_report_data() (called by generate_report())."""
+        rating, _ = lf_report.classify_score_rating(self.report_overall_score)
+        return {'rating': rating, 'score': '{:.2f}%'.format(self.report_overall_score)}
 
+    def add_verdict_to_report(self, report, title='Overall Test Verdict'):
+        """Adds the verdict card (devices, target, overall ping score and rating) and the Key Findings. Needs prepare_report_data()."""
+        overall_rating, overall_color = lf_report.classify_score_rating(self.report_overall_score)
         report.build_info_card(
-            title='Overall Test Verdict',
+            title=title,
             items=[
-                {'label': 'Total Devices Tested', 'value': str(len(ports))},
+                {'label': 'Total Devices Tested', 'value': str(len(self.report_ports))},
                 {'label': 'Ping Target', 'value': str(self.target)},
-                {'label': 'Overall Ping Score', 'value': '{:.2f} / 100'.format(overall_score)},
+                {'label': 'Overall Ping Score', 'value': '{:.2f}%'.format(self.report_overall_score)},
                 {'label': 'Overall Rating', 'value': "<span style='color:{}; font-weight:800;'>{}</span>".format(overall_color, overall_rating)},
             ])
-        self.add_key_findings_to_report(report, self.packets_sent, self.packets_received, self.device_avg, scores)
-        self.add_client_graphs_to_report(report, self.report_names, self.packets_sent, self.packets_received, self.device_avg, scores)
+        self.add_key_findings_to_report(report, self.packets_sent, self.packets_received, self.device_avg, self.report_scores)
 
-        report.set_custom_html('<div style="page-break-before: always;"></div>')
-        report.build_custom()
+    def add_results_to_report(self, report):
+        """Adds the per client RTT, packet loss and packets sent vs received graphs. Needs prepare_report_data()."""
+        self.add_client_graphs_to_report(report, self.report_names, self.packets_sent, self.packets_received, self.device_avg,
+                                         self.report_scores)
+
+    def add_results_table_to_report(self, report, group_device_map=None, report_path=''):
+        """Adds the Overall Tabular Results for all Wi-Fi Clients (one table per group when groups are given), the live view
+        images, and the notes on unreachable clients and client remarks. Needs prepare_report_data()."""
+        ports = self.report_ports
+        os_type = self.report_os_type
+        client_names = self.report_client_names
+        scores = self.report_scores
+        rating_colors = {label: color for _, label, color in lf_report.SCORE_RATING_BANDS}
+
         report.set_obj_html(
             _obj_title='Overall Tabular Results for all Wi-Fi Clients',
             _obj='The below table provides detailed per-client ping results -- IP and MAC address, BSSID, channel, packets sent and received, '
@@ -1312,7 +1288,7 @@ class Ping(Realm):
                 report.set_table_dataframe(dataframe)
                 report.rating_build_table('Rating', rating_colors)
             if self.get_live_view:
-                self.add_live_view_images_to_report(report=report, report_path=report_path)
+                self.add_live_view_images_to_report(report=report, report_path=report_path or report.path)
         else:
             report.set_table_dataframe(dataframe)
             report.rating_build_table('Rating', rating_colors)
@@ -1334,6 +1310,53 @@ class Ping(Realm):
             })
             report.set_table_dataframe(dataframe3)
             report.build_table()
+
+    def generate_report(self, result_json=None, result_dir='Ping_Test_Report', report_path='', config_devices='', group_device_map=None):
+        if result_json is not None:
+            self.result_json = result_json
+        logger.info('Generating Report')
+
+        report = lf_report(_output_pdf='interop_ping.pdf',
+                           _output_html='interop_ping.html',
+                           _results_dir_name=result_dir,
+                           _path=report_path)
+        report_path = report.path
+        report_path_date_time = report.path_date_time
+
+        self.write_client_issue_csv(report_path_date_time)
+
+        logger.info('path: {}'.format(report_path))
+        logger.info('path_date_time: {}'.format(report_path_date_time))
+
+        # setting report title
+        client_kind = 'Real' if self.real and not self.enable_virtual else 'Virtual' if self.enable_virtual and not self.real else 'Real and Virtual'
+        report.set_title("LANforge Interop<br>Ping Test<br>"
+                         "<span style='font-size:0.45em; font-weight:400;'>({} Client Connectivity Validation)</span>".format(client_kind))
+        report.build_banner()
+        report.set_custom_html('<style>.table-search-bar { display: none !important; }'
+                               '@media print { .table-wrap { overflow: visible !important; } '
+                               '.chart-card, .table-wrap, .info-card { page-break-inside: avoid; } '
+                               'table.data-table { font-size: 9px; } table.data-table th, table.data-table td { padding: 3px 4px; } }</style>')
+        report.build_custom()
+
+        self.prepare_report_data()
+        os_type = self.report_os_type
+        ports = self.report_ports
+        client_names = self.report_client_names
+
+        # objective and description
+        report.set_obj_html(_obj_title='Test Overview',
+                            _obj='''The ping test assesses network connectivity for wireless clients, such as Android, Linux, Windows, and macOS
+                            devices and virtual stations, by sending ICMP echo requests from each client to a target host and measuring the round-trip
+                            time (RTT) of every reply. The test detects packet loss, delays, and response-time variations across clients, ensuring
+                            effective device communication and helping identify connectivity problems. The expected behavior is for every associated
+                            client to receive replies consistently, with low packet loss and stable RTT for the duration of the test.
+                            ''')
+        report.build_objective()
+
+        self.add_verdict_to_report(report)
+        self.add_results_to_report(report)
+        self.add_results_table_to_report(report, group_device_map=group_device_map, report_path=report_path)
 
         self.add_wifi_analysis_to_report(report)
         self.add_connectivity_timeline_to_report(report)
@@ -1659,8 +1682,10 @@ class Ping(Realm):
 
         return self.bg_stats
 
-    def add_background_ping_to_report(self, report):
-        """Adds the background ping timeline and duration summary when results are available."""
+    def add_background_ping_to_report(self, report, suffix=''):
+        """Adds the background ping timeline and duration summary when results are available.
+        suffix is added to the graph id, so that a report with several of these sections (lf_mixed_traffic.py)
+        does not share it."""
         if not self.bg_stats:
             return False
 
@@ -1719,12 +1744,12 @@ class Ping(Realm):
             report.set_custom_html("""
                 <div class='chart-card'>
                   <h3>Wireless Client Connectivity Status vs Time</h3>
-                  <div id='background-ping-connectivity-timeline' class='chart'></div>
+                  <div id='background-ping-connectivity-timeline{suffix}' class='chart'></div>
                   <script>
-                    window.__lfModernReport.renderConnectivityTimeline('background-ping-connectivity-timeline', {payload});
+                    window.__lfModernReport.renderConnectivityTimeline('background-ping-connectivity-timeline{suffix}', {payload});
                   </script>
                 </div>
-                """.format(payload=json.dumps(payload)))
+                """.format(payload=json.dumps(payload), suffix=suffix))
             report.build_custom()
             report.set_table_title("Ping statistics collected for all wireless clients during the test (target {}, duration {}, {}s interval)".format(
                 self.target, duration, self.interval))
