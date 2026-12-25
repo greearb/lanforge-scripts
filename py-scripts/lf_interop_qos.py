@@ -1491,16 +1491,32 @@ class ThroughputQOS(Realm):
                         current_tos = temp[0].split('_')[-1]
                         temp = int(temp[1])
                         counter = 0
-                        if int(self.cx_profile.side_a_min_bps) != 0:
-                            tos_upload[current_tos].append(connections_upload[sta])
-                            tos_drop_dict['rx_drop_b'][current_tos].append(drop_b_per[counter])
-                            tx_b_upload[current_tos].append(int(f"{tx_endps_upload['%s-B' % sta]['tx pkts ll']}"))
-                            rx_a_upload[current_tos].append(int(f"{rx_endps_upload['%s-A' % sta]['rx pkts ll']}"))
+                        # An endpoint can be missing from the response for a moment: skip it instead of stopping the test, as for the download.
+                        try:
+                            if int(self.cx_profile.side_a_min_bps) != 0:
+                                tos_upload[current_tos].append(connections_upload[sta])
+                                tos_drop_dict['rx_drop_b'][current_tos].append(drop_b_per[counter])
+                                tx_b_upload[current_tos].append(int(f"{tx_endps_upload['%s-B' % sta]['tx pkts ll']}"))
+                                rx_a_upload[current_tos].append(int(f"{rx_endps_upload['%s-A' % sta]['rx pkts ll']}"))
+                            else:
+                                tos_upload[current_tos].append(float(0))
+                                tos_drop_dict['rx_drop_b'][current_tos].append(float(0))
+                                tx_b_upload[current_tos].append(int(0))
+                                rx_a_upload[current_tos].append(int(0))
+                        # log "CX Not Found" once per occurrence instead of on every tick
+                        except Exception:
+                            if sta not in self.cx_endpoint_lookup_failed_logged:
+                                logger.warning(
+                                    "%s-A/B : Endpoint Not Found\n"
+                                    "Endpoint keys: %s",
+                                    sta,
+                                    [key for endpoint in endps if isinstance(endpoint, dict) for key in endpoint],
+                                )
+                                self.cx_endpoint_lookup_failed_logged.add(sta)
                         else:
-                            tos_upload[current_tos].append(float(0))
-                            tos_drop_dict['rx_drop_b'][current_tos].append(float(0))
-                            tx_b_upload[current_tos].append(int(0))
-                            rx_a_upload[current_tos].append(int(0))
+                            if sta in self.cx_endpoint_lookup_failed_logged:
+                                logger.info(f'{sta}-A/B : Endpoint data is available again.')
+                                self.cx_endpoint_lookup_failed_logged.discard(sta)
                         counter += 1
                     tos_upload.update({"bkQOS": float(f"{sum(tos_upload['BK']):.2f}")})
                     tos_upload.update({"beQOS": float(f"{sum(tos_upload['BE']):.2f}")})
