@@ -861,8 +861,6 @@ class Ping(Realm):
             segments.extend({'clientIndex': client_index, 'start': round(start, 3), 'end': round(end, 3), 'status': status} for status, start, end in spans)
         payload = {'clients': self.device_names, 'stations': list(self.graph_values), 'segments': segments,
                    'duration': round(duration, 3), 'emptyMessage': "No time-series ping samples were collected"}
-        report.set_custom_html('<div style="page-break-before: always;"></div>')
-        report.build_custom()
         report.set_obj_html(
             _obj_title="Client Connectivity Results Throughout the Test Duration",
             _obj=("The graph illustrates the connectivity status of all wireless clients during the test based on connectivity monitoring during the test execution. "
@@ -930,8 +928,6 @@ class Ping(Realm):
             clock_offset = 0
         duration = self.test_duration_seconds()
 
-        report.set_custom_html('<div style="page-break-before: always;"></div>')
-        report.build_custom()
         report.set_obj_html(
             _obj_title='Individual RTT vs Time Plots',
             _obj='The graphs below show the RTT of every ping sent by each Wi-Fi client against the time of the day it was sent at. '
@@ -1391,8 +1387,6 @@ class Ping(Realm):
                                                          {port: data['name'] for port, data in self.result_json.items() if isinstance(data, dict) and 'name' in data})
         self.add_connectivity_timeline_to_report(report, 'ping-connectivity-timeline{}'.format(suffix))
 
-        report.set_custom_html('<div style="page-break-before: always;"></div>')
-        report.build_custom()
         report.set_obj_html(
             _obj_title='Overall Tabular Results for all Wi-Fi Clients',
             _obj='The below table provides detailed per-client ping results -- IP and MAC address, BSSID, channel, packets sent and received, '
@@ -1501,8 +1495,6 @@ class Ping(Realm):
 
     def build_report_footer(self, report, report_path_date_time, config_devices, robot_report=False):
         """Adds the test configuration and the device summary to the report and writes it."""
-        report.set_custom_html('<div style="page-break-before: always;"></div>')
-        report.build_custom()
         report.build_info_card(
             title='Test Configuration',
             items=[{'label': label, 'value': str(value)} for label, value in self.build_test_setup_info(config_devices, robot_report).items()])
