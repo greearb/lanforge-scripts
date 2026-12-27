@@ -876,7 +876,6 @@ class Youtube(Realm):
             self.generic_endps_profile.set_cmd(self.generic_endps_profile.created_endp[-(i + 1)], cmd)
 
     def select_real_devices(self, real_devices, real_sta_list=None, base_interop_obj=None):
-        final_device_list = []
         """
         Selects real devices for testing.
 
@@ -886,17 +885,7 @@ class Youtube(Realm):
         - base_interop_obj (object, optional): Base interop object to set for Devices.
 
         Returns:
-        - list: list of selected real station names for testing.
-
-        Steps:
-        1. If `real_sta_list` is not provided, queries and retrieves all user-defined real stations from `real_devices`.
-        2. Otherwise, assigns the provided `real_sta_list` to `self.real_sta_list`.
-        3. If `base_interop_obj` is provided, assigns it to `self.Devices`.
-        4. Sorts `self.real_sta_list` based on the second part of each station name.
-        5. Logs an error and exits if no real stations are selected for testing.
-        6. Logs the selected real station names.
-        7. Adds real station data to `self.real_sta_data_dict`.
-        8. Returns the list of selected real station names.
+        - list: selected non-iOS station names with device metadata, in selection order.
         """
         real_devices.get_devices()
         # Query and retrieve all user-defined real stations if `real_sta_list` is not provided
@@ -933,20 +922,19 @@ class Youtube(Realm):
             exit(0)
 
         real_devices.get_devices()
-        self.real_sta_list = self.filter_ios_devices(self.real_sta_list)
-
-        if len(self.real_sta_list) == 0:
-            logger.error('There are no real devices in this testbed. Aborting test')
-            exit(0)
-
-        for sta_name in self.real_sta_list:
+        selected_station_data = {}
+        for sta_name in self.filter_ios_devices(self.real_sta_list):
             if sta_name not in real_devices.devices_data:
                 logger.error(f"Real station '{sta_name}' not in devices data, ignoring it from testing")
-                self.real_sta_list.remove(sta_name)
-
                 continue
 
-            self.real_sta_data_dict[sta_name] = real_devices.devices_data[sta_name]
+            selected_station_data[sta_name] = real_devices.devices_data[sta_name]
+
+        self.real_sta_data_dict = selected_station_data
+        self.real_sta_list = list(selected_station_data)
+        if not self.real_sta_list:
+            logger.error('No usable real devices are available. Aborting test')
+            exit(0)
 
         return self.real_sta_list
 
