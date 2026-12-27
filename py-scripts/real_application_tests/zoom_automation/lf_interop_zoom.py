@@ -51,11 +51,13 @@ NOTES:
 
 import argparse
 import asyncio
+import base64
 import csv
 import glob
 import importlib
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -69,6 +71,7 @@ import time
 import traceback
 from collections import Counter
 from datetime import datetime, timedelta
+from html import escape
 
 import pandas as pd
 import pytz
@@ -80,6 +83,8 @@ from requests.auth import HTTPBasicAuth
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")))
+# lf_interop_ping imports py-json modules (e.g. station_profile) directly.
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../py-json")))
 
 
 lfcli_base = importlib.import_module("py-json.LANforge.lfcli_base")
@@ -87,15 +92,9 @@ LFCliBase = lfcli_base.LFCliBase
 LFUtils = importlib.import_module("py-json.LANforge.LFUtils")
 realm = importlib.import_module("py-json.realm")
 Realm = realm.Realm
-lf_report = importlib.import_module("py-scripts.lf_report")
-lf_report = lf_report.lf_report
-lf_graph = importlib.import_module("py-scripts.lf_graph")
-lf_bar_graph = lf_graph.lf_bar_graph
-lf_scatter_graph = lf_graph.lf_scatter_graph
-lf_bar_graph_horizontal = lf_graph.lf_bar_graph_horizontal
-lf_line_graph = lf_graph.lf_line_graph
-lf_stacked_graph = lf_graph.lf_stacked_graph
-lf_horizontal_stacked_graph = lf_graph.lf_horizontal_stacked_graph
+from report_v2.lf_report_v2 import lf_report  # noqa: E402
+from report_v2.lf_graph_v2 import lf_bar_graph  # noqa: E402
+lf_bar_graph_v1 = importlib.import_module("py-scripts.lf_graph").lf_bar_graph
 DeviceConfig = importlib.import_module("py-scripts.DeviceConfig")
 lf_base_interop_profile = importlib.import_module("py-scripts.lf_base_interop_profile")
 RealDevice = lf_base_interop_profile.RealDevice
@@ -123,6 +122,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 robo_base_class = importlib.import_module("py-scripts.lf_base_robo")
+lf_interop_ping = importlib.import_module("py-scripts.lf_interop_ping")
+ClientAnalysis = importlib.import_module("py-scripts.lf_wifi_msgs").ClientAnalysis
 
 WINDOWS_ZOOM_DIR = r".\local\real_application_test\zoom_automation"  # zoom.bat/ctzoom.bash live on the client Laptops
 LINUX_ZOOM_DIR = "./local/real_application_test/zoom_automation"
@@ -171,10 +172,26 @@ class ZoomAutomation(Realm):
         mac_dir=MACOS_ZOOM_DIR,
         bs_graph=False,
         measurement_mode="per_point",
+        wifi_analysis=False,
+        enable_bg_ping=False,
+        bg_ping_target=None,
+        bg_ping_interval=1,
+        dut_model="",
+        dut_firmware="",
     ):
 
         super().__init__(lfclient_host=lanforge_ip)
         self.upstream_port = upstream_port
+        # Optional connectivity collectors, started once the call is running.
+        self.wifi_analysis_enabled = wifi_analysis
+        self.enable_bg_ping = enable_bg_ping
+        self.bg_ping_target = bg_ping_target
+        self.bg_ping_interval = bg_ping_interval
+        self.dut_model = dut_model
+        self.dut_firmware = dut_firmware
+        self.connectivity_started = False
+        self.background_ping = None
+        self.wifi_analysis_stats = {}
         self.window_dir = window_dir
         self.linux_dir = linux_dir
         self.mac_dir = mac_dir
@@ -193,6 +210,9 @@ class ZoomAutomation(Realm):
         self.login_completed = False  # Initially set to False
         # Why the host's run failed before the meeting was ready, from /login_failed.
         self.login_failed_reason = None
+        self.host_error = None  # last wait_for_host_ready() failure, kept for the abort reason
+        self.abort_reason = None  # why the test stopped early; first Key Finding
+        self.not_joined_devices = set()  # devices that missed a meeting, for the Key Findings
         self.remote_login_url = ""  # Initialize remote login URL
         self.remote_login_passwd = ""  # Initialize remote login password
         self.signin_email = signin_email
@@ -257,6 +277,7 @@ class ZoomAutomation(Realm):
         self.config = config
         self.selected_groups = list(selected_groups or [])
         self.selected_profiles = list(selected_profiles or [])
+        self.group_resources = {}  # group name -> resource ids, for the per-group tables
         self.duration = duration
         self.zoom_stats_data = {"raw_qos": [], "summary": {}}
         self.env_file = env_file
@@ -1435,6 +1456,7 @@ class ZoomAutomation(Realm):
                 self.host_failure_coords if record_in is None else record_in
             )
             if not self.host_ever_ready:
+                self.abort_reason = f"{reason} at {where}" + (f": {self.host_error}" if self.host_error else "")
                 logger.error(
                     f"{reason} on the very first round ({where}) — this points to "
                     "a host device problem rather than a location issue. Aborting "
@@ -1447,6 +1469,7 @@ class ZoomAutomation(Realm):
             )
             return True
 
+        self.abort_reason = reason + (f": {self.host_error}" if self.host_error else "")
         logger.error(f"{reason}. Aborting test.")
         sys.exit(1)
 
@@ -1460,8 +1483,10 @@ class ZoomAutomation(Realm):
         """
         deadline = time.time() + timeout
         host_endp = self.generic_endps_profile.created_endp[0]
+        self.host_error = None
         while not self.login_completed:
             if self.login_failed_reason:
+                self.host_error = self.login_failed_reason
                 logger.error(
                     f"The host device ({host_endp}) could not get the meeting ready: "
                     f"{self.login_failed_reason}"
@@ -1470,6 +1495,7 @@ class ZoomAutomation(Realm):
                 self.cleanup_generic_endpoints()
                 return False
             if time.time() >= deadline:
+                self.host_error = f"no reply from the host device within {timeout} seconds"
                 logger.error(
                     f"Timed out after {timeout}s waiting for host device ({host_endp}) to log in."
                 )
@@ -1609,6 +1635,7 @@ class ZoomAutomation(Realm):
                     f"Joined: {self.participants_joined}, Expected: {expected}"
                 )
                 if missing:
+                    self.not_joined_devices.update(missing)
                     logger.warning(f"Devices that did not join the meeting: {missing}")
                 break
             logger.info(
@@ -1647,11 +1674,13 @@ class ZoomAutomation(Realm):
                 self._record_round_issue(self.host_failure_coords)
                 return True
             else:
+                self.abort_reason = "The host device did not send the start signal"
                 logger.error(
                     "Unable to get the start signal from the host device — aborting test."
                 )
                 sys.exit(1)
 
+        self.start_connectivity_monitoring()
         if self.continuous_robo:
             time.sleep(60)
 
@@ -1761,6 +1790,16 @@ class ZoomAutomation(Realm):
                     )
                 logger.info("Monitoring the Test")
                 time.sleep(5)
+            # the host uploads the dashboard CSV after ending the meeting, then its own log
+            if self.download_csv and not self.per_point_robo:
+                host_log = os.path.join(self.path, "zoom_client_logs", f"{self.real_sta_hostname[0]}.log")
+                for _ in range(60):
+                    if self.is_csv_available or os.path.exists(host_log):
+                        break
+                    logger.info("Waiting for the Zoom dashboard CSV from the host")
+                    time.sleep(5)
+                if not self.is_csv_available:
+                    logger.warning("The host did not send the Zoom dashboard CSV; the report will have no MOS")
         if self.per_point_robo:
             self.generic_endps_profile.stop_cx()
             self.cleanup_generic_endpoints()
@@ -2415,6 +2454,11 @@ class ZoomAutomation(Realm):
                 else:
                     summary[device][metric_key] = parsed_value
 
+            resolution = row.get("Video (Receiving) Resolution")
+            # always set, so every row of the per-client CSV has the same columns
+            summary[device]["video_input_resolution"] = (
+                str(resolution).strip() if self.get_resolution_height(resolution) else "")
+
             if (
                 csv_host_name
                 and self._clean_zoom_participant_name(device)
@@ -2466,8 +2510,12 @@ class ZoomAutomation(Realm):
                     host_device_key = device
 
             temp_values = {m: {f: [] for f in fields} for m in metrics}
+            resolutions = []
 
             for sample in participant.get("user_qos", []):
+                resolution = (sample.get("video_input") or {}).get("resolution")
+                if self.get_resolution_height(resolution):
+                    resolutions.append(str(resolution).strip())
                 for m in metrics:
                     data = sample.get(m, {})
                     for f in fields:
@@ -2482,6 +2530,9 @@ class ZoomAutomation(Realm):
                         summary[device][f"{m}_{f}_avg"] = round(
                             sum(vals) / len(vals), 2
                         )
+            # always set, so every row of the per-client CSV has the same columns
+            summary[device]["video_input_resolution"] = (
+                Counter(resolutions).most_common(1)[0][0] if resolutions else "")
 
         if summary and host_device_key not in summary:
             host_device_key = next(iter(summary))
@@ -2564,594 +2615,743 @@ class ZoomAutomation(Realm):
 
         return True
 
-    def generate_report(self):
-        report = lf_report(_output_pdf='zoom_call_report.pdf',
-                           _output_html='zoom_call_report.html',
-                           _results_dir_name="zoom_call_report",
-                           _path=self.path)
-        report_path_date_time = report.get_path_date_time()
-        self.report = report
-        self.report_path_date_time = report_path_date_time
+    # --- Report: one layout for client-CSV, API/dashboard and robot per-point runs ---
+    ZOOM_RATING_COLORS = {
+        "Excellent": "#1e7e34", "Good": "#28a745", "Fair": "#f1c40f", "Poor": "#e74c3c",
+    }
+    ZOOM_AUDIO_LATENCY_TARGET_MS = 150
+    ZOOM_VIDEO_LATENCY_TARGET_MS = 200
+    ZOOM_JITTER_TARGET_MS = 30
+    ZOOM_PACKET_LOSS_TARGET_PERCENT = 1
+    ZOOM_GOOD_RSSI_DBM = -67
+    ZOOM_LOW_FPS = 5  # at or below this, received video looks choppy
 
-        report.set_title("Zoom Call Automated Report")
-        report.build_banner()
+    @staticmethod
+    def report_mos_rating(value):
+        """Rating band for a MOS value (Excellent >= 4.00, Good >= 3.50, Fair >= 3.00, Poor below)."""
+        try:
+            score = float(value)
+        except (TypeError, ValueError):
+            return "N/A"
+        if not math.isfinite(score):
+            return "N/A"
+        for threshold, rating in [(4.0, "Excellent"), (3.5, "Good"), (3.0, "Fair")]:
+            if score >= threshold:
+                return rating
+        return "Poor"
 
-        report.set_table_title("Objective:")
-        report.build_table_title()
-        report.set_text("The objective is to conduct automated Zoom call tests across multiple laptops to gather statistics on sent audio, video, and received audio, video performance." +
-                        "The test will collect these statistics and store them in a CSV file. Additionally, automated graphs will be generated using the collected data.")
-        report.build_text_simple()
+    @staticmethod
+    def parse_number(value):
+        """Return a stat as a float, or None; handles 41, "41 ms", "0.5 %" and "Good(4.41)"."""
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return float(value) if math.isfinite(value) else None
+        match = re.search(r"-?\d+(?:\.\d+)?", str(value))
+        return float(match.group()) if match else None
 
-        report.set_table_title("Test Parameters:")
-        report.build_table_title()
-        testtype = ""
-        if self.audio and self.video:
-            testtype = "AUDIO & VIDEO"
-        elif self.audio:
-            testtype = "AUDIO"
-        elif self.video:
-            testtype = "VIDEO"
+    @staticmethod
+    def get_resolution_height(value):
+        """Video height in lines from "640*360", "1280x720" or "360p"; None if unknown."""
+        numbers = [int(number) for number in re.findall(r"\d+", str(value or "")) if int(number) > 0]
+        if not numbers:
+            return None
+        return min(numbers[:2]) if len(numbers) >= 2 else numbers[0]
 
-        if self.config:
-            test_parameters = pd.DataFrame([{
-                "Configured Devices": self.hostname_os_combination,
-                'No of Clients': f'W({self.windows}),L({self.linux}),M({self.mac})',
-                'Test Duration(min)': self.duration,
-                'EMAIL ID': self.signin_email,
-                "PASSWORD": self.signin_passwd,
-                "HOST": self.real_sta_list[0],
-                "TEST TYPE": testtype,
-                "SSID": self.ssid,
-                "Security": self.security
+    @staticmethod
+    def get_average(values):
+        values = [value for value in values if value is not None and math.isfinite(value)]
+        return sum(values) / len(values) if values else None
 
-            }])
-        elif len(self.selected_groups) > 0 and len(self.selected_profiles) > 0:
-            gp_pairs = zip(self.selected_groups, self.selected_profiles)
-
-            gp_map = ", ".join(f"{group} -> {profile}" for group, profile in gp_pairs)
-
-            test_parameters = pd.DataFrame([{
-                "Configuration": gp_map,
-                "Configured Devices": self.hostname_os_combination,
-                'No of Clients': f'W({self.windows}),L({self.linux}),M({self.mac})',
-                'Test Duration(min)': self.duration,
-                'EMAIL ID': self.signin_email,
-                "PASSWORD": self.signin_passwd,
-                "HOST": self.real_sta_list[0],
-                "TEST TYPE": testtype,
-
-            }])
-        else:
-
-            test_parameters = pd.DataFrame([{
-                "Configured Devices": self.hostname_os_combination,
-                'No of Clients': f'W({self.windows}),L({self.linux}),M({self.mac})',
-                'Test Duration(min)': self.duration,
-                'EMAIL ID': self.signin_email,
-                "PASSWORD": self.signin_passwd,
-                "HOST": self.real_sta_list[0],
-                "TEST TYPE": testtype,
-
-            }])
-        report.set_table_dataframe(test_parameters)
-        report.build_table()
-
-        client_array = []
-        accepted_clients = []
-        no_csv_client = []
-        rejected_clients = []
-        final_dataset = []
-        accepted_ostypes = []
-        max_audio_jitter_s, min_audio_jitter_s = [], []
-        max_audio_jitter_r, min_audio_jitter_r = [], []
-        max_audio_latency_s, min_audio_latency_s = [], []
-        max_audio_latency_r, min_audio_latency_r = [], []
-        max_audio_pktloss_s, min_audio_pktloss_s = [], []
-        max_audio_pktloss_r, min_audio_pktloss_r = [], []
-
-        max_video_jitter_s, min_video_jitter_s = [], []
-        max_video_jitter_r, min_video_jitter_r = [], []
-        max_video_latency_s, min_video_latency_s = [], []
-        max_video_latency_r, min_video_latency_r = [], []
-        max_video_pktloss_s, min_video_pktloss_s = [], []
-        max_video_pktloss_r, min_video_pktloss_r = [], []
-        for i in range(0, len(self.device_names)):
-            temp_max_audio_jitter_s, temp_min_audio_jitter_s = 0.0, 0.0
-            temp_max_audio_jitter_r, temp_min_audio_jitter_r = 0.0, 0.0
-            temp_max_audio_latency_s, temp_min_audio_latency_s = 0.0, 0.0
-            temp_max_audio_latency_r, temp_min_audio_latency_r = 0.0, 0.0
-            temp_max_audio_pktloss_s, temp_min_audio_pktloss_s = 0.0, 0.0
-            temp_max_audio_pktloss_r, temp_min_audio_pktloss_r = 0.0, 0.0
-
-            temp_max_video_jitter_s, temp_min_video_jitter_s = 0.0, 0.0
-            temp_max_video_jitter_r, temp_min_video_jitter_r = 0.0, 0.0
-            temp_max_video_latency_s, temp_min_video_latency_s = 0.0, 0.0
-            temp_max_video_latency_r, temp_min_video_latency_r = 0.0, 0.0
-            temp_max_video_pktloss_s, temp_min_video_pktloss_s = 0.0, 0.0
-            temp_max_video_pktloss_r, temp_min_video_pktloss_r = 0.0, 0.0
-            per_client_data = {
-                "audio_jitter_s": [],
-                "audio_jitter_r": [],
-                "audio_latency_s": [],
-                "audio_latency_r": [],
-                "audio_pktloss_s": [],
-                "audio_pktloss_r": [],
-                "video_jitter_s": [],
-                "video_jitter_r": [],
-                "video_latency_s": [],
-                "video_latency_r": [],
-                "video_pktloss_s": [],
-                "video_pktloss_r": [],
-            }
+    def read_client_csv_stats(self):
+        """Average each client's <hostname>.csv stats; a non-numeric value drops the client."""
+        columns = {
+            "audio_input_latency_avg": "Receive Audio Latency (ms)",
+            "audio_input_jitter_avg": "Receive Audio Jitter (ms)",
+            "audio_input_avg_loss_avg": "Receive Audio Packet loss (%)",
+            "video_input_latency_avg": "Receive Video Latency (ms)",
+            "video_input_jitter_avg": "Receive Video Jitter (ms)",
+            "video_input_avg_loss_avg": "Receive Video Packet loss (%)",
+            "audio_output_latency_avg": "Sent Audio Latency (ms)",
+            "audio_output_jitter_avg": "Sent Audio Jitter (ms)",
+            "audio_output_avg_loss_avg": "Sent Audio Packet loss (%)",
+            "video_output_latency_avg": "Sent Video Latency (ms)",
+            "video_output_jitter_avg": "Sent Video Jitter (ms)",
+            "video_output_avg_loss_avg": "Sent Video Packet loss (%)",
+        }
+        device_data = {}
+        for name in self.device_names:
+            csv_path = os.path.join(self.path, f"{name}.csv")
+            if not os.path.exists(csv_path):
+                logger.warning(f"File not found: {csv_path}, skipping...")
+                continue
+            values = {key: [] for key in columns}
+            frame_rates, resolutions = [], []
             try:
-                file_path = os.path.join(self.path, f'{self.device_names[i]}.csv')
-                if not os.path.exists(file_path):
-                    logging.warning(f"File not found: {file_path}, skipping...")
+                with open(csv_path, mode="r", encoding="utf-8", errors="ignore") as file:
+                    reader = csv.DictReader(file)
+                    missing = [column for column in columns.values() if column not in (reader.fieldnames or [])]
+                    if missing:
+                        raise ValueError("missing column(s) {}".format(", ".join(f"'{column}'" for column in missing)))
+                    for line, row in enumerate(reader, start=2):  # line 1 is the header
+                        for key, column in columns.items():
+                            value = row[column]
+                            try:
+                                values[key].append(float(value.split(" ")[0].replace("%", "")) if "loss" in key
+                                                   else float(value))
+                            except (AttributeError, TypeError, ValueError):
+                                raise ValueError(f"line {line}, column '{column}' is not a number: {value!r}") from None
+                        # fps/resolution only feed Recv Video: skip bad values
+                        frame_rates.append(self.parse_number(row.get("Receive Video Frames ps (khz)")))
+                        if self.get_resolution_height(row.get("Receive Video Resolution (khz)")):
+                            resolutions.append(row["Receive Video Resolution (khz)"])
+            except Exception as error:
+                logger.error(f"Leaving client {name} out of the results: {csv_path}: {error}")
+                continue
+            if not any(values.values()):
+                logger.warning(f"Leaving client {name} out of the results: {csv_path} has no data rows")
+                continue
+            stats = {key: round(sum(samples) / len(samples), 2) for key, samples in values.items()}
+            average_fps = self.get_average(frame_rates)
+            stats["video_input_frame_rate_avg"] = round(average_fps, 2) if average_fps is not None else None
+            if resolutions:
+                stats["video_input_resolution"] = Counter(resolutions).most_common(1)[0][0]
+            device_data[name] = stats
+        return device_data
+
+    def format_recv_video(self, stats):
+        """Recv Video cell, e.g. "360p 8fps" or "2 fps"."""
+        resolution = self.get_resolution_height(stats.get("video_input_resolution"))
+        frame_rate = self.parse_number(stats.get("video_input_frame_rate_avg"))
+        parts = []
+        if resolution:
+            parts.append(f"{resolution}p")
+        if frame_rate is not None:
+            parts.append(f"{frame_rate:.0f}fps" if resolution else f"{frame_rate:.0f} fps")
+        return " ".join(parts) if parts else "–"
+
+    def report_mos_rows(self, device_data):
+        """One row per configured client with its received audio/video stats, MOS and rating."""
+        rows = []
+        for index, name in enumerate(self.real_sta_hostname):
+            stats = device_data.get(name) or {}
+            audio_mos = self.parse_number(stats.get("audio_mos_avg")) if self.audio else None
+            video_mos = self.parse_number(stats.get("video_mos_avg")) if self.video else None
+            if self.audio and self.video:
+                overall = 0.6 * audio_mos + 0.4 * video_mos if audio_mos is not None and video_mos is not None else None
+            else:
+                overall = audio_mos if self.audio else video_mos
+            row = {
+                "name": name,
+                "resource": ".".join(self.real_sta_list[index].split(".")[:2]) if index < len(self.real_sta_list) else "",
+                "label": f"{name} (Host)" if index == 0 else name,
+                "os": self.real_sta_os_type[index] if index < len(self.real_sta_os_type) else "",
+                "mac": self.mac_list[index] if index < len(getattr(self, "mac_list", [])) else "",
+                "rssi": self.parse_number(self.rssi_list[index]) if index < len(getattr(self, "rssi_list", [])) else None,
+                "link_rate": (str(self.link_rate_list[index] or "").strip() or None)
+                if index < len(getattr(self, "link_rate_list", [])) else None,
+                "video_fps": self.parse_number(stats.get("video_input_frame_rate_avg")) if self.video else None,
+                "recv_video": self.format_recv_video(stats) if self.video else "–",
+                "audio_mos": audio_mos,
+                "video_mos": video_mos,
+                "overall_mos": round(overall, 2) if overall is not None else None,
+            }
+            for media in ("audio", "video"):
+                for metric, key in (("bitrate", "bitrate"), ("latency", "latency"), ("jitter", "jitter"),
+                                    ("loss", "avg_loss")):
+                    enabled = getattr(self, media)
+                    row[f"{media}_{metric}"] = self.parse_number(stats.get(f"{media}_input_{key}_avg")) if enabled else None
+                    row[f"{media}_sent_{metric}"] = (self.parse_number(stats.get(f"{media}_output_{key}_avg"))
+                                                     if enabled else None)
+            # only values the report shows count: a client Zoom merely listed has none
+            row["has_data"] = any(value is not None for key, value in row.items()
+                                  if key.startswith(("audio_", "video_")))
+            row["rating"] = self.report_mos_rating(row["overall_mos"]) if row["overall_mos"] is not None else "–"
+            rows.append(row)
+        return rows
+
+    def get_device_average(self, locations, key):
+        """Average per client across locations first, so every client weighs the same."""
+        per_device = {}
+        for _label, rows in locations:
+            for row in rows:
+                if row[key] is not None:
+                    per_device.setdefault(row["name"], []).append(row[key])
+        return self.get_average(self.get_average(values) for values in per_device.values())
+
+    def get_client_counts(self):
+        return f"Windows: {self.windows}, macOS: {self.mac}, Linux: {self.linux}, Android: {self.android}"
+
+    def add_test_overview(self):
+        """Add the title banner and the Test Overview text."""
+        self.report.set_title(
+            "LANforge Interop<br>Zoom Call Test<br>"
+            "<span style='font-size:0.55em;'>(Real Client Performance Validation)</span>")
+        self.report.build_banner()
+        self.report.set_obj_html(_obj_title="Test Overview", _obj=(
+            "The objective is to conduct automated Zoom call tests across multiple laptops, desktops and Android "
+            "devices to gather statistics on sent and received audio and video performance. The test collects these "
+            "statistics, stores them in CSV files and generates automated graphs from the collected data."
+            + (" Per-client quality scores (MOS) are taken from the Zoom dashboard QoS export for the meeting and "
+               "combined into an overall score for each client." if self.has_dashboard_mos else "")))
+        self.report.build_objective()
+
+    def add_verdict_and_findings(self, locations):
+        """Add the Overall Test Verdict card and the Key Findings card."""
+        average_audio = self.get_device_average(locations, "audio_mos")
+        average_video = self.get_device_average(locations, "video_mos")
+        average_overall = self.get_device_average(locations, "overall_mos")
+        rating = self.report_mos_rating(average_overall)
+        rating_color = self.ZOOM_RATING_COLORS.get(rating, "#6c757d")
+        items = [{"label": "Total Clients Tested",
+                  "value": f"{len(self.real_sta_hostname)} ({self.get_client_counts()})"}]
+        if not self.has_dashboard_mos:
+            # MOS is expected only with --download_csv (admin account); per-point reports don't read it
+            if self.download_csv and not self.per_point_robo:
+                items.append({"label": "MOS", "value": "Not available"})
+        else:
+            if self.audio:
+                items.append({"label": "Average Audio MOS",
+                              "value": f"{average_audio:.2f} / 5" if average_audio is not None else "N/A"})
+            if self.video:
+                items.append({"label": "Average Video MOS",
+                              "value": f"{average_video:.2f} / 5" if average_video is not None else "N/A"})
+            items.append({"label": "Average Overall MOS",
+                          "value": f"{average_overall:.2f} / 5" if average_overall is not None else "N/A"})
+            items.append({"label": "Overall Rating",
+                          "value": f"<span style='color:{rating_color}; font-weight:800;'>{rating}</span>"})
+        self.report.build_info_card(title="Overall Test Verdict", items=items)
+        self.report.build_findings_card("Key Findings", self.collect_key_findings(locations, average_overall))
+
+    def collect_key_findings(self, locations, average_overall):
+        """Plain-English findings backed by the collected data, most important first."""
+        findings = []
+        rows = [row for _label, location_rows in locations for row in location_rows]
+        configured = len(self.real_sta_hostname)
+        reporting = {row["name"] for row in rows if row["has_data"]}
+        rated = [row for row in rows if row["overall_mos"] is not None]
+
+        def span(values, fmt, sep="–"):
+            low, high = fmt.format(min(values)), fmt.format(max(values))
+            return low if low == high else f"{low}{sep}{high}"
+
+        if self.abort_reason:
+            findings.append({"type": "critical", "text": "The test was aborted. {}.".format(
+                escape(self.abort_reason.rstrip(".")))})
+
+        if rated:
+            low = sorted({row["name"] for row in rated if row["overall_mos"] < 3.5})
+            if not low:
+                rated_names = {row["name"] for row in rated}
+                findings.append({"type": "positive", "text": (
+                    "{} rated Good or Excellent, with an average Overall MOS of {:.2f} ({}).".format(
+                        f"All {len(rated_names)} clients with an Overall MOS" if len(rated_names) > 1
+                        else f"The only client with an Overall MOS ({escape(next(iter(rated_names)))})",
+                        average_overall, self.report_mos_rating(average_overall)))})
+            else:
+                findings.append({"type": "warning", "text": (
+                    "{} rated Fair or Poor; the average Overall MOS was {:.2f} ({}).".format(
+                        ", ".join(escape(name) for name in low), average_overall,
+                        self.report_mos_rating(average_overall)))})
+        elif self.download_csv and not self.per_point_robo:
+            findings.append({"type": "warning", "text": (
+                "No MOS rating was calculated: the Zoom dashboard CSV {}.".format(
+                    "had no MOS for any client" if self.is_csv_available else "was not received"))})
+
+        missing = [name for name in self.real_sta_hostname if name not in reporting]
+        if missing:
+            not_joined = [name for name in missing if name in self.not_joined_devices]
+            no_stats = [name for name in missing if name not in self.not_joined_devices]
+            reasons = []
+            if not_joined:
+                reasons.append("{} did not join the meeting".format(", ".join(escape(name) for name in not_joined)))
+            if no_stats:
+                reasons.append("{} did not report call statistics".format(", ".join(escape(name) for name in no_stats)))
+            findings.append({"type": "warning", "text": (
+                "Call statistics were collected for {} of {} clients; {}.".format(
+                    len(reporting), configured, "; ".join(reasons)))})
+
+        audio_mos = [row["audio_mos"] for row in rows if row["audio_mos"] is not None]
+        if audio_mos:
+            if min(audio_mos) >= 3.5:
+                findings.append({"type": "positive", "text": (
+                    "Audio was clear on every client, with Audio MOS of {}.".format(span(audio_mos, "{:.2f}")))})
+            else:
+                findings.append({"type": "warning", "text": (
+                    "Audio MOS ranged from {}; some clients rated below Good.".format(
+                        span(audio_mos, "{:.2f}", " to ")))})
+
+        enabled = [media for media in ("audio", "video") if getattr(self, media)]
+        measured = [row for row in rows if any(row[f"{media}_{metric}"] is not None
+                                               for media in enabled for metric in ("latency", "jitter", "loss"))]
+        if reporting and not measured:
+            findings.append({"type": "warning", "text": (
+                "No client reported received audio or video stats, so latency, jitter and packet loss could not "
+                "be checked.")})
+        problems = []
+        for row in measured:
+            issues = []
+            for media, target in (("audio", self.ZOOM_AUDIO_LATENCY_TARGET_MS),
+                                  ("video", self.ZOOM_VIDEO_LATENCY_TARGET_MS)):
+                if row[f"{media}_latency"] is not None and row[f"{media}_latency"] > target:
+                    issues.append("{:.0f} ms {} delay".format(row[f"{media}_latency"], media))
+                if row[f"{media}_jitter"] is not None and row[f"{media}_jitter"] > self.ZOOM_JITTER_TARGET_MS:
+                    issues.append("{:.0f} ms {} jitter".format(row[f"{media}_jitter"], media))
+                if row[f"{media}_loss"] is not None and row[f"{media}_loss"] > self.ZOOM_PACKET_LOSS_TARGET_PERCENT:
+                    issues.append("{:.2f}% {} packet loss".format(row[f"{media}_loss"], media))
+            if issues:
+                problems.append((row["name"], issues))
+        if measured:
+            problem_names = {name for name, _issues in problems}
+            good = [row for row in measured if row["name"] not in problem_names]
+            media_key = "audio" if self.audio else "video"
+            delays = [row[f"{media_key}_latency"] for row in good if row[f"{media_key}_latency"] is not None]
+            losses = [row[f"{media}_loss"] for row in good for media in ("audio", "video")
+                      if row[f"{media}_loss"] is not None]
+            details = []
+            if delays:
+                details.append("{} delay {} ms".format(media_key, span(delays, "{:.0f}")))
+            if losses:
+                details.append("packet loss up to {:.2f}%".format(max(losses)) if max(losses) else "no packet loss")
+            if good:  # otherwise the problem-client findings say it all
+                findings.append({"type": "positive" if not problems else "neutral", "text": (
+                    "Latency, jitter and packet loss stayed within target for {} of {} clients{}.".format(
+                        len({row['name'] for row in good}), len({row['name'] for row in measured}),
+                        " ({})".format(", ".join(details)) if details else ""))})
+            for name, issues in problems:
+                findings.append({"type": "critical", "text": "{} was a problem client, with {}.".format(
+                    escape(name), ", ".join(issues))})
+
+        video_by_os = {}
+        for row in rows:
+            if row["video_mos"] is not None:
+                group = "Android" if str(row["os"]).lower() == "android" else "laptops and desktops"
+                video_by_os.setdefault(group, []).append(row["video_mos"])
+        if len(video_by_os) == 2:
+            android, computers = video_by_os["Android"], video_by_os["laptops and desktops"]
+            if self.get_average(computers) - self.get_average(android) >= 0.3:
+                findings.append({"type": "neutral", "text": (
+                    "Video quality was lower on Android (Video MOS {}) than on laptops and desktops "
+                    "({}).".format(span(android, "{:.2f}"), span(computers, "{:.2f}")))})
+
+        low_fps = sorted({row["name"] for row in rows
+                          if row["video_fps"] is not None and row["video_fps"] <= self.ZOOM_LOW_FPS})
+        if low_fps:
+            reporting_video = {row["name"] for row in rows if row["video_fps"] is not None}
+            findings.append({"type": "warning", "text": (
+                "Video was received at {} fps or less on {} ({} of {} clients), so motion would look choppy "
+                "there{}.".format(
+                    self.ZOOM_LOW_FPS, ", ".join(escape(name) for name in low_fps), len(low_fps),
+                    len(reporting_video), " even when its Video MOS is high" if self.has_dashboard_mos else ""))})
+
+        rssi = [row["rssi"] for row in rows if row["rssi"] not in (None, 0)]
+        if rssi:
+            weak = sorted({row["name"] for row in rows
+                           if row["rssi"] not in (None, 0) and row["rssi"] < self.ZOOM_GOOD_RSSI_DBM})
+            if not weak:
+                with_rssi = {row["name"] for row in rows if row["rssi"] not in (None, 0)}
+                findings.append({"type": "positive", "text": (
+                    "Signal strength was good on {} ({} dBm), so Wi-Fi signal was not a limiting factor.".format(
+                        "all clients" if len(with_rssi) == configured
+                        else f"all {len(with_rssi)} clients with an RSSI reading" if len(with_rssi) > 1
+                        else f"the only client with an RSSI reading, {escape(next(iter(with_rssi)))}",
+                        span([-value for value in rssi], "-{:.0f}", " to ")))})
+            else:
+                findings.append({"type": "warning", "text": (
+                    "{} had signal weaker than {} dBm, which may have affected call quality.".format(
+                        ", ".join(escape(name) for name in weak), self.ZOOM_GOOD_RSSI_DBM))})
+
+        wifi_stats = getattr(self, "wifi_analysis_stats", None)
+        if wifi_stats:
+            try:
+                _devices, _attempts, disconnected, _scans, rejected, _connected, _remarks, _cx_time = \
+                    ClientAnalysis.stats_to_lists(wifi_stats)
+                if sum(disconnected) == 0 and sum(rejected) == 0:
+                    findings.append({"type": "positive", "text": (
+                        "No disconnections or association rejections were observed during the call.")})
+                else:
+                    findings.append({"type": "warning", "text": (
+                        "Wireless monitoring recorded {} disconnection{} and {} association rejection{} during "
+                        "the call.".format(sum(disconnected), "" if sum(disconnected) == 1 else "s",
+                                           sum(rejected), "" if sum(rejected) == 1 else "s"))})
+            except Exception as error:
+                logger.warning("Zoom connectivity finding could not be computed: %s", error)
+        return findings
+
+    def add_bar_chart(self, chart_id, title, categories, series, x_name, value_max=None):
+        series = [item for item in series if any(value is not None for value in item["data"])]
+        if not categories or not series:
+            return
+        # ECharts draws category axes bottom-up; reverse so the host is the top bar.
+        payload = {"categories": categories[::-1],
+                   "series": [dict(item, data=item["data"][::-1]) for item in series]}
+        if value_max:
+            payload["valueMax"] = value_max
+        self.report.set_custom_html("""
+            <div class='chart-card'>
+              <h3>{title}</h3>
+              <div id='{chart_id}' class='chart'></div>
+              <script>window.__lfModernReport.renderHorizontalBarChart(
+                {chart_id_json}, {payload}, {x_name}, "Wireless Clients");</script>
+            </div>
+            """.format(title=title, chart_id=chart_id, chart_id_json=json.dumps(chart_id),
+                       payload=json.dumps(payload).replace("</", "<\\/"), x_name=json.dumps(x_name)))
+        self.report.build_custom()
+        self.report.set_custom_html("")
+
+    def add_location_results(self, index, context, rows):
+        """MOS, latency, jitter and packet-loss graphs plus the per-client table for one location."""
+        suffix = f" — {context}" if context else ""
+        plotted = [row for row in rows if row["has_data"]]
+        categories = [row["label"] for row in plotted]
+        media = [(label, color) for enabled, label, color in
+                 [(self.audio, "Audio", "#1b6585"), (self.video, "Video", "#e8743b")] if enabled]
+        media_text = " and ".join(label.lower() for label, _color in media)
+
+        if not plotted:
+            self.report.set_obj_html(_obj_title="Test Results" + suffix,
+                                     _obj=f"No data found for {escape(context) if context else 'this run'}.")
+            self.report.build_objective()
+            return
+        self.report.set_obj_html(_obj_title="Test Results" + suffix, _obj=" ")
+        self.report.build_objective()
+        if any(row["overall_mos"] is not None for row in rows):
+            self.report.set_obj_html(_obj_title="MOS Score per Device", _obj=(
+                "The graph below illustrates the {} MOS observed for each wireless device during the test. The X-axis "
+                "represents the MOS value on a scale of 1 to 5, while the Y-axis lists the individual wireless client "
+                "devices.".format(", ".join(label for label, _c in media) + " and Overall"
+                                  if len(media) > 1 else media[0][0] + " and Overall")))
+            self.report.build_objective()
+            self.add_bar_chart(
+                f"zoom-mos-{index}", "Per Client MOS Score (1–5)", categories,
+                [{"name": f"{label} MOS", "color": color,
+                  "data": [row[f"{label.lower()}_mos"] for row in plotted]} for label, color in media] +
+                [{"name": "Overall MOS", "color": "#4caf50", "data": [row["overall_mos"] for row in plotted]}],
+                "MOS", value_max=5)
+
+        for metric, title, unit in (("latency", "Latency", "ms"), ("jitter", "Jitter", "ms"),
+                                    ("loss", "Packet Loss", "%")):
+            if all(row[f"{label.lower()}_{metric}"] is None for row in plotted for label, _color in media):
+                continue
+            self.report.set_obj_html(_obj_title=f"{title} per Device ({unit})", _obj=(
+                "The graph below illustrates the average received {} {} observed for each wireless device during the "
+                "test. The X-axis represents the {} {}, while the Y-axis lists the individual wireless client "
+                "devices.".format(media_text, title.lower(), title.lower(),
+                                  "in milliseconds" if unit == "ms" else "percentage")))
+            self.report.build_objective()
+            self.add_bar_chart(
+                f"zoom-{metric}-{index}", f"Per Client Avg Received {title} ({unit})", categories,
+                [{"name": f"{label} {title} ({unit})", "color": color,
+                  "data": [row[f"{label.lower()}_{metric}"] for row in plotted]} for label, color in media],
+                f"{title} ({unit})")
+
+        self.report.set_obj_html(_obj_title="Per Client Results" + suffix, _obj=(
+            "The table below combines device details, received {} performance{} for each client "
+            "that joined the call.{}".format(
+                media_text, ", and the MOS rating" if self.has_dashboard_mos else "",
+                " Values shown as “A / V” are audio / video." if len(media) > 1 else "")))
+        self.report.build_objective()
+
+        def pair(row, metric, decimals):
+            values = [row[f"{label.lower()}_{metric}"] for label, _color in media]
+            return " / ".join("–" if value is None else f"{value:.{decimals}f}" for value in values)
+
+        def number(value):
+            return "–" if value is None else f"{value:.2f}"
+
+        av = " A / V" if len(media) > 1 else ""
+        table = pd.DataFrame([{
+            "Device Name": row["label"],
+            "OS Type": row["os"],
+            "MAC": row["mac"] or "–",
+            "RSSI": "–" if row["rssi"] is None else f"{row['rssi']:.0f}",
+            "Link Rate": row["link_rate"] or "–",
+            f"Latency{av} (ms)": pair(row, "latency", 1),
+            f"Jitter{av} (ms)": pair(row, "jitter", 1),
+            f"Pkt Loss{av} (%)": pair(row, "loss", 2),
+            **({"Recv Video": row["recv_video"]} if self.video else {}),
+            **({"Audio MOS": number(row["audio_mos"])} if self.audio and self.has_dashboard_mos else {}),
+            **({"Video MOS": number(row["video_mos"])} if self.video and self.has_dashboard_mos else {}),
+            **({"Overall MOS": number(row["overall_mos"]),
+                "Rating": row["rating"] if row["has_data"] else "No data"} if self.has_dashboard_mos else {}),
+        } for row in rows])
+        csv_name = "zoom_per_client_results{}.csv".format(f"_{index + 1}" if context else "")
+        table.to_csv(os.path.join(self.report_path_date_time, csv_name), index=False)
+        for column in ("OS Type", "Link Rate"):
+            table[column] = table[column].map(
+                lambda value: f"<span style='white-space:nowrap;'>{escape(str(value))}</span>")
+        # rating_build_table keeps the nowrap spans; without MOS there is nothing to color
+        rating_column = "Rating" if self.has_dashboard_mos else "Device Name"
+        rating_colors = self.ZOOM_RATING_COLORS if self.has_dashboard_mos else {}
+        self.report.set_table_dataframe(table)
+        self.report.rating_build_table(rating_column, rating_colors)
+        if self.selected_groups and self.selected_profiles:
+            for group in self.selected_groups:
+                group_table = table[[row["resource"] in self.group_resources.get(group, []) for row in rows]]
+                if group_table.empty:
                     continue
+                self.report.set_obj_html(_obj_title=f"{group} Per Client Results" + suffix, _obj=" ")
+                self.report.build_objective()
+                self.report.set_table_dataframe(group_table)
+                self.report.rating_build_table(rating_column, rating_colors)
 
-                with open(file_path, mode='r', encoding='utf-8', errors='ignore') as file:
-                    csv_reader = csv.DictReader(file)
-                    for row in csv_reader:
+    def add_detailed_stats_report(self, location_rows):
+        """Sent / received bitrate, latency, jitter and packet loss per client."""
+        media = [label for enabled, label in [(self.audio, "Audio"), (self.video, "Video")] if enabled]
+        metrics = (("bitrate", "Bitrate (kbps)", 1), ("latency", "Latency (ms)", 1), ("jitter", "Jitter (ms)", 1),
+                   ("loss", "Pkt Loss (%)", 2))
+        if not media or not any(row["has_data"] for _context, rows in location_rows for row in rows):
+            return
 
-                        per_client_data["audio_jitter_s"].append(float(row["Sent Audio Jitter (ms)"]))
-                        per_client_data["audio_jitter_r"].append(float(row["Receive Audio Jitter (ms)"]))
-                        per_client_data["audio_latency_s"].append(float(row["Sent Audio Latency (ms)"]))
-                        per_client_data["audio_latency_r"].append(float(row["Receive Audio Latency (ms)"]))
-                        per_client_data["audio_pktloss_s"].append(float((row["Sent Audio Packet loss (%)"]).split(" ")[0].replace("%", "")))
-                        per_client_data["audio_pktloss_r"].append(float((row["Receive Audio Packet loss (%)"]).split(" ")[0].replace("%", "")))
-                        per_client_data["video_jitter_s"].append(float(row["Sent Video Jitter (ms)"]))
-                        per_client_data["video_jitter_r"].append(float(row["Receive Video Jitter (ms)"]))
-                        per_client_data["video_latency_s"].append(float(row["Sent Video Latency (ms)"]))
-                        per_client_data["video_latency_r"].append(float(row["Receive Video Latency (ms)"]))
-                        per_client_data["video_pktloss_s"].append(float((row["Sent Video Packet loss (%)"]).split(" ")[0].replace("%", "")))
-                        per_client_data["video_pktloss_r"].append(float((row["Receive Video Packet loss (%)"]).split(" ")[0].replace("%", "")))
+        def sent_recv(row, prefix, metric, decimals):
+            values = (row[f"{prefix}_sent_{metric}"], row[f"{prefix}_{metric}"])
+            if all(value is None for value in values):
+                return "–"
+            return " / ".join("–" if value is None else f"{value:.{decimals}f}" for value in values)
 
-                        temp_max_audio_jitter_s = max(temp_max_audio_jitter_s, float(row["Sent Audio Jitter (ms)"]))
-                        temp_max_audio_jitter_r = max(temp_max_audio_jitter_r, float(row["Receive Audio Jitter (ms)"]))
-                        temp_max_audio_latency_s = max(temp_max_audio_latency_s, float(row["Sent Audio Latency (ms)"]))
-                        temp_max_audio_latency_r = max(temp_max_audio_latency_r, float(row["Receive Audio Latency (ms)"]))
-                        temp_max_audio_pktloss_s = max(temp_max_audio_pktloss_s, float((row["Sent Audio Packet loss (%)"]).split(" ")[0].replace("%", "")))
-                        temp_max_audio_pktloss_r = max(temp_max_audio_pktloss_r, float((row["Receive Audio Packet loss (%)"]).split(" ")[0].replace("%", "")))
+        self.report.set_obj_html(_obj_title="Detailed {} Stats (Sent / Received)".format(" / ".join(media)), _obj=(
+            "The table{} below list{} the average sent and received {} statistics reported for each client. "
+            "Values are shown as “Sent / Received”.".format(
+                "s" if len(location_rows) > 1 else "", "" if len(location_rows) > 1 else "s",
+                " and ".join(label.lower() for label in media))))
+        self.report.build_objective()
+        for index, (context, rows) in enumerate(location_rows):
+            if not any(row["has_data"] for row in rows):
+                continue  # already shown as "No data found"
+            table = pd.DataFrame([{
+                "Device Name": row["label"],
+                **{f"{label} {title}": sent_recv(row, label.lower(), metric, decimals)
+                   for label in media for metric, title, decimals in metrics},
+            } for row in rows])
+            # drop all-"–" columns (client CSVs have no bitrate)
+            table = table[[column for column in table.columns
+                           if column == "Device Name" or (table[column] != "–").any()]]
+            if context:
+                self.report.set_custom_html(f"<p style='font-size:14px;'><b>{escape(context)}</b></p>")
+                self.report.build_custom()
+                self.report.set_custom_html("")
+            csv_name = "zoom_detailed_stats{}.csv".format(f"_{index + 1}" if context else "")
+            table.to_csv(os.path.join(self.report_path_date_time, csv_name), index=False)
+            self.report.set_table_dataframe(table)
+            self.report.build_table()
 
-                        temp_max_video_jitter_s = max(temp_max_video_jitter_s, float(row["Sent Video Jitter (ms)"]))
-                        temp_max_video_jitter_r = max(temp_max_video_jitter_r, float(row["Receive Video Jitter (ms)"]))
-                        temp_max_video_latency_s = max(temp_max_video_latency_s, float(row["Sent Video Latency (ms)"]))
-                        temp_max_video_latency_r = max(temp_max_video_latency_r, float(row["Receive Video Latency (ms)"]))
-                        temp_max_video_pktloss_s = max(temp_max_video_pktloss_s, float((row["Sent Video Packet loss (%)"]).split(" ")[0].replace("%", "")))
-                        temp_max_video_pktloss_r = max(temp_max_video_pktloss_r, float((row["Receive Video Packet loss (%)"]).split(" ")[0].replace("%", "")))
+    def add_scoring_table(self):
+        self.report.set_obj_html(_obj_title="Scoring Parameters and Range", _obj=" ")
+        self.report.build_objective()
+        self.report.set_table_dataframe(pd.DataFrame([
+            {"Metric": "Latency (ms)", "Audio Target": f"≤ {self.ZOOM_AUDIO_LATENCY_TARGET_MS} ms",
+             "Video Target": f"≤ {self.ZOOM_VIDEO_LATENCY_TARGET_MS} ms", "Score Mapping": "Lower latency → Higher MOS"},
+            {"Metric": "Jitter (ms)", "Audio Target": f"≤ {self.ZOOM_JITTER_TARGET_MS} ms",
+             "Video Target": f"≤ {self.ZOOM_JITTER_TARGET_MS} ms", "Score Mapping": "Lower jitter → Higher MOS"},
+            {"Metric": "Packet Loss (%)", "Audio Target": f"0 – {self.ZOOM_PACKET_LOSS_TARGET_PERCENT}%",
+             "Video Target": f"0 – {self.ZOOM_PACKET_LOSS_TARGET_PERCENT}%", "Score Mapping": "0% = Best"},
+            {"Metric": "Received Resolution", "Audio Target": "–", "Video Target": "≥ 360p",
+             "Score Mapping": "Higher resolution → Higher MOS"},
+            {"Metric": "MOS", "Audio Target": "1 – 5", "Video Target": "1 – 5",
+             "Score Mapping": "Reported by the Zoom dashboard"},
+        ]))
+        self.report.build_table()
+        self.report.set_custom_html(
+            "<p style='font-size:14px;'><b>Overall MOS = Audio MOS × 60% + Video MOS × 40%</b><br>"
+            "Rating: Excellent ≥ 4.00 &nbsp;|&nbsp; Good 3.50 – 3.99 &nbsp;|&nbsp; Fair 3.00 – 3.49 "
+            "&nbsp;|&nbsp; Poor &lt; 3.00</p>")
+        self.report.build_custom()
+        self.report.set_custom_html("")
 
-                        temp_min_audio_jitter_s = min(
-                            temp_min_audio_jitter_s,
-                            float(
-                                row["Sent Audio Jitter (ms)"])) if temp_min_audio_jitter_s > 0 and float(
-                            row["Sent Audio Jitter (ms)"]) > 0 else (
-                            float(
-                                row["Sent Audio Jitter (ms)"]) if float(
-                                row["Sent Audio Jitter (ms)"]) > 0 else temp_min_audio_jitter_s)
-                        temp_min_audio_jitter_r = min(
-                            temp_min_audio_jitter_r, float(
-                                row["Receive Audio Jitter (ms)"])) if temp_min_audio_jitter_r > 0 and float(
-                            row["Receive Audio Jitter (ms)"]) > 0 else (
-                            float(
-                                row["Receive Audio Jitter (ms)"]) if float(
-                                row["Receive Audio Jitter (ms)"]) > 0 else temp_min_audio_jitter_r)
-                        temp_min_audio_latency_s = min(
-                            temp_min_audio_latency_s, float(
-                                row["Sent Audio Latency (ms)"])) if temp_min_audio_latency_s > 0 and float(
-                            row["Sent Audio Latency (ms)"]) > 0 else (
-                            float(
-                                row["Sent Audio Latency (ms)"]) if float(
-                                row["Sent Audio Latency (ms)"]) > 0 else temp_min_audio_jitter_s)
-                        temp_min_audio_latency_r = min(
-                            temp_min_audio_latency_r, float(
-                                row["Receive Audio Latency (ms)"])) if temp_min_audio_latency_r > 0 and float(
-                            row["Receive Audio Latency (ms)"]) > 0 else (
-                            float(
-                                row["Receive Audio Latency (ms)"]) if float(
-                                row["Receive Audio Latency (ms)"]) > 0 else temp_min_audio_jitter_r)
-
-                        temp_min_audio_pktloss_s = min(
-                            temp_min_audio_pktloss_s, float(
-                                (row["Sent Audio Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", ""))) if temp_min_audio_pktloss_s > 0 and float(
-                            (row["Sent Audio Packet loss (%)"]).split(" ")[0].replace(
-                                "%", "")) > 0 else (
-                            float(
-                                (row["Sent Audio Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", "")) if float(
-                                (row["Sent Audio Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", "")) > 0 else temp_min_audio_pktloss_s)
-                        temp_min_audio_pktloss_r = min(
-                            temp_min_audio_pktloss_r, float(
-                                (row["Sent Audio Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", ""))) if temp_min_audio_pktloss_r > 0 and float(
-                            (row["Sent Audio Packet loss (%)"]).split(" ")[0].replace(
-                                "%", "")) > 0 else (
-                            float(
-                                (row["Sent Audio Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", "")) if float(
-                                (row["Sent Audio Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", "")) > 0 else temp_min_audio_pktloss_r)
-
-                        temp_min_video_jitter_s = min(
-                            temp_min_video_jitter_s,
-                            float(
-                                row["Sent Video Jitter (ms)"])) if temp_min_video_jitter_s > 0 and float(
-                            row["Sent Video Jitter (ms)"]) > 0 else (
-                            float(
-                                row["Sent Video Jitter (ms)"]) if float(
-                                row["Sent Video Jitter (ms)"]) > 0 else temp_min_video_jitter_s)
-                        temp_min_video_jitter_r = min(
-                            temp_min_video_jitter_r, float(
-                                row["Receive Video Jitter (ms)"])) if temp_min_video_jitter_r > 0 and float(
-                            row["Receive Video Jitter (ms)"]) > 0 else (
-                            float(
-                                row["Receive Video Jitter (ms)"]) if float(
-                                row["Receive Video Jitter (ms)"]) > 0 else temp_min_video_jitter_r)
-                        temp_min_video_latency_s = min(
-                            temp_min_video_latency_s, float(
-                                row["Sent Video Latency (ms)"])) if temp_min_video_latency_s > 0 and float(
-                            row["Sent Video Latency (ms)"]) > 0 else (
-                            float(
-                                row["Sent Video Latency (ms)"]) if float(
-                                row["Sent Video Latency (ms)"]) > 0 else temp_min_video_latency_s)
-                        temp_min_video_latency_r = min(
-                            temp_min_video_latency_r, float(
-                                row["Receive Video Latency (ms)"])) if temp_min_video_latency_r > 0 and float(
-                            row["Receive Video Latency (ms)"]) > 0 else (
-                            float(
-                                row["Receive Video Latency (ms)"]) if float(
-                                row["Receive Video Latency (ms)"]) > 0 else temp_min_video_latency_r)
-
-                        temp_min_video_pktloss_s = min(
-                            temp_min_video_pktloss_s, float(
-                                (row["Sent Video Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", ""))) if temp_min_video_pktloss_s > 0 and float(
-                            (row["Sent Video Packet loss (%)"]).split(" ")[0].replace(
-                                "%", "")) > 0 else (
-                            float(
-                                (row["Sent Video Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", "")) if float(
-                                (row["Sent Video Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", "")) > 0 else temp_min_video_pktloss_s)
-                        temp_min_video_pktloss_r = min(
-                            temp_min_video_pktloss_r, float(
-                                (row["Sent Video Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", ""))) if temp_min_video_pktloss_r > 0 and float(
-                            (row["Sent Video Packet loss (%)"]).split(" ")[0].replace(
-                                "%", "")) > 0 else (
-                            float(
-                                (row["Sent Video Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", "")) if float(
-                                (row["Sent Video Packet loss (%)"]).split(" ")[0].replace(
-                                    "%", "")) > 0 else temp_min_video_pktloss_r)
-
-            except Exception as e:
-                logging.error(f"Error in reading data in client {self.device_names[i]} {e}")
-                no_csv_client.append(self.device_names[i])
-                rejected_clients.append(self.device_names[i])
-            if self.device_names[i] not in no_csv_client:
-                client_array.append(self.device_names[i])
-                accepted_clients.append(self.device_names[i])
-                accepted_ostypes.append(self.real_sta_os_type[i])
-                max_audio_jitter_s.append(temp_max_audio_jitter_s)
-                min_audio_jitter_s.append(temp_min_audio_jitter_s)
-                max_audio_jitter_r.append(temp_max_audio_jitter_r)
-                min_audio_jitter_r.append(temp_min_audio_jitter_r)
-                max_audio_latency_s.append(temp_max_audio_latency_s)
-                min_audio_latency_s.append(temp_min_audio_latency_s)
-                max_audio_latency_r.append(temp_max_audio_latency_r)
-                min_audio_latency_r.append(temp_min_audio_latency_r)
-                max_video_jitter_s.append(temp_max_video_jitter_s)
-                min_video_jitter_s.append(temp_min_video_jitter_s)
-                max_video_jitter_r.append(temp_max_video_jitter_r)
-                min_video_jitter_r.append(temp_min_video_jitter_r)
-                max_video_latency_s.append(temp_max_video_latency_s)
-                min_video_latency_s.append(temp_min_video_latency_s)
-                max_video_latency_r.append(temp_max_video_latency_r)
-                min_video_latency_r.append(temp_min_video_latency_r)
-
-                max_audio_pktloss_s.append(temp_max_audio_pktloss_s)
-                min_audio_pktloss_s.append(temp_min_audio_pktloss_s)
-                max_audio_pktloss_r.append(temp_max_audio_pktloss_r)
-                min_audio_pktloss_r.append(temp_min_audio_pktloss_r)
-                max_video_pktloss_s.append(temp_max_video_pktloss_s)
-                min_video_pktloss_s.append(temp_min_video_pktloss_s)
-                max_video_pktloss_r.append(temp_max_video_pktloss_r)
-                min_video_pktloss_r.append(temp_min_video_pktloss_r)
-
-                final_dataset.append(per_client_data.copy())
-
-        report.set_table_title("Test Devices:")
-        report.build_table_title()
-
-        device_details = pd.DataFrame({
-            'Hostname': self.real_sta_hostname,
-            'OS Type': self.real_sta_os_type,
-            "MAC": self.mac_list,
-            "RSSI": self.rssi_list,
-            "Link Rate": self.link_rate_list,
-            "SSID": self.ssid_list,
-
-        })
-        report.set_table_dataframe(device_details)
-        report.build_table()
-
-        if self.audio:
-            report.set_graph_title("Audio Latency (Sent/Received)")
-            report.build_graph_title()
-            x_data_set = [max_audio_latency_s.copy(), min_audio_latency_s.copy(), max_audio_latency_r.copy(), min_audio_latency_r.copy()]
-            y_data_set = client_array
-
-            x_fig_size = 18
-            y_fig_size = len(client_array) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Latency (ms)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=.20,
-                _color_name=["yellow", "blue", "orange", "grey"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Audio Latency(sent/received)",
-                _graph_image_name="Audio Latency(sent and received)",
-                _label=["Max Sent", "Min Sent", "Max Recv", "Min Recv"]
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            report.set_graph_image(graph_image)
-            report.move_graph_image()
-            report.build_graph()
-
-            report.set_graph_title("Audio Jitter (Sent/Received)")
-            report.build_graph_title()
-            x_data_set = [max_audio_jitter_s.copy(), min_audio_jitter_s.copy(), max_audio_jitter_r.copy(), min_audio_jitter_r.copy()]
-            y_data_set = client_array
-
-            x_fig_size = 18
-            y_fig_size = len(client_array) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Jitter (ms)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=.20,
-                _color_name=["yellow", "blue", "orange", "grey"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Audio Jitter(sent/received)",
-                _graph_image_name="Audio Jitter(sent and received)",
-                _label=["Max Sent", "Min Sent", "Max Recv", "Min Recv"]
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            report.set_graph_image(graph_image)
-            report.move_graph_image()
-            report.build_graph()
-
-            report.set_graph_title("Audio Packet Loss (Sent/Received)")
-            report.build_graph_title()
-            x_data_set = [max_audio_pktloss_s.copy(), min_audio_pktloss_s.copy(), max_audio_pktloss_r.copy(), min_audio_pktloss_r.copy()]
-            y_data_set = client_array
-
-            x_fig_size = 18
-            y_fig_size = len(client_array) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Packet Loss (%)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=.20,
-                _color_name=["yellow", "blue", "orange", "grey"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Audio Packet Loss(sent/received)",
-                _graph_image_name="Audio Packet Loss(sent and received)",
-                _label=["Max Sent", "Min Sent", "Max Recv", "Min Recv"]
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            report.set_graph_image(graph_image)
-            report.move_graph_image()
-            report.build_graph()
-            audio_test_results_dict = {
-                'Device Name': [client for client in accepted_clients],
-                'Avg Latency Sent (ms)': [
-                    round(sum(data["audio_latency_s"]) / len(data["audio_latency_s"]), 2) if len(data["audio_latency_s"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Latency Recv (ms)': [
-                    round(sum(data["audio_latency_r"]) / len(data["audio_latency_r"]), 2) if len(data["audio_latency_r"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Jitter Sent (ms)': [
-                    round(sum(data["audio_jitter_s"]) / len(data["audio_jitter_s"]), 2) if len(data["audio_jitter_s"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Jitter Recv (ms)': [
-                    round(sum(data["audio_jitter_r"]) / len(data["audio_jitter_r"]), 2) if len(data["audio_jitter_r"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Pkt Loss Sent': [
-                    round(sum(data["audio_pktloss_s"]) / len(data["audio_pktloss_s"]), 2) if len(data["audio_pktloss_s"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Pkt Loss Recv': [
-                    round(sum(data["audio_pktloss_r"]) / len(data["audio_pktloss_r"]), 2) if len(data["audio_pktloss_r"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'CSV link': [
-                    '<a href="{}.csv" target="_blank">csv data</a>'.format(client)
-                    for client in accepted_clients
-                ]
-            }
-            if self.selected_groups and self.selected_profiles:
-                for group in self.selected_groups:
-                    group_specific_audio_test_results = self.get_test_results_data(audio_test_results_dict, group)
-                    if not group_specific_audio_test_results['Device Name']:
-                        continue
-                    report.set_table_title(f"{group} Test Audio Results:")
-                    report.build_table_title()
-                    test_results_df = pd.DataFrame(group_specific_audio_test_results)
-                    report.set_table_dataframe(test_results_df)
-                    report.html += report.dataframe.to_html(index=False, justify='center', render_links=True, escape=False)
-
-            else:
-                report.set_table_title("Test Audio Results:")
-                report.build_table_title()
-                audio_test_details = pd.DataFrame(audio_test_results_dict)
-                report.set_table_dataframe(audio_test_details)
-                report.html += report.dataframe.to_html(index=False,
-                                                        justify='center', render_links=True, escape=False)  # have the index be able to be passed in.
-        if self.video:
-            report.set_graph_title("Video Latency (Sent/Received)")
-            report.build_graph_title()
-            x_data_set = [max_video_latency_s.copy(), min_video_latency_s.copy(), max_video_latency_r.copy(), min_video_latency_r.copy()]
-            y_data_set = client_array
-            x_fig_size = 18
-            y_fig_size = len(client_array) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Latency (ms)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=.20,
-                _color_name=["yellow", "blue", "orange", "grey"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Video Latency(sent/received)",
-                _graph_image_name="Video Latency(sent and received)",
-                _label=["Max Sent", "Min Sent", "Max Recv", "Min Recv"]
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            report.set_graph_image(graph_image)
-            report.move_graph_image()
-            report.build_graph()
-
-            report.set_graph_title("Video Jitter (Sent/Received)")
-            report.build_graph_title()
-            x_data_set = [max_video_jitter_s.copy(), min_video_jitter_s.copy(), max_video_jitter_r.copy(), min_video_jitter_r.copy()]
-            y_data_set = client_array
-            x_fig_size = 18
-            y_fig_size = len(client_array) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Jitter (ms)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=.20,
-                _color_name=["yellow", "blue", "orange", "grey"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Video Jitter(sent/received)",
-                _graph_image_name="Video Jitter(sent and received)",
-                _label=["Max Sent", "Min Sent", "Max Recv", "Min Recv"]
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            report.set_graph_image(graph_image)
-            report.move_graph_image()
-            report.build_graph()
-
-            report.set_graph_title("Video Packet Loss (Sent/Received)")
-            report.build_graph_title()
-            x_data_set = [max_video_pktloss_s.copy(), min_video_pktloss_s.copy(), max_video_pktloss_r.copy(), min_video_pktloss_r.copy()]
-            y_data_set = client_array
-            x_fig_size = 18
-            y_fig_size = len(client_array) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Packet Loss (%)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=.20,
-                _color_name=["yellow", "blue", "orange", "grey"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Video Packet Loss(sent/received)",
-                _graph_image_name="Video Packet Loss(sent and received)",
-                _label=["Max Sent", "Min Sent", "Max Recv", "Min Recv"]
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            report.set_graph_image(graph_image)
-            report.move_graph_image()
-            report.build_graph()
-            video_test_results_dict = {
-                'Device Name': [client for client in accepted_clients],
-                'Avg Latency Sent (ms)': [
-                    round(sum(data["video_latency_s"]) / len(data["video_latency_s"]), 2) if len(data["video_latency_s"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Latency Recv (ms)': [
-                    round(sum(data["video_latency_r"]) / len(data["video_latency_r"]), 2) if len(data["video_latency_r"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Jitter Sent (ms)': [
-                    round(sum(data["video_jitter_s"]) / len(data["video_jitter_s"]), 2) if len(data["video_jitter_s"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Jitter Recv (ms)': [
-                    round(sum(data["video_jitter_r"]) / len(data["video_jitter_r"]), 2) if len(data["video_jitter_r"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Pkt Loss Sent': [
-                    round(sum(data["video_pktloss_s"]) / len(data["video_pktloss_s"]), 2) if len(data["video_pktloss_s"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'Avg Pkt Loss Recv': [
-                    round(sum(data["video_pktloss_r"]) / len(data["video_pktloss_r"]), 2) if len(data["video_pktloss_r"]) != 0 else 0
-                    for data in final_dataset
-                ],
-                'CSV link': [
-                    '<a href="{}.csv" target="_blank">csv data</a>'.format(client)
-                    for client in accepted_clients
-                ]
-            }
-            if self.selected_groups and self.selected_profiles:
-                for group in self.selected_groups:
-                    group_specific_video_test_results = self.get_test_results_data(video_test_results_dict, group)
-                    if not group_specific_video_test_results['Device Name']:
-                        continue
-                    report.set_table_title(f"{group} Test Video Results:")
-                    report.build_table_title()
-                    test_results_df = pd.DataFrame(group_specific_video_test_results)
-                    report.set_table_dataframe(test_results_df)
-                    report.html += report.dataframe.to_html(index=False, justify='center', render_links=True, escape=False)
-
-            else:
-                report.set_table_title("Test Video Results:")
-                report.build_table_title()
-                video_test_details = pd.DataFrame(video_test_results_dict)
-                report.set_table_dataframe(video_test_details)
-                report.html += report.dataframe.to_html(index=False,
-                                                        justify='center', render_links=True, escape=False)  # have the index be able to be passed in.
-        report.set_custom_html("<br/><hr/>")
-        report.build_custom()
-
-        report.write_html()
-        report.write_pdf(_page_size='Legal', _orientation='Landscape')
-        for client in accepted_clients:
-            file_to_move_path = os.path.join(self.path, f'{client}.csv')
-            self.move_files(file_to_move_path, report_path_date_time)
-
-        self.move_files(
-            os.path.join(self.path, "endpoint_status_changes.csv"), report_path_date_time
+    def get_test_configuration(self):
+        to_hms = (
+            lambda mins: f"{int(mins * 60 // 3600):02}:{int((mins * 60 % 3600) // 60):02}:{int(mins * 60 % 60):02}"
         )
+        config = {}
+        if self.dut_model:
+            config["DUT Model"] = self.dut_model
+        if self.dut_firmware:
+            config["DUT Firmware"] = self.dut_firmware
+        config.update({
+            "Number of Clients": f"Total: {len(self.real_sta_hostname)} configured ({self.get_client_counts()})",
+            "Zoom Account": self.signin_email,
+            "Host Interface": self.real_sta_list[0] if self.real_sta_list else "N/A",
+            "Test Duration(hh:mm:ss)": "Until route completes" if self.continuous_robo
+            else (to_hms(self.duration) if self.duration else None),
+            "Call Type": " & ".join(label for enabled, label in [(self.audio, "Audio"), (self.video, "Video")] if enabled),
+        })
+        if self.remote_login_url and not self.per_point_robo:
+            config["Zoom Meeting ID"] = self.remote_login_url
+        if self.config:
+            config["SSID"] = self.ssid
+            config["Security"] = self.security
+        elif self.selected_groups and self.selected_profiles:
+            config["Configuration"] = ", ".join(
+                f"{group} -> {profile}" for group, profile in zip(self.selected_groups, self.selected_profiles))
+        if self.do_robo or self.do_bs:
+            config["Coordinates"] = ", ".join(str(coord) for coord in (self.coordinates_list or []))
+            if self.rotations_enabled and self.angles_list:
+                config["Rotations"] = ", ".join(str(angle) for angle in self.angles_list)
+            config["Measurement Mode"] = "Continuous" if self.continuous_robo else "Per point"
+            if self.continuous_robo:
+                config["Cycles"] = self.cycles
+        return config
+
+    def build_report(self, locations, extra_sections=None):
+        """Build the full report for [(location label, device_data)]; label is "" for a static run."""
+        location_rows = [(label, self.report_mos_rows(device_data)) for label, device_data in locations]
+        self.has_dashboard_mos = any(row["overall_mos"] is not None for _label, rows in location_rows for row in rows)
+        self.stop_connectivity_monitoring()
+        self.report = lf_report(
+            _output_pdf="zoom_call_report.pdf",
+            _output_html="zoom_call_report.html",
+            _results_dir_name="zoom_call_report",
+            _path=self.path,
+        )
+        self.report_path_date_time = self.report.path_date_time
+        self.add_test_overview()
+        self.add_verdict_and_findings(location_rows)
+        for index, (label, rows) in enumerate(location_rows):
+            self.add_location_results(index, label, rows)
+        self.add_scoring_table()
+        self.add_detailed_stats_report(location_rows)
+        if extra_sections:
+            extra_sections()
+        self.add_wifi_analysis_to_report()
+        self.add_zoom_ping_report()
+        self.report.build_info_card(title="Test Configuration", items=[
+            {"label": label, "value": value} for label, value in self.get_test_configuration().items()])
+        self.report.build_footer()
+        self.report.write_html()
+        self.report.write_pdf()
+
+    # --- Wi-Fi connectivity analysis and background ping ---
+    def start_wifi_analysis(self, host, port=8080):
+        """Start the shared live Wi-Fi event monitor for the Zoom clients."""
+        self.wifi_analysis = None
+        self.wifi_analysis_stats = {}
+        self.wifi_analysis_log = None
+        self.wifi_analysis_monitoring = False
+        if not self.real_sta_list:
+            return
+        try:
+            resource_ids = list(dict.fromkeys(".".join(device.split(".")[:2]) for device in self.real_sta_list))
+            self.wifi_analysis = ClientAnalysis(host=host, port=port, device_list=resource_ids,
+                                                debug=logger.isEnabledFor(logging.DEBUG))
+            self.wifi_analysis.start_monitoring()
+            self.wifi_analysis_monitoring = True
+        except (Exception, SystemExit) as error:
+            logger.warning("Wifi connectivity analysis could not be started: %s", error)
+            self.wifi_analysis = None
+
+    def start_connectivity_monitoring(self):
+        """Start the requested connectivity monitoring once the call is running."""
+        if self.connectivity_started or self.stop_signal:
+            return
+        if not (self.enable_bg_ping or self.wifi_analysis_enabled):
+            return
+        self.connectivity_started = True
+        logger.info("Starting requested Zoom connectivity monitoring")
+        if self.enable_bg_ping:
+            try:
+                self.background_ping = lf_interop_ping.Ping(
+                    host=self.mgr_ip, port=8080, target=self.bg_ping_target or self.upstream_port,
+                    interval=self.bg_ping_interval, sta_list=[], duration=0, real=True, virtual=False,
+                    debug=logger.isEnabledFor(logging.DEBUG))
+                if not self.background_ping.start_background_ping(self.real_sta_list):
+                    self.background_ping = None
+            except (Exception, SystemExit) as error:
+                logger.warning("Background ping could not be started: %s", error)
+                self.background_ping = None
+        if self.wifi_analysis_enabled:
+            self.start_wifi_analysis(host=self.mgr_ip, port=8080)
+
+    def stop_wifi_analysis(self):
+        """Stop live Wi-Fi monitoring and keep its per-client statistics."""
+        if not getattr(self, "wifi_analysis_monitoring", False):
+            return
+        self.wifi_analysis_monitoring = False
+        if self.wifi_analysis._monitor_file_name:
+            self.wifi_analysis_log = os.path.join("Wifi_Messages", self.wifi_analysis._monitor_file_name)
+        try:
+            self.wifi_analysis_stats = self.wifi_analysis.stop_monitoring()
+        except (Exception, SystemExit) as error:
+            logger.warning("Wifi connectivity analysis results could not be collected: %s", error)
+
+    def stop_connectivity_monitoring(self):
+        """Stop the Wi-Fi and ping collectors before the report is built."""
+        self.stop_wifi_analysis()
+        ping = getattr(self, "background_ping", None)
+        if ping and ping.bg_stop_time is None:
+            try:
+                ping.stop_background_ping()
+            except (Exception, SystemExit) as error:
+                logger.warning("Background ping could not be stopped cleanly: %s", error)
+
+    def add_wifi_analysis_to_report(self):
+        """Add the connection-event graph and per-client table."""
+        wifi_analysis_log = getattr(self, "wifi_analysis_log", None)
+        if wifi_analysis_log and os.path.exists(wifi_analysis_log):
+            try:
+                shutil.copy(wifi_analysis_log, os.path.join(self.report_path_date_time, "wifi_analysis_messages.json"))
+            except OSError as error:
+                logger.warning("Wifi analysis messages could not be copied: %s", error)
+        if not getattr(self, "wifi_analysis_stats", None):
+            return
+        try:
+            devices, attempts, disconnected, scans, rejected, connected, _remarks, _cx_time = \
+                ClientAnalysis.stats_to_lists(self.wifi_analysis_stats)
+            display_names = {".".join(station.split(".")[:2]): hostname
+                             for station, hostname in zip(self.real_sta_list, self.real_sta_hostname)}
+            categories = ["Disconnected", "Scans", "Association Attempts", "Association Rejected", "Connected"]
+            totals = [sum(disconnected), sum(scans), sum(attempts), sum(rejected), sum(connected)]
+            colors = ["#e74c3c", "#f1c40f", "#e67e22", "#95a5a6", "#27ae60"]
+            self.report.set_obj_html(
+                _obj_title="Client Connectivity Event Summary",
+                _obj="This graph summarizes connection-related events observed during the Zoom call test. "
+                     "These metrics provide insight into client stability and wireless connectivity performance.")
+            self.report.build_objective()
+            graph = lf_bar_graph(
+                _data_set=[totals], _xaxis_name="Event", _yaxis_name="Count",
+                _xaxis_categories=categories, _graph_image_name="zoom-wifi-connectivity-status",
+                _label=["Events"], _color=colors, _graph_title="Client Connectivity Status",
+                _show_bar_value=True)
+            self.report.set_graph_image(graph.build_bar_graph())
+            self.report.build_graph()
+            frame = pd.DataFrame({
+                "Device": [display_names.get(".".join(device.split(".")[:2]), device) for device in devices],
+                "Association Attempts": attempts, "Disconnected": disconnected,
+                "Scanning": scans, "Association Rejection": rejected, "Connected": connected,
+            })
+            frame.to_csv(os.path.join(self.report_path_date_time, "wifi_connectivity_status.csv"), index=False)
+            self.report.set_obj_html(_obj_title="Wifi Connectivity Analysis", _obj=" ")
+            self.report.build_objective()
+            self.report.set_table_dataframe(frame)
+            self.report.build_table()
+        except Exception as error:
+            logger.warning("Wifi connectivity analysis could not be added to the report: %s", error)
+
+    def add_zoom_ping_report(self):
+        """Add the background ping timeline and table when --enable_bg_ping was given."""
+        if not self.enable_bg_ping:
+            return
+        ping = getattr(self, "background_ping", None)
+        if not ping or not ping.bg_stats:
+            self.report.set_obj_html(_obj_title="Ping Test Results Throughout the Test Duration", _obj=(
+                "No background ping results are available for this run. Missing ping data does not indicate "
+                "successful connectivity."))
+            self.report.build_objective()
+            return
+        ping.add_background_ping_to_report(self.report)
+
+    def generate_report(self):
+        """Build the report from the stats each Zoom client posted during the call."""
+        device_data = {}
+        try:
+            device_data = self.read_client_csv_stats()
+            self.build_report([("", device_data)])
+        finally:
+            if getattr(self, "report_path_date_time", None):
+                for client in device_data:
+                    self.move_files(os.path.join(self.path, f"{client}.csv"), self.report_path_date_time)
+                self.move_files(
+                    os.path.join(self.path, "endpoint_status_changes.csv"), self.report_path_date_time
+                )
 
     def change_port_to_ip(self, upstream_port):
         """Resolve a LANforge port name such as "1.1.eth1" to its IP address.
@@ -3184,26 +3384,6 @@ class ZoomAutomation(Realm):
             logging.info(f"Upstream port IP {upstream_port}")
 
         return upstream_port
-
-    def get_test_results_data(self, test_results, group):
-        """Return `test_results` with only the rows for devices in `group`.
-
-        Rows are matched on the "Device Name" column. Every original key is
-        kept, holding an empty list when no device matches.
-        """
-        groups_devices_map = self.config_obj.get_groups_devices(data=self.selected_groups, groupdevmap=True)
-        group_hostnames = groups_devices_map.get(group, [])
-        group_test_results = {}
-
-        for key in test_results:
-            group_test_results[key] = []
-
-        for idx, hostname in enumerate(test_results["Device Name"]):
-            if hostname in group_hostnames:
-                for key in test_results:
-                    group_test_results[key].append(test_results[key][idx])
-
-        return group_test_results
 
     def filter_ios_devices(self, device_list):
         """Drop iOS devices from a list or comma-separated string of device ids.
@@ -3378,7 +3558,9 @@ class ZoomAutomation(Realm):
                 )
                 report.build_objective()
 
-                graph = lf_bar_graph(
+                # a caller may pass its own v1 report (lf_multi_traffic); it needs the v1 PNG graph
+                graph_class = lf_bar_graph if isinstance(report, lf_report) else lf_bar_graph_v1
+                graph = graph_class(
                     _data_set=y_axis,
                     _xaxis_name="BSSID",
                     _yaxis_name="Number of Changes",
@@ -3399,7 +3581,7 @@ class ZoomAutomation(Realm):
                 graph_png = graph.build_bar_graph()
                 report.set_graph_image(graph_png)
                 report.move_graph_image()
-                report.set_csv_filename(graph_png)
+                report.set_csv_filename(f"{graph.graph_image_name}.csv")
                 report.move_csv_file()
                 report.build_graph()
 
@@ -3489,943 +3671,93 @@ class ZoomAutomation(Realm):
 
         html_content = ""
 
-        if os.path.exists(video_path):
+        # embedded, so the HTML report shows them when opened over HTTP (file:// images are blocked there)
+        for title, image_path in (("Video Heatmap", video_path), ("Audio Heatmap", audio_path)):
+            if not os.path.exists(image_path):
+                html_content += (f"<p><i>{title} is not available - the capture may have failed or the browser was "
+                                 "closed before it was uploaded.</i></p>")
+                continue
+            with open(image_path, "rb") as image_file:
+                image_base64 = base64.b64encode(image_file.read()).decode("ascii")
             html_content += (
                 '<div style="page-break-before: always;"></div>'
-                '<h3 style="text-align:center;">Video Heatmap</h3>'
-                f'<div style="text-align:center;"><img src="file://{video_path}" style="width:1200px; height:800px;"></img></div>'
-            )
-
-        if os.path.exists(audio_path):
-            html_content += (
-                '<div style="page-break-before: always;"></div>'
-                '<h3 style="text-align:center;">Audio Heatmap</h3>'
-                f'<div style="text-align:center;"><img src="file://{audio_path}" style="width:1200px; height:800px;"></img></div>'
+                f'<h3 style="text-align:center;">{title}</h3>'
+                f'<div style="text-align:center;"><img src="data:image/png;base64,{image_base64}" '
+                'style="width:100%; height:auto;"></img></div>'
             )
 
         if html_content:
             self.report.set_custom_html(html_content)
+            self.report.build_custom()
+            self.report.set_custom_html("")
 
     def generate_report_from_api(self):
-        self.report = lf_report(
-            _output_pdf="zoom_call_report.pdf",
-            _output_html="zoom_call_report.html",
-            _results_dir_name="zoom_call_report",
-            _path=self.path,
-        )
-        self.report_path_date_time = self.report.get_path_date_time()
-        self.report.set_title("Zoom Call Automated Report")
-        self.report.build_banner()
-        self.report.set_table_title("Objective:")
-        self.report.build_table_title()
-        self.report.set_text(
-            """The Zoom Conference Test is designed to evaluate an Access Point ability
-                to handle real-time conferencing workloads when multiple clients, including Windows,
-                Linux, macOS, and Android devices, participate in a Zoom meeting. The test measures
-                the AP's efficiency in managing audio, video, and screen share traffic while maintaining
-                acceptable latency, jitter, packet loss, and bitrate. Additional observations include client
-                connection stability, airtime fairness, and MOS Score. The expected behavior is for the
-                Access Point to sustain consistent Zoom performance as the client load increases,
-                ensuring reliable conferencing quality without significant degradation across upstream
-                and downstream traffic
-            """
-        )
-        self.report.build_text_simple()
-        self.report.set_table_title("Test Parameters:")
-        self.report.build_table_title()
-        testtype = ""
-        if self.audio and self.video:
-            testtype = "AUDIO & VIDEO"
-        elif self.audio:
-            testtype = "AUDIO"
-        elif self.video:
-            testtype = "VIDEO"
-
-        # lambda function to convert min to HH:MM:SS
-        to_hms = (
-            lambda mins: f"{int(mins * 60 // 3600):02}:{int((mins * 60 % 3600) // 60):02}:{int(mins * 60 % 60):02}"
-        )
-
-        if self.config:
-            test_parameters = pd.DataFrame(
-                [
-                    {
-                        "Test Name": "Zoom Conference Call Test",
-                        "Date": time.strftime("%d-%m-%Y", time.localtime()),
-                        "Configured Devices": self.hostname_os_combination,
-                        "Zoom Meeting ID": self.remote_login_url,
-                        "Devices Used": f"W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})",
-                        "Test Duration": to_hms(self.duration),
-                        "EMAIL ID": self.signin_email,
-                        "PASSWORD": self.signin_passwd,
-                        "HOST": self.real_sta_list[0],
-                        "TEST TYPE": testtype,
-                        "SSID": self.ssid,
-                        "Security": self.security,
-                    }
-                ]
-            )
-        elif len(self.selected_groups) > 0 and len(self.selected_profiles) > 0:
-            gp_pairs = zip(self.selected_groups, self.selected_profiles)
-            gp_map = ", ".join(f"{group} -> {profile}" for group, profile in gp_pairs)
-
-            test_parameters = pd.DataFrame(
-                [
-                    {
-                        "Test Name": "Zoom Conference Call Test",
-                        "Date": time.strftime("%d-%m-%Y", time.localtime()),
-                        "Configuration": gp_map,
-                        "Configured Devices": self.hostname_os_combination,
-                        "Zoom Meeting ID": self.remote_login_url,
-                        "Devices Used": f"W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})",
-                        "Test Duration": to_hms(self.duration),
-                        "EMAIL ID": self.signin_email,
-                        "PASSWORD": self.signin_passwd,
-                        "HOST": self.real_sta_list[0],
-                        "TEST TYPE": testtype,
-                        "Cycles": self.cycles,
-                    }
-                ]
-            )
-        else:
-            test_params_list = [
-                {
-                    "Test Name": "Zoom Conference Call Test",
-                    "Date": time.strftime("%d-%m-%Y", time.localtime()),
-                    "Devices Used": f"W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})",
-                    "EMAIL ID": self.signin_email,
-                    "PASSWORD": self.signin_passwd,
-                    "HOST": self.real_sta_list[0],
-                    "TEST TYPE": testtype,
-                }
-            ]
-            if self.do_robo or self.do_bs:
-                test_params_list[0].update(
-                    {
-                        "Coordinates": self.coordinates_list,
-                    }
-                )
-                if self.continuous_robo:
-                    test_params_list[0].update(
-                        {
-                            "Cycles": self.cycles,
-                        }
-                    )
-            test_parameters = pd.DataFrame(test_params_list)
-        if self.do_robo or self.do_bs:
-            test_parameters["Measurement Mode"] = (
-                "Continuous" if self.continuous_robo else "Per point"
-            )
-        if self.continuous_robo:
-            test_parameters["Test Duration"] = "Until route completes"
-            test_parameters["Cycles"] = self.cycles
-        self.report.set_table_dataframe(test_parameters)
-        self.report.build_table()
-
+        """Build the report from the Zoom API QoS stats, or the dashboard CSV (with MOS) when downloaded."""
         device_data = self._get_report_device_data()
-
-        if not self.download_csv:
-            self.report.set_table_title("Test Devices:")
-            self.report.build_table_title()
-            device_details = pd.DataFrame(
-                {
-                    "Hostname": self.real_sta_hostname,
-                    "OS Type": self.real_sta_os_type,
-                    "MAC": self.mac_list,
-                    "RSSI": self.rssi_list,
-                    "Link Rate": self.link_rate_list,
-                    "SSID": self.ssid_list,
-                    "Role in call": [
-                        "Host" if index == 0 else "Participant"
-                        for index, hostname in enumerate(self.real_sta_hostname)
-                    ],
-                }
-            )
-        else:
-            csv_device_data = {}
-            try:
-                csv_path = os.path.join(self.path, self.csv_file_name)
-                if not os.path.exists(csv_path):
-                    logger.error(f"File not found: {csv_path}")
-                    self.report.set_table_title("Test Devices:")
-                    self.report.build_table_title()
-                    device_details = pd.DataFrame(
-                        {
-                            "Hostname": self.real_sta_hostname,
-                            "OS Type": self.real_sta_os_type,
-                            "MAC": self.mac_list,
-                            "SSID": self.ssid_list,
-                            "Role in call": [
-                                "Host" if index == 0 else "Participant"
-                                for index, hostname in enumerate(self.real_sta_hostname)
-                            ],
-                        }
-                    )
-                else:
-                    csv_device_data = self.summarize_csv_audio_video(csv_path)
-                    device_data = csv_device_data
-                    self.report.set_table_title("Test Devices:")
-                    self.report.build_table_title()
-                    device_details = pd.DataFrame(
-                        {
-                            "Hostname": self.real_sta_hostname,
-                            "OS Type": self.real_sta_os_type,
-                            "MAC": self.mac_list,
-                            "SSID": self.ssid_list,
-                            "Role in call": [
-                                "Host" if index == 0 else "Participant"
-                                for index, hostname in enumerate(self.real_sta_hostname)
-                            ],
-                            "Overall Audio MOS": [
-                                csv_device_data.get(client, {}).get("audio_mos_avg")
-                                or 0
-                                for client in self.real_sta_hostname
-                            ],
-                            "Overall Video MOS": [
-                                csv_device_data.get(client, {}).get("video_mos_avg")
-                                or 0
-                                for client in self.real_sta_hostname
-                            ],
-                        }
-                    )
-            except Exception as e:
-                logger.error(f"Error while getting/reading: {self.csv_file_name}: {e}")
-                device_data = self._get_report_device_data()
-                self.report.set_table_title("Test Devices:")
-                self.report.build_table_title()
-                device_details = pd.DataFrame(
-                    {
-                        "Hostname": self.real_sta_hostname,
-                        "OS Type": self.real_sta_os_type,
-                        "MAC": self.mac_list,
-                        "SSID": self.ssid_list,
-                        "Role in call": [
-                            "Host" if index == 0 else "Participant"
-                            for index, hostname in enumerate(self.real_sta_hostname)
-                        ],
-                    }
-                )
-        self.report.set_table_dataframe(device_details)
-        self.report.build_table()
-
-        if self.audio:
-            self.report.set_table_title("1. Audio Performance")
-            self.report.build_table_title()
-
-            self.report.set_text(
-                """Audio quality is evaluated through latency, jitter, bitrate, and packet loss, ensuring clear communication and consistent voice transmission."""
-            )
-            self.report.build_text_simple()
-
-            self.report.set_graph_title("a. Audio Bitrate (Received/Sent)")
-            self.report.build_graph_title()
-            x_data_set = [
-                [
-                    (device_data.get(client, {}).get("audio_input_bitrate_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-                [
-                    (device_data.get(client, {}).get("audio_output_bitrate_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-            ]
-            y_data_set = self.real_sta_hostname
-
-            x_fig_size = 18
-            y_fig_size = len(self.real_sta_hostname) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Bitrate (Kbps)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=0.20,
-                _color_name=["blue", "orange"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Audio Bitrate(Received/Sent)",
-                _graph_image_name="Audio Bitrate(Recevied and Sent)",
-                _label=["Avg Recv", "Avg Sent"],
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_image)
-            self.report.move_graph_image()
-            self.report.build_graph()
-
-            self.report.set_graph_title("b. Audio Latency (Received/Sent)")
-            self.report.build_graph_title()
-            x_data_set = [
-                [
-                    (device_data.get(client, {}).get("audio_input_latency_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-                [
-                    (device_data.get(client, {}).get("audio_output_latency_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-            ]
-            y_data_set = self.real_sta_hostname
-            x_fig_size = 18
-            y_fig_size = len(self.real_sta_hostname) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Latency (ms)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=0.20,
-                _color_name=["blue", "orange"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Audio Latency(received/sent)",
-                _graph_image_name="Audio Latency(received and sent)",
-                _label=["Avg Recv", "Avg Sent"],
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_image)
-            self.report.move_graph_image()
-            self.report.build_graph()
-
-            self.report.set_graph_title("c. Audio Jitter (Received/Sent)")
-            self.report.build_graph_title()
-            x_data_set = [
-                [
-                    (device_data.get(client, {}).get("audio_input_jitter_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-                [
-                    (device_data.get(client, {}).get("audio_output_jitter_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-            ]
-            y_data_set = self.real_sta_hostname
-            x_fig_size = 18
-            y_fig_size = len(self.real_sta_hostname) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Jitter (ms)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=0.20,
-                _color_name=["blue", "orange"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Audio Jitter(Received/Sent)",
-                _graph_image_name="Audio Jitter(received and Sent)",
-                _label=["Avg Recv", "Avg Sent"],
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_image)
-            self.report.move_graph_image()
-            self.report.build_graph()
-
-            self.report.set_graph_title("d. Audio Packet Loss (Received/Sent)")
-            self.report.build_graph_title()
-            x_data_set = [
-                [
-                    (device_data.get(client, {}).get("audio_input_avg_loss_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-                [
-                    (device_data.get(client, {}).get("audio_output_avg_loss_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-            ]
-            y_data_set = self.real_sta_hostname
-            x_fig_size = 18
-            y_fig_size = len(self.real_sta_hostname) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Packet Loss (%)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=0.20,
-                _color_name=["blue", "orange"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Audio Packet Loss(Received/Sent)",
-                _graph_image_name="Audio Packet Loss(Recevied and Sent)",
-                _label=["Avg Recv", "Avg Sent"],
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_image)
-            self.report.move_graph_image()
-            self.report.build_graph()
-
-            self.report.set_table_title("Test Audio Results Table:")
-            self.report.build_table_title()
-            audio_test_details = pd.DataFrame(
-                {
-                    "Device Name": [client for client in self.real_sta_hostname],
-                    "Avg Bitrate (kbps) [Received/Sent]": [
-                        "{}/{}".format(
-                            (
-                                device_data.get(client, {}).get(
-                                    "audio_input_bitrate_avg"
-                                )
-                                or 0
-                            ),
-                            (
-                                device_data.get(client, {}).get(
-                                    "audio_output_bitrate_avg"
-                                )
-                                or 0
-                            ),
-                        )
-                        for index, client in enumerate(self.real_sta_hostname)
-                    ],
-                    "Avg Latency (ms) [Received/Sent]": [
-                        "{}/{}".format(
-                            (
-                                device_data.get(client, {}).get(
-                                    "audio_input_latency_avg"
-                                )
-                                or 0
-                            ),
-                            (
-                                device_data.get(client, {}).get(
-                                    "audio_output_latency_avg"
-                                )
-                                or 0
-                            ),
-                        )
-                        for index, client in enumerate(self.real_sta_hostname)
-                    ],
-                    "Avg Jitter (ms) [Received/Sent]": [
-                        "{}/{}".format(
-                            (
-                                device_data.get(client, {}).get(
-                                    "audio_input_jitter_avg"
-                                )
-                                or 0
-                            ),
-                            (
-                                device_data.get(client, {}).get(
-                                    "audio_output_jitter_avg"
-                                )
-                                or 0
-                            ),
-                        )
-                        for index, client in enumerate(self.real_sta_hostname)
-                    ],
-                    "Avg Pkt Loss (%) [Received/Sent]": [
-                        "{}/{}".format(
-                            (
-                                device_data.get(client, {}).get(
-                                    "audio_input_avg_loss_avg"
-                                )
-                                or 0
-                            ),
-                            (
-                                device_data.get(client, {}).get(
-                                    "audio_output_avg_loss_avg"
-                                )
-                                or 0
-                            ),
-                        )
-                        for index, client in enumerate(self.real_sta_hostname)
-                    ],
-                }
-            )
-            self.report.set_table_dataframe(audio_test_details)
-            self.report.dataframe_html = self.report.dataframe.to_html(
-                index=False, justify="center", render_links=True, escape=False
-            )
-            self.report.html += self.report.dataframe_html
-        if self.video:
-            self.report.set_table_title("2. Video Performance")
-            self.report.build_table_title()
-
-            self.report.set_text(
-                "Video traffic stresses the Access Point with higher bandwidth demand. "
-                "Performance is validated by maintaining resolution, frame rate, "
-                "and minimal loss under increasing client loads."
-            )
-            self.report.build_text_simple()
-
-            self.report.set_graph_title("a. Video Bitrate (Received/Sent)")
-            self.report.build_graph_title()
-            x_data_set = [
-                [
-                    (device_data.get(client, {}).get("video_input_bitrate_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-                [
-                    (device_data.get(client, {}).get("video_output_bitrate_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-            ]
-            y_data_set = self.real_sta_hostname
-            x_fig_size = 18
-            y_fig_size = len(self.real_sta_hostname) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Bitrate (kbps)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=0.20,
-                _color_name=["blue", "orange"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Video Bitrate(Received/Sent)",
-                _graph_image_name="Video Bitrate(Recevied and Sent)",
-                _label=["Avg Recv", "Avg Sent"],
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_image)
-            self.report.move_graph_image()
-            self.report.build_graph()
-
-            self.report.set_graph_title("b. Video Latency (Received/Sent)")
-            self.report.build_graph_title()
-            x_data_set = [
-                [
-                    (device_data.get(client, {}).get("video_input_latency_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-                [
-                    (device_data.get(client, {}).get("video_output_latency_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-            ]
-            y_data_set = self.real_sta_hostname
-            x_fig_size = 18
-            y_fig_size = len(self.real_sta_hostname) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Latency (ms)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=0.20,
-                _color_name=["blue", "orange"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Video Latency(Received/Sent)",
-                _graph_image_name="Video Latency(Recevied and Sent)",
-                _label=["Avg Recv", "Avg Sent"],
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_image)
-            self.report.move_graph_image()
-            self.report.build_graph()
-
-            self.report.set_graph_title("c. Video Jitter (Received/Sent)")
-            self.report.build_graph_title()
-            x_data_set = [
-                [
-                    (device_data.get(client, {}).get("video_input_jitter_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-                [
-                    (device_data.get(client, {}).get("video_output_jitter_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-            ]
-            y_data_set = self.real_sta_hostname
-            x_fig_size = 18
-            y_fig_size = len(self.real_sta_hostname) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Jitter (ms)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=0.20,
-                _color_name=["blue", "orange"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Video Jitter(Received/Sent)",
-                _graph_image_name="Video Jitter(Recevied and sent)",
-                _label=["Avg Recv", "Avg Sent"],
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_image)
-            self.report.move_graph_image()
-            self.report.build_graph()
-
-            self.report.set_graph_title("d. Video Packet Loss (Received/Sent)")
-            self.report.build_graph_title()
-            x_data_set = [
-                [
-                    (device_data.get(client, {}).get("video_input_avg_loss_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-                [
-                    (device_data.get(client, {}).get("video_output_avg_loss_avg") or 0)
-                    for index, client in enumerate(self.real_sta_hostname)
-                ],
-            ]
-            y_data_set = self.real_sta_hostname
-            x_fig_size = 18
-            y_fig_size = len(self.real_sta_hostname) * 1 + 4
-            bar_graph_horizontal = lf_bar_graph_horizontal(
-                _data_set=x_data_set,
-                _xaxis_name="Packet Loss (%)",
-                _yaxis_name="Devices",
-                _yaxis_label=y_data_set,
-                _yaxis_categories=y_data_set,
-                _yaxis_step=1,
-                _yticks_font=8,
-                _bar_height=0.20,
-                _color_name=["blue", "orange"],
-                _show_bar_value=True,
-                _figsize=(x_fig_size, y_fig_size),
-                _graph_title="Video Packet Loss(Received/Sent)",
-                _graph_image_name="Video Packet Loss(Recevied and Sent)",
-                _label=["Avg Recv", "Avg Sent"],
-            )
-            graph_image = bar_graph_horizontal.build_bar_graph_horizontal()
-            self.report.set_graph_image(graph_image)
-            self.report.move_graph_image()
-            self.report.build_graph()
-
-            self.report.set_table_title("Test Video Results Table:")
-            self.report.build_table_title()
-            video_test_details = pd.DataFrame(
-                {
-                    "Device Name": [client for client in self.real_sta_hostname],
-                    "Avg Bitrate (kbps) [Received/Sent]": [
-                        "{}/{}".format(
-                            (
-                                device_data.get(client, {}).get(
-                                    "video_input_bitrate_avg"
-                                )
-                                or 0
-                            ),
-                            (
-                                device_data.get(client, {}).get(
-                                    "video_output_bitrate_avg"
-                                )
-                                or 0
-                            ),
-                        )
-                        for index, client in enumerate(self.real_sta_hostname)
-                    ],
-                    "Avg Latency (ms) [Received/Sent]": [
-                        "{}/{}".format(
-                            (
-                                device_data.get(client, {}).get(
-                                    "video_input_latency_avg"
-                                )
-                                or 0
-                            ),
-                            (
-                                device_data.get(client, {}).get(
-                                    "video_output_latency_avg"
-                                )
-                                or 0
-                            ),
-                        )
-                        for index, client in enumerate(self.real_sta_hostname)
-                    ],
-                    "Avg Jitter (ms) [Received/Sent]": [
-                        "{}/{}".format(
-                            (
-                                device_data.get(client, {}).get(
-                                    "video_input_jitter_avg"
-                                )
-                                or 0
-                            ),
-                            (
-                                device_data.get(client, {}).get(
-                                    "video_output_jitter_avg"
-                                )
-                                or 0
-                            ),
-                        )
-                        for index, client in enumerate(self.real_sta_hostname)
-                    ],
-                    "Avg Pkt Loss (%) [Received/Sent]": [
-                        "{}/{}".format(
-                            (
-                                device_data.get(client, {}).get(
-                                    "video_input_avg_loss_avg"
-                                )
-                                or 0
-                            ),
-                            (
-                                device_data.get(client, {}).get(
-                                    "video_output_avg_loss_avg"
-                                )
-                                or 0
-                            ),
-                        )
-                        for index, client in enumerate(self.real_sta_hostname)
-                    ],
-                }
-            )
-            self.report.set_table_dataframe(video_test_details)
-            self.report.dataframe_html = self.report.dataframe.to_html(
-                index=False, justify="center", render_links=True, escape=False
-            )
-            self.report.html += self.report.dataframe_html
-        if self.do_bs and self.bs_graph:
-            self.add_bandsteering_report_section(report=self.report)
-        self.report.write_html()
-        self.report.write_pdf(_page_size="Legal", _orientation="Landscape")
-        for client in self.real_sta_hostname:
-            file_to_move_path = os.path.join(self.path, f"{client}.csv")
-            self.move_files(file_to_move_path, self.report_path_date_time)
         if self.download_csv:
-            self.move_files(
-                os.path.join(self.path, self.csv_file_name),
-                self.report_path_date_time,
-            )
-        self.move_files(
-            os.path.join(
-                self.path, "zoom_api_responses", f"{self.remote_login_url}_qos.json"
-            ),
-            self.report_path_date_time,
-        )
-        self.move_files(
-            os.path.join(
-                self.path,
-                "zoom_api_responses",
-                f"{self.remote_login_url}_raw_qos.json",
-            ),
-            self.report_path_date_time,
-        )
-        self.move_files(
-            os.path.join(self.path, "endpoint_status_changes.csv"), self.report_path_date_time
-        )
+            csv_path = os.path.join(self.path, self.csv_file_name)
+            if not os.path.exists(csv_path):
+                logger.error(f"File not found: {csv_path}")
+            else:
+                try:
+                    api_data, device_data = device_data, self.summarize_csv_audio_video(csv_path)
+                    # the CSV often has only a max ("-/19 ms"); use the API average where it has no value
+                    for name, api_stats in api_data.items():
+                        stats = device_data.setdefault(name, {})
+                        for key, value in api_stats.items():
+                            if stats.get(key) is None:
+                                stats[key] = value
+                except Exception as e:
+                    logger.error(f"Error while getting/reading: {self.csv_file_name}: {e}")
+
+        def bandsteering_sections():
+            if self.do_bs and self.bs_graph:
+                self.add_bandsteering_report_section(report=self.report)
+
+        try:
+            self.build_report([("", device_data)], bandsteering_sections)
+        finally:
+            if getattr(self, "report_path_date_time", None):
+                for client in self.real_sta_hostname:
+                    self.move_files(os.path.join(self.path, f"{client}.csv"), self.report_path_date_time)
+                if self.download_csv:
+                    self.move_files(os.path.join(self.path, self.csv_file_name), self.report_path_date_time)
+                for suffix in ("_qos.json", "_raw_qos.json"):
+                    self.move_files(
+                        os.path.join(self.path, "zoom_api_responses", f"{self.remote_login_url}{suffix}"),
+                        self.report_path_date_time,
+                    )
+                self.move_files(
+                    os.path.join(self.path, "endpoint_status_changes.csv"), self.report_path_date_time
+                )
 
     def generate_report_from_data(self):
-        """Generate the report from collected API data."""
-        self.report = lf_report(
-            _output_pdf="zoom_call_report.pdf",
-            _output_html="zoom_call_report.html",
-            _results_dir_name="zoom_call_report",
-            _path=self.path,
-        )
-        report_path_date_time = self.report.get_path_date_time()
-        self.report_path_date_time = report_path_date_time  # main()'s finally reads this to place the client and run logs
-        self.report.set_title("Zoom Call Automated Report")
-        self.report.build_banner()
-
-        self.report.set_table_title("Objective:")
-        self.report.build_table_title()
-        self.report.set_text(
-            """The Zoom Conference Test is designed to evaluate an Access Point ability
-                to handle real-time conferencing workloads when multiple clients, including Windows,
-                Linux, macOS, and Android devices, participate in a Zoom meeting...
-            """
-        )
-        self.report.build_text_simple()
-
-        self.report.set_table_title("Test Parameters:")
-        self.report.build_table_title()
-
-        testtype = (
-            "AUDIO & VIDEO"
-            if (self.audio and self.video)
-            else ("AUDIO" if self.audio else "VIDEO")
-        )
-        to_hms = (
-            lambda mins: f"{int(mins * 60 // 3600):02}:{int((mins * 60 % 3600) // 60):02}:{int(mins * 60 % 60):02}"
-        )
-
-        param_data = {
-            "Test Name": "Zoom Conference Call Test",
-            "Date": time.strftime("%d-%m-%Y", time.localtime()),
-            "Devices Used": f"W({self.windows}),L({self.linux}),M({self.mac}),A({self.android})",
-            "Zoom Meeting ID": (
-                self.remote_login_url if not self.do_robo else "Robo-Multi-Location"
-            ),
-            "Test Duration": to_hms(self.duration),
-            "TEST TYPE": testtype,
-            "Mode": "Per point" if self.per_point_robo else "Static",
-        }
-
-        if self.config:
-            param_data["Configured Devices"] = self.hostname_os_combination
-            param_data["SSID"] = self.ssid
-            param_data["Security"] = self.security
-        elif len(self.selected_groups) > 0 and len(self.selected_profiles) > 0:
-            gp_pairs = zip(self.selected_groups, self.selected_profiles)
-            gp_map = ", ".join(f"{group} -> {profile}" for group, profile in gp_pairs)
-            param_data["Configuration"] = gp_map
-            param_data["Configured Devices"] = self.hostname_os_combination
-
-        self.report.set_table_dataframe(pd.DataFrame([param_data]))
-        self.report.build_table()
-
-        self._generate_robo_per_location_report()
-
-        if self.do_webui:
-            self.add_live_view_images_to_report()
-
-        self.report.build_custom()
-        self.report.write_html()
-        self.report.write_pdf(_page_size="Legal", _orientation="Landscape")
-        self._move_report_files(report_path_date_time)
-
-    def _generate_robo_per_location_report(self):
-        """Generate per-device bar graphs for every coordinate and angle.
-
-        Loads each round's JSON and plots device names on the Y-axis.
-        """
-        coords = self.coordinates_list if self.coordinates_list else ["0,0,0"]
-
-        for coord in coords:
-            if self.rotations_enabled and self.angles_list:
-                angles_loop = self.angles_list
-            else:
-                angles_loop = [self.current_angle]
-
-            for angle in angles_loop:
-                if self.rotations_enabled:
-                    heading = f"Audio and Video graphs at coordinate {coord} and angle {angle}"
-                else:
-                    heading = f"Audio and Video graphs at coordinate {coord}"
-                self.report.set_table_title(heading)
-                self.report.build_table_title()
-
-                json_pattern = f"*_{coord}_{angle}_qos.json"
-                file_path = os.path.join(self.path, "zoom_api_responses", json_pattern)
-                found_files = glob.glob(file_path)
+        """Build the report for robot per-point runs: one results section per coordinate (and angle)."""
+        locations = []
+        for coord in self.coordinates_list or ["0,0,0"]:
+            angles = self.angles_list if (self.rotations_enabled and self.angles_list) else [self.current_angle]
+            for angle in angles:
+                label = (f"Coordinate {coord}, Rotation {angle}" if self.rotations_enabled
+                         else f"Coordinate {coord}")
+                found_files = glob.glob(
+                    os.path.join(self.path, "zoom_api_responses", f"*_{coord}_{angle}_qos.json"))
                 device_data = {}
-                if found_files:
+                if not found_files:
+                    logger.warning(f"No data found for {coord}/{angle}")
+                else:
                     try:
                         with open(found_files[0], "r") as f:
-                            raw_data = json.load(f)
-                        device_data = self._get_report_device_data(raw_data)
+                            device_data = self._get_report_device_data(json.load(f))
                     except Exception as e:
                         logger.error(f"Error reading {found_files[0]}: {e}")
-                        self.report.set_text(f"Error loading data for {coord}/{angle}")
-                        self.report.build_text_simple()
-                        continue
-                else:
-                    self.report.set_text(f"No data found for {coord}/{angle}")
-                    self.report.build_text_simple()
-                    continue
+                locations.append((label, device_data))
 
-                if self.audio:
-                    suffix = f"_{coord}_{angle}"
-                    self._build_metric_graph(
-                        "Audio", "Bitrate", "Kbps", device_data,
-                        "audio_input_bitrate_avg", "audio_output_bitrate_avg", suffix,
-                    )
-                    self._build_metric_graph(
-                        "Audio", "Latency", "ms", device_data,
-                        "audio_input_latency_avg", "audio_output_latency_avg", suffix,
-                    )
-                    self._build_metric_graph(
-                        "Audio", "Jitter", "ms", device_data,
-                        "audio_input_jitter_avg", "audio_output_jitter_avg", suffix,
-                    )
-                    self._build_metric_graph(
-                        "Audio", "Packet Loss", "%", device_data,
-                        "audio_input_avg_loss_avg", "audio_output_avg_loss_avg", suffix,
-                    )
-                    self._build_results_table(device_data, "audio")
-
-                if self.video:
-                    suffix = f"_{coord}_{angle}"
-                    self._build_metric_graph(
-                        "Video", "Bitrate", "Kbps", device_data,
-                        "video_input_bitrate_avg", "video_output_bitrate_avg", suffix,
-                    )
-                    self._build_metric_graph(
-                        "Video", "Latency", "ms", device_data,
-                        "video_input_latency_avg", "video_output_latency_avg", suffix,
-                    )
-                    self._build_metric_graph(
-                        "Video", "Jitter", "ms", device_data,
-                        "video_input_jitter_avg", "video_output_jitter_avg", suffix,
-                    )
-                    self._build_metric_graph(
-                        "Video", "Packet Loss", "%", device_data,
-                        "video_input_avg_loss_avg", "video_output_avg_loss_avg", suffix,
-                    )
-                    self._build_results_table(device_data, "video")
-
-                self.report.set_custom_html("<hr>")
-                self.report.build_custom()
-
-    def _build_metric_graph(
-        self, media_type, metric_name, unit, data, input_key, output_key, suffix=""
-    ):
-        """Build a horizontal bar graph with device names on the Y-axis."""
-        self.report.set_graph_title(f"{media_type} {metric_name} (Sent/Received)")
-        self.report.build_graph_title()
-
-        sent_vals = []
-        recv_vals = []
-
-        for client in self.real_sta_hostname:
-            sent_val = data.get(client, {}).get(output_key)
-            recv_val = data.get(client, {}).get(input_key)
-            sent_vals.append(sent_val if sent_val is not None else 0)
-            recv_vals.append(recv_val if recv_val is not None else 0)
-
-        bar_graph = lf_bar_graph_horizontal(
-            _data_set=[sent_vals, recv_vals],
-            _xaxis_name=f"{metric_name} ({unit})",
-            _yaxis_name="Devices",
-            _yaxis_categories=self.real_sta_hostname,
-            _graph_title=f"{media_type} {metric_name}",
-            _graph_image_name=f"{media_type}_{metric_name}{suffix}",
-            _label=["Avg Sent", "Avg Recv"],
-            _figsize=(18, len(self.real_sta_hostname) * 1 + 4),
-            _color_name=["blue", "orange"],
-        )
-        self.report.set_graph_image(bar_graph.build_bar_graph_horizontal())
-        self.report.move_graph_image()
-        self.report.build_graph()
-
-    def _build_results_table(self, data, media_type):
-        """Build the summary results table."""
-
-        def fmt_val(client, key):
-            val = data.get(client, {}).get(key)
-            return val if val is not None else 0
-
-        p = media_type
-
-        details = pd.DataFrame(
-            {
-                "Device Name": self.real_sta_hostname,
-                "Avg Bitrate (kbps) [S/R]": [
-                    f"{fmt_val(c, f'{p}_output_bitrate_avg')}/{fmt_val(c, f'{p}_input_bitrate_avg')}"
-                    for c in self.real_sta_hostname
-                ],
-                "Avg Latency (ms) [S/R]": [
-                    f"{fmt_val(c, f'{p}_output_latency_avg')}/{fmt_val(c, f'{p}_input_latency_avg')}"
-                    for c in self.real_sta_hostname
-                ],
-                "Avg Jitter (ms) [S/R]": [
-                    f"{fmt_val(c, f'{p}_output_jitter_avg')}/{fmt_val(c, f'{p}_input_jitter_avg')}"
-                    for c in self.real_sta_hostname
-                ],
-                "Avg Pkt Loss (%) [S/R]": [
-                    f"{fmt_val(c, f'{p}_output_avg_loss_avg')}/{fmt_val(c, f'{p}_input_avg_loss_avg')}"
-                    for c in self.real_sta_hostname
-                ],
-            }
-        )
-        self.report.set_table_dataframe(details)
-        self.report.dataframe_html = self.report.dataframe.to_html(
-            index=False, justify="center", render_links=True, escape=False
-        )
-        self.report.html += self.report.dataframe_html
+        try:
+            self.build_report(
+                locations, self.add_live_view_images_to_report if self.do_webui else None)
+        finally:
+            if getattr(self, "report_path_date_time", None):
+                self._move_report_files(self.report_path_date_time)
 
     def _move_report_files(self, report_path_date_time):
         """Move CSVs and robo JSONs into the report folder."""
@@ -4774,6 +4106,24 @@ def main():
             "--env_file", default=".env", help="Path to .env file for credentials"
         )
         parser.add_argument(
+            "--wifi_analysis", action="store_true",
+            help="Monitor client Wi-Fi connection events during the call and add them to the report",
+        )
+        parser.add_argument(
+            "--enable_bg_ping", action="store_true",
+            help="Ping from every client during the call and add the results to the report",
+        )
+        parser.add_argument(
+            "--bg_ping_target", default=None,
+            help="Background ping target (IP or LANforge port); defaults to --upstream_port",
+        )
+        parser.add_argument(
+            "--bg_ping_interval", type=float, default=1,
+            help="Background ping interval in seconds (default 1)",
+        )
+        parser.add_argument("--dut_model", default="", help="DUT model shown in the report only")
+        parser.add_argument("--dut_firmware", default="", help="DUT firmware shown in the report only")
+        parser.add_argument(
             "--download_csv",
             action="store_true",
             help="Specify if wanted to collect csv from dashboard. Only works with business account",
@@ -5017,6 +4367,12 @@ def main():
             window_dir=args.window_dir,
             linux_dir=args.linux_dir,
             mac_dir=args.mac_dir,
+            wifi_analysis=args.wifi_analysis,
+            enable_bg_ping=args.enable_bg_ping,
+            bg_ping_target=args.bg_ping_target,
+            bg_ping_interval=args.bg_ping_interval,
+            dut_model=args.dut_model,
+            dut_firmware=args.dut_firmware,
         )
         zoom_automation.account_id = account_id  # None unless this is an --api_stats_collection run
         zoom_automation.client_id = client_id
@@ -5086,6 +4442,9 @@ def main():
                                 eid_list.append(group_devices[j])
                             elif j in all_res.keys():
                                 eid_list.append(all_res[j])
+                            else:
+                                continue
+                            zoom_automation.group_resources.setdefault(grp_name, []).append(eid_list[-1])
             if args.zoom_host in eid_list:
                 eid_list.remove(args.zoom_host)
                 eid_list.insert(0, args.zoom_host)
@@ -5256,6 +4615,9 @@ def main():
                 zoom_automation.generate_report_from_api()
             time.sleep(5)
             zoom_automation.cleanup_generic_endpoints()
+            zoom_automation.stop_connectivity_monitoring()  # no-op once the report has stopped them
+            if zoom_automation.background_ping:
+                zoom_automation.background_ping.cleanup()
             # zoom_automation.move_ping_logs()
             zoom_automation.move_log_folder()
             logger.info("Done.")
