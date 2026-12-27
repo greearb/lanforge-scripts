@@ -939,11 +939,11 @@ class Adb:
                 d.swipe(x, rows[0]["y1"] + 20, x, rows[-1]["y2"] - 20, 0.3)
                 time.sleep(0.3)
             labels = self.detect_resolutions_with_ocr(serial)
-            heights = [
-                int(match.group(1))
-                for label in labels
-                if (match := re.fullmatch(r"(\d{3,4})p", label, re.IGNORECASE))
-            ]
+            heights = []
+            for label in labels:
+                match = re.fullmatch(r"(\d{3,4})p", label, re.IGNORECASE)
+                if match:
+                    heights.append(int(match.group(1)))
             if not heights:
                 logger.warning("[%s] No video resolutions detected in Advanced quality menu", serial)
                 return None

@@ -2492,8 +2492,11 @@ class Youtube(Realm):
             buffer_text += " Some buffer samples were unavailable."
 
         ping_stats = self._background_ping_results()
-        losses = [loss for name in names
-                  if (loss := self._background_ping_loss(name, ping_stats)) is not None]
+        losses = []
+        for name in names:
+            loss = self._background_ping_loss(name, ping_stats)
+            if loss is not None:
+                losses.append(loss)
         if losses:
             low_loss = sum(loss <= 2 for loss in losses)
             connectivity = (f"Packet loss was 2% or less on {low_loss} of {len(losses)} measured clients "
@@ -2505,9 +2508,12 @@ class Youtube(Realm):
         else:
             connectivity = "Wireless connectivity could not be assessed because no valid transmitted-packet measurements were available."
 
-        signals = [value for index, _ in enumerate(names)
-                   if (value := self._rssi_value(
-                       self.rssi_list[index] if index < len(self.rssi_list) else None)) is not None]
+        signals = []
+        for index, _ in enumerate(names):
+            raw_rssi = self.rssi_list[index] if index < len(self.rssi_list) else None
+            signal_value = self._rssi_value(raw_rssi)
+            if signal_value is not None:
+                signals.append(signal_value)
         if signals:
             strong = sum(value >= -67 for value in signals)
             repeated_signal, repeated_count = Counter(signals).most_common(1)[0]
