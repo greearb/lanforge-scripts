@@ -1818,6 +1818,13 @@ class Youtube(Realm):
         with open(file_path, 'w') as file:
             json.dump(data, file, indent=4)
 
+    def _report_client_name(self, hostname):
+        station = self.hostname_to_station_map.get(hostname)
+        device = self.real_sta_data_dict.get(station, {})
+        if device.get('ostype', '').lower() == 'android':
+            return (device.get('user') or '').strip() or hostname
+        return hostname
+
     def add_bandsteering_summary_to_report(self, report):
         """Adds the "Overall Band Steer Events Occurred Per Client" pie chart to the report,
         showing how many band-steer events each client had during the test.
@@ -1866,7 +1873,7 @@ class Youtube(Realm):
         report.build_objective()
         pie = lf_pie_graph(
             _data_set=list(event_counts.values()),
-            _label=list(event_counts.keys()),
+            _label=[self._report_client_name(name) for name in event_counts],
             _graph_title="Overall Band Steer Events Occurred Per Client",
             _graph_image_name="youtube_bandsteer_events_summary",
             _label_formatter="{c}",
@@ -1926,6 +1933,7 @@ class Youtube(Realm):
                 continue
 
             device_name = os.path.basename(csv_file_path).split("_youtube_stats_report")[0]
+            display_name = escape(self._report_client_name(device_name))
 
             df["BSSID"] = df["BSSID"].fillna("NA").astype(str)
             df["TimeStamp"] = df["TimeStamp"].fillna("NA").astype(str)
@@ -1972,7 +1980,7 @@ class Youtube(Realm):
             y_axis = [[float(value)] for value in final_bssid_counts.values()]
 
             report.set_obj_html(
-                _obj_title=f"BSSID Change Count Of The Client {device_name}",
+                _obj_title=f"BSSID Change Count Of The Client {display_name}",
                 _obj=" "
             )
             report.build_objective()
@@ -1986,7 +1994,7 @@ class Youtube(Realm):
                 _graph_image_name=f"youtube_bssid_change_count_{device_name}",
                 _label=x_axis,
                 _xaxis_step=1,
-                _graph_title=f"YouTube Bandsteering: BSSID change count for device : {device_name}",
+                _graph_title=f"YouTube Bandsteering: BSSID change count for device : {display_name}",
                 _title_size=16,
                 _bar_width=0.15,
                 _figsize=(18, 6),
@@ -2004,14 +2012,14 @@ class Youtube(Realm):
 
             if skip_table:
                 report.set_obj_html(
-                    _obj_title=f"Band Steering Results for {device_name}",
+                    _obj_title=f"Band Steering Results for {display_name}",
                     _obj="No band steering events observed for the configured BSSID list."
                 )
                 report.build_objective()
                 continue
 
             report.set_obj_html(
-                _obj_title=f"Band Steering Results for {device_name}",
+                _obj_title=f"Band Steering Results for {display_name}",
                 _obj=" "
             )
             report.build_objective()
@@ -2148,7 +2156,7 @@ class Youtube(Realm):
                                  _yaxis_name="Number of Roams",
                                  _xaxis_categories=node_names,
                                  _graph_image_name="youtube_roam_count_combined",
-                                 _label=device_names,
+                                 _label=[self._report_client_name(name) for name in device_names],
                                  _xaxis_step=1,
                                  _graph_title="Roam count – All Devices",
                                  _title_size=16,
@@ -2159,12 +2167,16 @@ class Youtube(Realm):
                                  _legend_box=(1.0, 1.0),
                                  _dpi=96,
                                  _show_bar_value=True,
-                                 _enable_csv=True,
                                  _color=bar_colors,
                                  _color_name=bar_colors,
                                  )
 
             graph_png = graph.build_bar_graph()
+            # Keep the original client identifiers in the CSV headers.
+            csv_data = {graph.xaxis_name: node_names}
+            csv_data.update(zip(device_names, combined_counts))
+            pd.DataFrame(csv_data).to_csv(f"{graph.graph_image_name}.csv", index=False,
+                                          encoding="utf-8", na_rep="NA", float_format="%.2f")
             report.set_graph_image(graph_png)
             report.move_graph_image()
             report.set_csv_filename(graph.graph_image_name)
@@ -2173,7 +2185,7 @@ class Youtube(Realm):
 
         for device_name, table_df in per_device_tables:
             report.set_obj_html(
-                _obj_title=f"Roaming Results for {device_name}",
+                _obj_title=f"Roaming Results for {escape(self._report_client_name(device_name))}",
                 _obj=" ")
             report.build_objective()
             report.set_table_dataframe(pd.DataFrame(table_df))
@@ -2260,10 +2272,16 @@ class Youtube(Realm):
 
     def _build_client_metrics_table(self, rows):
         frame = pd.DataFrame(rows)
+        frame["Device Name"] = frame["Device Name"].map(self._report_client_name)
         for column in frame.columns:
             frame[column] = frame[column].map(
                 self._rating_html if column == "Rating" else lambda value: escape(str(value)))
-        self.report.set_custom_html(frame.to_html(index=False, escape=False, justify="center"))
+        rating_note = (
+            "<p style='margin:0 0 8px; font-size:13px; text-align:left;'>"
+            "Note: Rating (based on Overall Score): Excellent &ge; 90, Good 75&ndash;89.99, "
+            "Average 60&ndash;74.99, Poor &lt; 60</p>"
+        )
+        self.report.set_custom_html(rating_note + frame.to_html(index=False, escape=False, justify="center"))
         self.report.build_custom()
         self.report.set_custom_html("")
 
@@ -2543,7 +2561,7 @@ class Youtube(Realm):
             _data_set=[values],
             _xaxis_name="Dropped Frames (%)",
             _yaxis_name="Wireless Clients",
-            _yaxis_categories=names,
+            _yaxis_categories=[self._report_client_name(name) for name in names],
             _graph_image_name="youtube-dropped-frames",
             _label=["Dropped Frames (%)"])
         report.set_graph_image(graph.build_bar_graph_horizontal())
@@ -2575,7 +2593,7 @@ class Youtube(Realm):
                 for resolution in resolutions],
             _xaxis_name="VIDEO RESOLUTION PERCENTAGE",
             _yaxis_name="WIRELESS CLIENTS",
-            _yaxis_categories=names,
+            _yaxis_categories=[self._report_client_name(name) for name in names],
             _graph_image_name="youtube-resolution-distribution",
             _label=resolutions,
             _stacked=True)
@@ -2594,7 +2612,13 @@ class Youtube(Realm):
             clocks = pd.to_datetime(clock_times, format="%H:%M:%S", errors="coerce").dropna()
             if not clocks.empty:
                 first = clocks.iloc[0]
-                clock_options["clockOffsetSeconds"] = first.hour * 3600 + first.minute * 60 + first.second
+                offset = first.hour * 3600 + first.minute * 60 + first.second
+                clock_options["clockOffsetSeconds"] = offset
+                reference = (datetime.fromtimestamp(self.playback_stats_start_time)
+                             if self.playback_stats_start_time is not None else self.start_time)
+                if reference is not None:
+                    # Pick the date that puts the first CSV clock time closest to playback start.
+                    clock_options["clockDate"] = (reference + timedelta(hours=12, seconds=-offset)).date().isoformat()
         payload = {
             "xAxisType": "value", **clock_options,
             "series": [{"name": "Buffer Health", "data": [
@@ -2603,16 +2627,39 @@ class Youtube(Realm):
             ]}],
         }
         x_name = "Time (HH:MM:SS)" if clock_options else "Elapsed Time (s)"
+        if "clockDate" in clock_options:
+            x_name = ""
         chart_html = """
             <div class='chart-card'>
               <h3>{title}</h3>
               <div id='{chart_id}' class='chart'></div>
               <script>
-                window.__lfModernReport.renderLineChart({chart_id_json}, {payload}, {y_name}, {x_name});
+                (function (id, data) {{
+                  window.__lfModernReport.renderLineChart(id, data, {y_name}, {x_name});
+                  if (!data.clockDate) return;
+                  var chart = window.echarts.getInstanceByDom(document.getElementById(id));
+                  var midnight = Date.parse(data.clockDate + "T00:00:00Z");
+                  var dateFormat = new Intl.DateTimeFormat("en-GB", {{
+                    timeZone: "UTC", day: "2-digit", month: "2-digit", hour: "2-digit",
+                    minute: "2-digit", second: "2-digit", hour12: true
+                  }});
+                  function label(seconds) {{
+                    var time = midnight + Math.round(Number(seconds) + data.clockOffsetSeconds) * 1000;
+                    return dateFormat.format(time).replace(",", "").toUpperCase();
+                  }}
+                  chart.setOption({{
+                    xAxis: {{axisLabel: {{formatter: label, hideOverlap: true}},
+                      axisPointer: {{label: {{formatter: function (p) {{ return label(p.value); }}}}}}}},
+                    tooltip: {{formatter: function (points) {{
+                      var point = points[0];
+                      return label(point.value[0]) + "<br/>" + point.marker + point.seriesName + ": " + point.value[1];
+                    }}}}
+                  }});
+                }})({chart_id_json}, {payload});
               </script>
             </div>
             """.format(
-                title=escape(f"Buffer Health vs Time Graph for {hostname}"),
+                title=escape(f"Buffer Health vs Time Graph for {self._report_client_name(hostname)}"),
                 chart_id=chart_id,
                 chart_id_json=json.dumps(chart_id),
                 payload=json.dumps(payload),
@@ -2809,7 +2856,7 @@ class Youtube(Realm):
             report.build_graph()
 
             dataframe = pd.DataFrame({
-                "Device": devices,
+                "Device": [self._report_client_name(name) for name in devices],
                 "Association Attempts": connect_attempt,
                 "Disconnected": disconnected,
                 "Scanning": scanning,
@@ -2860,7 +2907,8 @@ class Youtube(Realm):
         platforms = {"android": "Android", "windows": "Windows", "linux": "Linux",
                      "macos": "macOS", "ios": "iOS"}
         report.build_device_summary_card([
-            {"name": name, "platform": platforms.get(str(platform).lower(), str(platform))}
+            {"name": escape(str(self._report_client_name(name))),
+             "platform": platforms.get(str(platform).lower(), str(platform))}
             for name, platform in zip(self.real_sta_hostname, self.real_sta_os_types)
         ])
 
@@ -3127,7 +3175,8 @@ class Youtube(Realm):
         if observation_rows:
             observations_frame = pd.DataFrame(
                 observation_rows, columns=["Device Name", "Observations", "Rating"])
-            observations_frame["Device Name"] = observations_frame["Device Name"].map(lambda name: escape(str(name)))
+            observations_frame["Device Name"] = observations_frame["Device Name"].map(
+                lambda name: escape(str(self._report_client_name(name))))
             observations_frame["Rating"] = observations_frame["Rating"].map(self._rating_html)
             observations_html = observations_frame.to_html(
                 index=False, escape=False, justify="center", classes="data-table youtube-observations")
@@ -3321,6 +3370,7 @@ class Youtube(Realm):
                 if not required_cols.issubset(client_df.columns) or client_df.empty:
                     continue
                 device_name = os.path.basename(csv_file_path).split("_youtube_stats_report")[0]
+                display_name = escape(self._report_client_name(device_name))
 
                 client_timestamps = client_df["TimeStamp"].values.tolist()
                 client_channel = client_df["Channel"].values.tolist()
@@ -3341,8 +3391,8 @@ class Youtube(Realm):
                 client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
 
                 self.report.set_obj_html(
-                    _obj_title=f"Real Time Band - {device_name}",
-                    _obj=f"The graph below illustrates the Wi-Fi band {device_name} was connected to "
+                    _obj_title=f"Real Time Band - {display_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi band {display_name} was connected to "
                          f"throughout the test. The X-axis represents time, while the Y-axis "
                          f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
                 self.report.build_objective()
@@ -3360,8 +3410,8 @@ class Youtube(Realm):
                 self.report.build_graph()
 
                 self.report.set_obj_html(
-                    _obj_title=f"Real Time WiFi Channel - {device_name}",
-                    _obj=f"The graph below illustrates the Wi-Fi channel {device_name} was connected to "
+                    _obj_title=f"Real Time WiFi Channel - {display_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi channel {display_name} was connected to "
                          f"throughout the test. The X-axis represents time, while the Y-axis "
                          f"indicates the channel number.")
                 self.report.build_objective()
@@ -3378,9 +3428,9 @@ class Youtube(Realm):
                 self.report.build_graph()
 
                 self.report.set_obj_html(
-                    _obj_title=f"Real Time RSSI - {device_name}",
+                    _obj_title=f"Real Time RSSI - {display_name}",
                     _obj=f"The graph below illustrates the received signal strength (RSSI) of "
-                         f"{device_name} throughout the test, against a -75 dBm reference threshold. "
+                         f"{display_name} throughout the test, against a -75 dBm reference threshold. "
                          f"The X-axis represents time, while the Y-axis indicates the signal "
                          f"strength in dBm.")
                 self.report.build_objective()
@@ -4498,6 +4548,7 @@ class Youtube(Realm):
         y_fig_size = len(result_dict) * .5 + 4
 
         hostnames = list(result_dict.keys())
+        display_names = [self._report_client_name(name) for name in hostnames]
         total_frames_list = [result_dict[host]["Total Frames"] for host in hostnames]
         dropped_frames_list = [result_dict[host]["Dropped Frames"] for host in hostnames]
         viewport_list = [result_dict[host]["Viewport"] for host in hostnames]
@@ -4509,6 +4560,7 @@ class Youtube(Realm):
                                         _xaxis_name="No of Frames",
                                         _yaxis_name="Devices",
                                         _yaxis_categories=hostnames,
+                                        _yaxis_label=display_names,
                                         _graph_title=graph_title,
                                         _graph_image_name=f"Dropped Frames vs Total Frames_{current_cord}_{current_angle}",
                                         _label=["dropped Frames", "Total Frames"],
@@ -4532,7 +4584,7 @@ class Youtube(Realm):
         self.report.build_table_title()
 
         test_results = {
-            "Hostname": hostnames,
+            "Hostname": display_names,
             "ViewPort": viewport_list,
             "Video Resoultion": current_res_list,
             "Max Buffer Health (Seconds)": max_buffer_health_list,
