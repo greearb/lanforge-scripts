@@ -76,6 +76,7 @@ import sys
 import os
 import importlib
 import argparse
+import csv
 import json
 import re
 import time
@@ -554,7 +555,7 @@ class ClientAnalysis(Realm):
 
     def _save_evidence_and_log_totals(self, local_dict: dict, file_name: str = None) -> None:
         """Prints the per-device stats, saves the collected wifi messages as
-        evidence, and logs the totals.
+        JSON and CSV evidence, and logs the totals.
 
         Args:
             local_dict (dict): counters for every device, already finalized by
@@ -575,6 +576,22 @@ class ClientAnalysis(Realm):
         self.save_json_log(json_list=self.device_messages, file_name=file_name)
         logger.info("Saved wifi message evidence for %d device(s) to %s",
                     len(self.device_messages), os.path.join("Wifi_Messages", file_name))
+        csv_path = os.path.join("Wifi_Messages", os.path.splitext(file_name)[0] + ".csv")
+        try:
+            csv_rows = [[message["timestamp"],
+                         datetime.datetime.fromtimestamp(int(message["timestamp"]) / 1000).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                         port_name, event, message["text"]]
+                        for port_name, events in self.device_messages.items()
+                        for event, messages in events.items()
+                        for message in messages]
+            csv_rows.sort(key=lambda row: int(row[0]))
+            with open(csv_path, "w", newline="", encoding="utf-8") as csv_file:
+                csv_writer = csv.writer(csv_file)
+                csv_writer.writerow(["Timestamp (ms)", "Date Time", "Client", "Event", "Message"])
+                csv_writer.writerows(csv_rows)
+            logger.info("Saved wifi message CSV to %s", csv_path)
+        except (OSError, ValueError, KeyError) as error:
+            logger.warning("Wifi messages could not be saved as CSV: %s", error)
 
         totals = {"Disconnected": 0, "Scanning": 0, "ConnectAttempt": 0,
                   "Association Rejection": 0, "Connected": 0}
