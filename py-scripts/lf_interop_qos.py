@@ -1682,6 +1682,12 @@ class ThroughputQOS(Realm):
                 shutil.copy(wifi_analysis_log, os.path.join(report.path_date_time, "wifi_analysis_messages.json"))
             except OSError as error:
                 logger.warning("Wifi analysis messages could not be copied to the report folder: %s", error)
+        if wifi_analysis_log and os.path.exists(os.path.splitext(wifi_analysis_log)[0] + ".csv"):
+            try:
+                shutil.copy(os.path.splitext(wifi_analysis_log)[0] + ".csv",
+                            os.path.join(report.path_date_time, "wifi_analysis_messages.csv"))
+            except OSError as error:
+                logger.warning("Wifi analysis messages CSV could not be copied to the report folder: %s", error)
         if not getattr(self, 'wifi_analysis_stats', None):
             return
         try:
@@ -2449,11 +2455,16 @@ class ThroughputQOS(Realm):
                 rssi_col = next((c for c in rssi_cols if device_name in c), None)
                 if not channel_col or not rssi_col or client_df.empty:
                     continue
+                # Client name to show in the report: username for Android, hostname for laptops
+                client_name = next((entry.split(" ")[-1] for entry in self.real_client_list
+                                    if entry.split(" ")[0] == device_name), device_name)
 
                 client_timestamps = client_df["TIMESTAMP"].values.tolist()
-                client_channel = client_df[channel_col].values.tolist()
+                client_channel = [int(channel) if pd.notna(channel) and channel > 0 else None
+                                  for channel in pd.to_numeric(client_df[channel_col], errors='coerce')]
                 client_bssid = client_df[col].values.tolist()
-                client_rssi = pd.to_numeric(client_df[rssi_col], errors='coerce').tolist()
+                client_rssi = [rssi if pd.notna(rssi) else None
+                               for rssi in pd.to_numeric(client_df[rssi_col].astype(str).str.replace("dBm", "").str.strip(), errors='coerce')]
 
                 def band_index(bssid, channel, band_key_to_index=band_key_to_index):
                     if self.do_roaming:
@@ -2461,16 +2472,16 @@ class ThroughputQOS(Realm):
                         digits = ''.join(ch for ch in (band_key or '') if ch.isdigit())
                         if digits in band_key_to_index:
                             return band_key_to_index[digits]
-                    try:
-                        return 0 if int(channel) <= 14 else 1
-                    except (TypeError, ValueError):
-                        return 0
+                    if channel is None:
+                        return None
+                    return 0 if channel <= 14 else 1
 
                 client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
 
                 report.set_obj_html(
-                    _obj_title=f"Real Time Band - {device_name}",
-                    _obj=f"The graph below illustrates the Wi-Fi band {device_name} was connected to "
+                    # Use the client name(Username for androids, Hostname for laptops) to identify in report
+                    _obj_title=f"Real Time Band - {client_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi band {client_name} was connected to "
                          f"throughout the test. The X-axis represents time, while the Y-axis "
                          f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
                 report.build_objective()
@@ -2488,8 +2499,8 @@ class ThroughputQOS(Realm):
                 report.build_graph()
 
                 report.set_obj_html(
-                    _obj_title=f"Real Time WiFi Channel - {device_name}",
-                    _obj=f"The graph below illustrates the Wi-Fi channel {device_name} was connected to "
+                    _obj_title=f"Real Time WiFi Channel - {client_name}",
+                    _obj=f"The graph below illustrates the Wi-Fi channel {client_name} was connected to "
                          f"throughout the test. The X-axis represents time, while the Y-axis "
                          f"indicates the channel number.")
                 report.build_objective()
@@ -2506,19 +2517,18 @@ class ThroughputQOS(Realm):
                 report.build_graph()
 
                 report.set_obj_html(
-                    _obj_title=f"Real Time RSSI - {device_name}",
+                    _obj_title=f"Real Time RSSI - {client_name}",
                     _obj=f"The graph below illustrates the received signal strength (RSSI) of "
-                         f"{device_name} throughout the test, against a -75 dBm reference threshold. "
+                         f"{client_name} throughout the test. "
                          f"The X-axis represents time, while the Y-axis indicates the signal "
                          f"strength in dBm.")
                 report.build_objective()
                 graph_png = lf_graph_v2.lf_line_graph(
-                    _data_set=[client_rssi, [-75] * len(client_rssi)],
+                    _data_set=[client_rssi],
                     _xaxis_name="Time",
                     _yaxis_name="RSSI (dBm)",
                     _xaxis_categories=client_timestamps,
-                    _label=["RSSI", "-75 dBm threshold"],
-                    _dashed=[False, True],
+                    _label=["RSSI"],
                     _graph_image_name=f"line_graph_rssi_{device_name}",
                 ).build_line_graph()
                 report.set_graph_image(graph_png)
@@ -3785,7 +3795,8 @@ class ThroughputQOS(Realm):
         # report path, so this can use the report_v2 pie chart directly rather than graph_classes().
         pie = lf_graph_v2.lf_pie_graph(
             _data_set=list(event_counts.values()),
-            _label=list(event_counts.keys()),
+            _label=[next((entry.split(" ")[-1] for entry in self.real_client_list if entry.split(" ")[0] == device_id), device_id)
+                    for device_id in event_counts],
             _graph_title="Overall Band Steer Events Occurred Per Client",
             _graph_image_name="bandsteer_events_summary",
             _label_formatter="{c}",
@@ -3849,6 +3860,8 @@ class ThroughputQOS(Realm):
             channel_col = next(
                 (c for c in channel_cols if device_name in c), None
             )
+            client_name = next((entry.split(" ")[-1] for entry in self.real_client_list
+                                if entry.split(" ")[0] == device_name), device_name)
 
             # A steer moves between two tracked BSSIDs, so both the previous and current row must be one of them.
             bssid_series = df[col].astype(object)
@@ -3889,7 +3902,7 @@ class ThroughputQOS(Realm):
             y_axis = [[float(v)] for v in final_bssid_counts.values()]
 
             report.set_obj_html(
-                _obj_title=f"BSSID Change Count Of The Client {device_name}",
+                _obj_title=f"BSSID Change Count Of The Client {client_name}",
                 _obj=" "
             )
             report.build_objective()
@@ -3903,7 +3916,7 @@ class ThroughputQOS(Realm):
                 _graph_image_name=f"bssid_change_count_{device_name}",
                 _label=x_axis,
                 _xaxis_step=1,
-                _graph_title=f"BSSID change count for device :  {device_name}",
+                _graph_title=f"BSSID change count for device :  {client_name}",
                 _title_size=16,
                 _bar_width=0.15,
                 _figsize=(18, 6),
@@ -3922,14 +3935,14 @@ class ThroughputQOS(Realm):
             # If no band steering events, show informational message
             if skip_table:
                 report.set_obj_html(
-                    _obj_title=f"Band Steering Results for {device_name}",
+                    _obj_title=f"Band Steering Results for {client_name}",
                     _obj="No band steering events observed for the configured BSSID list."
                 )
                 report.build_objective()
                 continue
 
             report.set_obj_html(
-                _obj_title=f"Band Steering Results for {device_name}",
+                _obj_title=f"Band Steering Results for {client_name}",
                 _obj=" "
             )
             report.build_objective()
@@ -4000,6 +4013,8 @@ class ThroughputQOS(Realm):
         for col in bssid_cols:
             device_name = col.replace("BSSID", "").strip()
             channel_col = next((c for c in channel_cols if device_name in c), None)
+            client_name = next((entry.split(" ")[-1] for entry in self.real_client_list
+                                if entry.split(" ")[0] == device_name), device_name)
 
             bssid_series = df[col].astype(object)
             previous_bssid = bssid_series.shift()
@@ -4025,10 +4040,10 @@ class ThroughputQOS(Realm):
             event_type_list = ["Roaming" if is_roam else "Band Steering" for is_roam in roamed[transitioned].tolist()]
 
             node_counts = Counter(node_series[roamed].tolist())
-            device_names.append(device_name)
+            device_names.append(client_name)
             combined_counts.append([float(node_counts.get(node, 0)) for node in node_names])
 
-            per_device_tables.append((device_name, {
+            per_device_tables.append((client_name, {
                 "Timestamp": timestamp_list,
                 "Event Type": event_type_list,
                 "From Node": from_node_list,
