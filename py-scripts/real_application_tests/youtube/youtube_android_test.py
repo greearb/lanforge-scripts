@@ -757,23 +757,8 @@ class Adb:
 
         return True
 
-    def detect_resolutions_with_ocr(self, serial, with_positions=False):
-        """
-        Capture device screen and use OCR to extract available video resolutions.
-
-        Args:
-            serial (str): Device serial number.
-            with_positions (bool): Include OCR screen coordinates when True.
-
-        Returns:
-            list: Resolution strings, or resolution and coordinate dictionaries
-                when with_positions is True. Returns an empty list on failure.
-
-        Notes:
-            - Requires Tesseract OCR to be installed and accessible.
-            - OCR accuracy depends on screen clarity and preprocessing.
-            - Assumes resolution labels are visible on the screen at capture time.
-        """
+    def _read_screen_ocr(self, serial, bounds=None):
+        """Read words from the screen or a crop, returning screen coordinates."""
         pytesseract.pytesseract.tesseract_cmd = "/usr/bin/tesseract"
 
         safe_serial = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(serial))
@@ -787,27 +772,63 @@ class Adb:
                 )
             img = cv2.imread(str(screenshot_file))
             if img is None:
-                logger.error("[%s] Resolution screenshot could not be read", serial)
+                logger.error("[%s] Quality menu screenshot could not be read", serial)
                 return []
+            left, top = 0, 0
+            if bounds is not None:
+                left, top, right, bottom = bounds
+                img = img[top:bottom, left:right]
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             thresh = cv2.threshold(gray, 150, 255, cv2.THRESH_BINARY)[1]
+            if bounds is not None and cv2.mean(thresh)[0] < 128:
+                thresh = cv2.bitwise_not(thresh)
             cv2.imwrite(str(processed_file), thresh)
             data = pytesseract.image_to_data(
                 thresh, output_type=pytesseract.Output.DICT,
                 config="--psm 11",
             )
         except Exception:
-            logger.exception("[%s] Resolution screenshot/OCR failed", serial)
+            logger.exception("[%s] Quality menu screenshot/OCR failed", serial)
             return []
 
+        return [
+            (word.strip(), left + data["left"][i] + data["width"][i] // 2,
+             top + data["top"][i] + data["height"][i] // 2)
+            for i, word in enumerate(data["text"]) if word.strip()
+        ]
+
+    def _find_quality_row_with_ocr(self, serial, rows, label):
+        """Match a menu label only when OCR identifies a single visible row."""
+        if not rows:
+            return None
+
+        bounds = (
+            min(row["x1"] for row in rows), min(row["y1"] for row in rows),
+            max(row["x2"] for row in rows), max(row["y2"] for row in rows),
+        )
+        words = self._read_screen_ocr(serial, bounds=bounds)
+        matches = [
+            row for row in rows
+            if any(word.casefold() == label.casefold()
+                   and row["x1"] <= x < row["x2"]
+                   and row["y1"] <= y < row["y2"]
+                   for word, x, y in words)
+        ]
+        if len(matches) == 1:
+            logger.info("[%s] Found %s quality row using OCR", serial, label)
+            return matches[0]
+
+        logger.warning("[%s] OCR matched %s quality rows for %s", serial, len(matches), label)
+        return None
+
+    def detect_resolutions_with_ocr(self, serial, with_positions=False):
+        """Return available resolution labels, optionally with screen coordinates."""
         found = []
-        for i, word in enumerate(data["text"]):
-            match = re.search(r"(?<!\d)(\d{3,4})\s*[pP](?:\d{2,3})?(?!\w)", word.strip())
+        for word, x, y in self._read_screen_ocr(serial):
+            match = re.search(r"(?<!\d)(\d{3,4})\s*[pP](?:\d{2,3})?(?!\w)", word)
             if not match:
                 continue
             label = f"{match.group(1)}p"
-            x = int(data["left"][i] + data["width"][i] / 2)
-            y = int(data["top"][i] + data["height"][i] / 2)
             found.append({"resolution": label, "x": x, "y": y})
 
         resolutions = list(dict.fromkeys(item["resolution"] for item in found))
@@ -857,8 +878,8 @@ class Adb:
         except Exception:
             logger.exception("[%s] Failed to close the YouTube quality menu", serial)
 
-    def open_advanced_quality_menu(self, serial, allow_row_fallback=False):
-        """Open Advanced, allowing a positional fallback for fixed quality."""
+    def open_advanced_quality_menu(self, serial):
+        """Open Advanced by label or use the last visible quality row."""
         if not self.open_quality_menu(serial):
             return False
 
@@ -868,7 +889,7 @@ class Adb:
              if re.search(r"\badvanced\b", row.get("label", ""), re.IGNORECASE)),
             None,
         )
-        if advanced_row is None and allow_row_fallback and rows:
+        if advanced_row is None and rows:
             advanced_row = rows[-1]
         if advanced_row is None or not self.click_row(serial, advanced_row):
             logger.warning("[%s] Advanced quality menu unavailable", serial)
@@ -1001,6 +1022,8 @@ class Adb:
                         (row for row in rows if re.match(auto_pattern, row.get("label", ""))),
                         None,
                     )
+                    if auto_row is None:
+                        auto_row = self._find_quality_row_with_ocr(serial, rows, "Auto")
                     if auto_row is None or not self.click_row(serial, auto_row):
                         logger.warning("[%s] Auto quality option not found; leaving quality unchanged", serial)
                         return False
@@ -1010,7 +1033,7 @@ class Adb:
             finally:
                 self.close_quality_sheets(serial)
 
-        if not self.open_advanced_quality_menu(serial, allow_row_fallback=True):
+        if not self.open_advanced_quality_menu(serial):
             return False
 
         d = self.u2_sessions[serial]
