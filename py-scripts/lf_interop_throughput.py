@@ -3690,6 +3690,12 @@ class Throughput(Realm):
                 shutil.copy(wifi_analysis_log, os.path.join(report.path_date_time, "wifi_analysis_messages.json"))
             except OSError as error:
                 logger.warning("Wifi analysis messages could not be copied to the report folder: %s", error)
+        if wifi_analysis_log and os.path.exists(os.path.splitext(wifi_analysis_log)[0] + ".csv"):
+            try:
+                shutil.copy(os.path.splitext(wifi_analysis_log)[0] + ".csv",
+                            os.path.join(report.path_date_time, "wifi_analysis_messages.csv"))
+            except OSError as error:
+                logger.warning("Wifi analysis messages CSV could not be copied to the report folder: %s", error)
         if not getattr(self, 'wifi_analysis_stats', None):
             return
         try:
