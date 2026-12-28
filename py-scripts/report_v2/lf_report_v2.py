@@ -332,6 +332,10 @@ def export_pdf(source, destination, page_size='A4', orientation='Portrait', page
                             }
                             chart.dispose();
                             card.remove();
+                        } else if (option.series.some(series => series.type === 'line')) {
+                            // Build the line paths at print size instead of reusing their screen geometry.
+                            chart.dispose();
+                            echarts.init(element, null, {renderer: 'svg'}).setOption(option);
                         } else {
                             chart.setOption(option, true);
                             chart.resize();
