@@ -1682,10 +1682,14 @@ class Ping(Realm):
 
         return self.bg_stats
 
-    def add_background_ping_to_report(self, report, suffix=''):
+    def add_background_ping_to_report(self, report, suffix='', csv_file=None, date_axis=False):
         """Adds the background ping timeline and duration summary when results are available.
         suffix is added to the graph id, so that a report with several of these sections (lf_mixed_traffic.py)
-        does not share it."""
+        does not share it.
+
+        csv_file: optional path; when given, the per client ping statistics behind the timeline (packets sent, received and
+        dropped, loss, RTT, uptime and downtime) are also saved there as a CSV.
+        date_axis: label the timeline's time axis with the date and clock time of the test instead of elapsed seconds."""
         if not self.bg_stats:
             return False
 
@@ -1693,7 +1697,7 @@ class Ping(Realm):
         timeline_seconds = round(test_seconds, 3)
         interval = float(self.interval)
         duration = str(datetime.timedelta(seconds=int(test_seconds)))
-        rows = []
+        rows, csv_rows = [], []
         clients, stations, segments = [], [], []
         for device, stats in self.bg_stats.items():
             sequences = self.bg_packet_results.get(device, {})
@@ -1731,8 +1735,32 @@ class Ping(Realm):
                 'Downtime (%)': round(durations['drop'] / timeline_seconds * 100, 2) if timeline_seconds > 0 else 'NA',
                 'AVG RTT (ms)': stats['avg_rtt'],
             })
+            csv_rows.append({
+                'Wireless Client': stats['name'],
+                'Port': device,
+                'MAC': stats['mac'],
+                'RSSI (dBm)': stats['rssi'],
+                'Channel': stats['channel'],
+                'Packets Sent': stats['sent'],
+                'Packets Received': stats['recv'],
+                'Packets Dropped': stats['dropped'],
+                'Packet Loss %': stats['loss_percent'],
+                'Min RTT (ms)': stats['min_rtt'],
+                'AVG RTT (ms)': stats['avg_rtt'],
+                'Max RTT (ms)': stats['max_rtt'],
+                'Total Duration (s)': timeline_seconds,
+                'Uptime (s)': round(durations['up'], 3),
+                'Downtime (s)': round(durations['drop'], 3),
+                'Downtime (%)': round(durations['drop'] / timeline_seconds * 100, 2) if timeline_seconds > 0 else 'NA',
+                'Remarks': stats['remarks'],
+            })
             clients.append(stats['name'])
             stations.append(device)
+        if csv_file:
+            try:
+                pd.DataFrame(csv_rows).to_csv(csv_file, index=False)
+            except OSError as e:
+                logger.warning("Background ping statistics csv could not be saved: {}".format(e))
         try:
             report.set_obj_html(
                 _obj_title="Client Connectivity Results Throughout the Test Duration",
@@ -1741,6 +1769,8 @@ class Ping(Realm):
             report.build_objective()
             payload = {'clients': clients, 'stations': stations, 'segments': segments, 'duration': timeline_seconds,
                        'emptyMessage': "No time-series ping samples were collected"}
+            if date_axis:
+                payload['startEpoch'] = self.bg_start_time
             report.set_custom_html("""
                 <div class='chart-card'>
                   <h3>Wireless Client Connectivity Status vs Time</h3>
