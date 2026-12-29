@@ -64,6 +64,9 @@ logger = logging.getLogger("youtube_ios")
 
 STAT_PATTERN = re.compile(
     r"\b(conn speed|readahead|framedrop|net activity|view(?:port)?|video|audio)\s*:\s*([^\n]+)", re.IGNORECASE)
+OCR_STAT_PATTERN = re.compile(
+    r"^\W*(conn\.? ?speed|readahead|framedrop|net\.? ?activity|view(?:port)?|video|audio)\s*[:;.,]?\s+(.+)$",
+    re.IGNORECASE)
 # Matches "Skip", "Skip ad" and "Skip ads", but not player controls such as "Skip forward 10 seconds"
 SKIP_AD_PATTERN = re.compile(r"^\s*skip(?:\s+ads?)?\s*(?:,.*)?$", re.IGNORECASE)
 # Matches "Sponsored, 2 of 2, 12 seconds remaining", but not sponsored items below the video
@@ -96,6 +99,29 @@ def parse_words(tsv):
             words.append((word, (int(row["left"]) + int(row["width"]) / 2) / width,
                           (int(row["top"]) + int(row["height"]) / 2) / height))
     return words
+
+
+def parse_lines(tsv):
+    """Convert tesseract TSV output into lines of text, in reading order."""
+    lines = {}
+    for row in csv.DictReader(io.StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE):
+        word = (row["text"] or "").strip()
+        if row["level"] == "5" and word and float(row["conf"]) >= 0:
+            key = (int(row["block_num"]), int(row["par_num"]), int(row["line_num"]))
+            lines.setdefault(key, []).append(word)
+    return [" ".join(words) for _, words in sorted(lines.items())]
+
+
+def stats_lines(lines):
+    """
+    Write OCR lines of Stats for Nerds the way the accessibility read gives them ("Name: value").
+    OCR can read the colon after a name as another mark or miss it.
+    """
+    result = []
+    for line in lines:
+        match = OCR_STAT_PATTERN.match(line)
+        result.append(f"{match.group(1)}: {match.group(2)}" if match else line)
+    return result
 
 
 def find_word(words, pattern, min_x=0, min_y=0, exclude_row=None):
@@ -318,6 +344,9 @@ class YouTubeIosTest:
         self.stop_event = threading.Event()
         self.player_top = None      # top of the player, as a fraction of the screen height
         self.screen_size = None     # screenshot size in pixels
+        self.settings_at_usual_position = False  # the settings button was found only at its usual position
+        self.stats_from_ocr = False  # Stats for Nerds was read from a screenshot
+        self.screen_lines = []      # text of the last screenshot read, for the log
 
     def should_stop(self):
         """Check for a signal, or a stop request from lf_interop_youtube.py."""
@@ -361,6 +390,46 @@ class YouTubeIosTest:
         except Exception as error:
             logger.warning("Unable to read the words on the screen: %s", error)
             return []
+
+    def read_lines(self):
+        """Read the lines of text that are visible on the screen, from a screenshot."""
+        try:
+            result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+                                    input=self.device.screenshot(), capture_output=True, timeout=20, check=True)
+            return parse_lines(result.stdout.decode("utf-8", errors="ignore"))
+        except Exception as error:
+            logger.warning("Unable to read the text on the screen: %s", error)
+            return []
+
+    def stats_from_screenshot(self):
+        """
+        Read Stats for Nerds from a screenshot. The accessibility read can miss it on some devices,
+        as it can start below the player and scroll down the page.
+
+        Returns:
+            dict or None: The stats, or None if Stats for Nerds is not visible.
+        """
+        self.screen_lines = self.read_lines()
+        stats = parse_stats(stats_lines(self.screen_lines))
+        if stats and not self.stats_from_ocr:
+            self.stats_from_ocr = True
+            logger.info("Stats for Nerds is read from screenshots, as the screen read does not include it. "
+                        "Text read: %s", [line for line in self.screen_lines if OCR_STAT_PATTERN.match(line)])
+        return stats
+
+    def read_stats(self):
+        """
+        Read Stats for Nerds from the screen.
+
+        Returns:
+            tuple: (stats or None, captions of the accessibility read)
+        """
+        self.screen_lines = []
+        captions = self.reader.read()
+        stats = parse_stats(captions)
+        if stats is None and not is_ad_playing(captions):
+            stats = self.stats_from_screenshot()
+        return stats, captions
 
     def skip_ad(self, captions):
         """Tap Skip, but only if the button is available and its text is found exactly once."""
@@ -473,7 +542,7 @@ class YouTubeIosTest:
                 time.sleep(0.4)
                 self.device.tap(*((0.966, 0.377) if self.is_tablet else (0.94, 0.255)))
             time.sleep(1.5)
-            viewport = (parse_stats(self.reader.read()) or {}).get("Viewport")
+            viewport = (self.read_stats()[0] or {}).get("Viewport")
             fullscreen = is_fullscreen(viewport, self.screen_size)
             if fullscreen is not False:
                 return  # full screen, or the viewport is not shown and it cannot be checked
@@ -489,6 +558,14 @@ class YouTubeIosTest:
         Returns:
             list or None: The words on the screen, or None if the menu did not open.
         """
+        if self.settings_at_usual_position:
+            # On this device the button was found only at its usual position before, so try it first
+            self.player_top = None
+            self.tap_settings_at_usual_position()
+            words = self.read_words()
+            if find_word(words, r"quality") or find_word(words, r"captions"):
+                return words
+            logger.info("The player settings did not open at the usual position of the button")
         for attempt in range(1, SETTINGS_TRIES + 1):
             if self.show_controls():
                 self.device.tap(*self.player_position(SETTINGS_FROM_RIGHT, SETTINGS_BELOW_TOP))
@@ -504,6 +581,10 @@ class YouTubeIosTest:
         self.tap_settings_at_usual_position()
         words = self.read_words()
         if find_word(words, r"quality") or find_word(words, r"captions"):
+            if not self.settings_at_usual_position:
+                self.settings_at_usual_position = True
+                logger.info("The player settings opened at the usual position of the button. "
+                            "This position is tried first from now on.")
             return words
         logger.warning("The player settings could not be opened")
         return None
@@ -601,12 +682,14 @@ class YouTubeIosTest:
 
                 # Stats for Nerds is opened before full screen, where the player is found the same way on all devices
                 self.open_stats_for_nerds()
-                captions = self.reader.read()
-                if parse_stats(captions):
+                stats, captions = self.read_stats()
+                if stats:
                     self.enter_fullscreen()
                     logger.info("Stats for Nerds is visible")
                     return True
                 logger.warning("Stats for Nerds is not visible. Text on the screen: %s", captions[:40])
+                if self.screen_lines:
+                    logger.warning("Text visible in a screenshot: %s", self.screen_lines[:60])
             except SetupError as error:
                 logger.error("%s", error)
                 return False
@@ -623,8 +706,9 @@ class YouTubeIosTest:
                 logger.error("Unable to start the video: %s", error)
             if self.should_stop():
                 return False
-        logger.error("Stats for Nerds could not be opened after %d attempts. Check that the YouTube app is "
-                     "installed and no sign-in or consent screen is open.", attempts)
+        logger.error("Stats for Nerds could not be opened after %d attempts. The text on the screen after each "
+                     "attempt is in this log. Check that Stats for nerds is turned on in YouTube (Settings > "
+                     "General) and no sign-in or consent screen is open.", attempts)
         return False
 
     def collect_stats(self):
@@ -632,12 +716,13 @@ class YouTubeIosTest:
         end_time = time.monotonic() + self.duration
         logger.info("Collecting stats for %d seconds", self.duration)
         while time.monotonic() < end_time and not self.should_stop():
-            captions = self.reader.read()
-            stats = parse_stats(captions)
+            stats, captions = self.read_stats()
             if stats:
                 if samples == 0:
                     # Keeps the original text in the log, to check the values in the report against it
-                    logger.info("First Stats for Nerds sample: %s", captions)
+                    logger.info("First Stats for Nerds sample: %s",
+                                captions if parse_stats(captions) else
+                                [line for line in self.screen_lines if OCR_STAT_PATTERN.match(line)])
                 self.post_stats(stats)
                 samples += 1
                 resolution_samples += stats.get("CurrentRes") == self.resolution
@@ -647,6 +732,9 @@ class YouTubeIosTest:
             else:
                 misses += 1
                 logger.warning("Stats for Nerds not found (%d/%d)", misses, MAX_MISSES)
+                if misses == MAX_MISSES:
+                    logger.warning("Text on the screen: %s", captions[:40])
+                    logger.warning("Text visible in a screenshot: %s", self.screen_lines[:60])
             self.skip_ad(captions)
 
             if misses >= MAX_MISSES:
