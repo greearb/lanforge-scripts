@@ -55,6 +55,7 @@ MAX_MISSES = 8          # reads in a row without stats before the video is reope
 MAX_RESTARTS = 2
 SCAN_TIMEOUT = 5        # seconds for one read of the screen
 SETTINGS_TRIES = 3      # tries to open the player settings
+FULLSCREEN_TRIES = 3    # tries to switch the video to full screen
 # Player buttons, in points from the right edge and from the top or bottom of the player
 SETTINGS_FROM_RIGHT, SETTINGS_BELOW_TOP = 25, 33
 FULLSCREEN_FROM_RIGHT, FULLSCREEN_ABOVE_BOTTOM = 25, 28
@@ -164,6 +165,27 @@ def darkened_top(before, after):
                 best = (top, y)
         y += 1
     return best[0] / len(dark) if best else None
+
+
+def band_brightness_change(before, after, top, bottom):
+    """Change in brightness of the rows between top and bottom (fractions of the height), e.g. -0.3 is 30% darker."""
+    rows_before, _ = gray_rows(before)
+    rows_after, _ = gray_rows(after)
+    first, last = int(top * len(rows_before)), max(int(top * len(rows_before)) + 1, int(bottom * len(rows_before)))
+    mean_before = sum(rows_before[first:last]) / (last - first)
+    mean_after = sum(rows_after[first:last]) / (last - first)
+    return (mean_after - mean_before) / mean_before if mean_before > 12 else 0
+
+
+def is_fullscreen(viewport, screen_size):
+    """
+    True if the Stats for Nerds viewport ("2532x1170") fills the screen, False if it is the small player.
+    None if the viewport is not known.
+    """
+    match = re.match(r"\s*(\d+)\s*x\s*(\d+)", viewport or "")
+    if not match or not screen_size:
+        return None
+    return max(int(match.group(1)), int(match.group(2))) >= 0.9 * max(screen_size)
 
 
 def extract_video_id(url):
@@ -390,6 +412,28 @@ class YouTubeIosTest:
         scale = 2 if self.is_tablet else 3  # screenshot pixels per point
         return 1 - from_right * scale / width, self.player_top + from_top * scale / height
 
+    def show_controls_in_known_player(self):
+        """
+        Show the player controls when the top of the player is already known.
+
+        No screen read is needed, so the page under the player does not scroll.
+
+        Returns:
+            bool: True if the controls are shown.
+        """
+        width, height = self.screen_size
+        top = self.player_top
+        bottom = top + width * 9 / 16 / height  # the player is 16:9 and as wide as the screen
+        for _ in range(2):
+            before = self.screenshot()
+            self.device.tap(0.50, (top + bottom) / 2)
+            after = self.screenshot()
+            change = band_brightness_change(before, after, top, bottom)
+            if change < -0.12:
+                return True  # the player got darker, the controls are shown
+            # Brighter: the controls were shown and the tap hid them, so tap again
+        return False
+
     def show_controls(self):
         """
         Show the player controls and find the top of the player.
@@ -397,6 +441,8 @@ class YouTubeIosTest:
         Returns:
             bool: True if the controls are shown and the top of the player is known.
         """
+        if self.player_top is not None and self.screen_size and self.show_controls_in_known_player():
+            return True
         if any("Hides player controls" in caption for caption in self.reader.read()):
             time.sleep(4)  # wait for the controls to hide, tapping now would hide them
         before = self.screenshot()
@@ -416,15 +462,25 @@ class YouTubeIosTest:
         return True
 
     def enter_fullscreen(self):
-        if self.player_top is not None and self.show_controls():
-            width, height = self.screen_size
-            player_height = width * 9 / 16 / (2 if self.is_tablet else 3)  # in points, the player is 16:9
-            self.device.tap(*self.player_position(FULLSCREEN_FROM_RIGHT, player_height - FULLSCREEN_ABOVE_BOTTOM))
-        else:
-            self.device.tap(0.50, 0.20)  # show the player controls
-            time.sleep(0.4)
-            self.device.tap(*((0.966, 0.377) if self.is_tablet else (0.94, 0.255)))
-        time.sleep(1.5)
+        """Switch the video to full screen, and check it using the viewport in Stats for Nerds."""
+        for attempt in range(1, FULLSCREEN_TRIES + 1):
+            if self.player_top is not None and self.show_controls():
+                width, height = self.screen_size
+                player_height = width * 9 / 16 / (2 if self.is_tablet else 3)  # in points, the player is 16:9
+                self.device.tap(*self.player_position(FULLSCREEN_FROM_RIGHT, player_height - FULLSCREEN_ABOVE_BOTTOM))
+            else:
+                self.device.tap(0.50, 0.20)  # show the player controls
+                time.sleep(0.4)
+                self.device.tap(*((0.966, 0.377) if self.is_tablet else (0.94, 0.255)))
+            time.sleep(1.5)
+            viewport = (parse_stats(self.reader.read()) or {}).get("Viewport")
+            fullscreen = is_fullscreen(viewport, self.screen_size)
+            if fullscreen is not False:
+                return  # full screen, or the viewport is not shown and it cannot be checked
+            logger.info("The video is not in full screen yet, viewport %s (%d/%d)", viewport, attempt, FULLSCREEN_TRIES)
+            if self.should_stop():
+                return
+        logger.warning("The video could not be switched to full screen. Stats are collected in the small player.")
 
     def open_player_settings(self):
         """
