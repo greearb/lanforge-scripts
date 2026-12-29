@@ -3690,6 +3690,12 @@ class Throughput(Realm):
                 shutil.copy(wifi_analysis_log, os.path.join(report.path_date_time, "wifi_analysis_messages.json"))
             except OSError as error:
                 logger.warning("Wifi analysis messages could not be copied to the report folder: %s", error)
+        if wifi_analysis_log and os.path.exists(os.path.splitext(wifi_analysis_log)[0] + ".csv"):
+            try:
+                shutil.copy(os.path.splitext(wifi_analysis_log)[0] + ".csv",
+                            os.path.join(report.path_date_time, "wifi_analysis_messages.csv"))
+            except OSError as error:
+                logger.warning("Wifi analysis messages CSV could not be copied to the report folder: %s", error)
         if not getattr(self, 'wifi_analysis_stats', None):
             return
         try:
@@ -4329,7 +4335,8 @@ class Throughput(Realm):
                         client_columns = data_iter[[col for col in data_iter.columns if client in col]]
                         client_download = client_columns[[col for col in client_columns.columns if "Download" in col][0]].values.tolist()
                         client_upload = client_columns[[col for col in client_columns.columns if "Upload" in col][0]].values.tolist()
-                        client_channel = client_columns[[col for col in client_columns.columns if "Channel" in col][0]].values.tolist()
+                        client_channel = pd.to_numeric(client_columns[[col for col in client_columns.columns if "Channel" in col][0]], errors="coerce")
+                        client_channel = [int(channel) if pd.notna(channel) else None for channel in client_channel]
                         client_bssid = client_columns[[col for col in client_columns.columns if "BSSID" in col][0]].values.tolist()
                         client_rssi = client_columns[[col for col in client_columns.columns if "RSSI" in col][0]].values.tolist()
 
@@ -4339,7 +4346,9 @@ class Throughput(Realm):
                                 digits = ''.join(ch for ch in (band_key or '') if ch.isdigit())
                                 if digits in band_key_to_index:
                                     return band_key_to_index[digits]
-                            return 0 if int(channel) <= 14 else 1
+                            if channel is None:
+                                return None
+                            return 0 if channel <= 14 else 1
 
                         client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
 
@@ -4414,17 +4423,16 @@ class Throughput(Realm):
                         report.set_obj_html(
                             _obj_title=f"Real Time RSSI - {client}",
                             _obj=f"The graph below illustrates the received signal strength (RSSI) of "
-                            f"{client} throughout the test, against a -75 dBm reference threshold. "
+                            f"{client} throughout the test. "
                             f"The X-axis represents time, while the Y-axis indicates the signal "
                             f"strength in dBm.")
                         report.build_objective()
                         graph_png = lf_line_graph(
-                            _data_set=[client_rssi, [-75] * len(client_rssi)],
+                            _data_set=[client_rssi],
                             _xaxis_name="Time",
                             _yaxis_name="RSSI (dBm)",
                             _xaxis_categories=client_timestamps,
-                            _label=["RSSI", "-75 dBm threshold"],
-                            _dashed=[False, True],
+                            _label=["RSSI"],
                             _graph_image_name=f"line_graph_rssi_{client}_{i}",
                         ).build_line_graph()
                         report.set_graph_image(graph_png)
@@ -4472,7 +4480,9 @@ class Throughput(Realm):
                     report.set_obj_html(
                         _obj_title="Overall Tabular Results for all Wi-Fi Clients",
                         _obj="The below table provides detailed per-client throughput results -- intended and "
-                             "attained throughput, drop percentage, and scoring -- for all Wi-Fi clients.")
+                             "attained throughput, drop percentage, and scoring -- for all Wi-Fi clients.<br>"
+                             "Note: Rating (based on Overall Score): Excellent &ge; 90, Good 70&ndash;89.99, "
+                             "Average 50&ndash;69.99, Poor &lt; 50")
                 report.build_objective()
                 self.mac_id_list = [item.split()[-1] if ' ' in item else item for item in self.mac_id_list]
                 if self.expected_passfail_value or self.device_csv_name:

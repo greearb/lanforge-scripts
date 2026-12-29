@@ -199,7 +199,6 @@ lf_interop_ping = importlib.import_module("py-scripts.lf_interop_ping")
 ClientAnalysis = importlib.import_module("py-scripts.lf_wifi_msgs").ClientAnalysis
 
 # Accessing specific classes
-InteropPing = lf_interop_ping.Ping
 RealDevice = lf_base_interop_profile.RealDevice
 
 from IOT.iot_helper import start_iot_thread, with_iot_params_in_table, add_iot_report_section  # noqa: E402
@@ -342,7 +341,7 @@ class Youtube(Realm):
         self.ui_report_dir = ui_report_dir
         self.devices = None if self.virtual else base_RealDevice(manager_ip=self.host, selected_bands=[])
         self.device_names = []
-        self.resolution = resolution
+        self.resolution = resolution or "Auto"
         self.do_bandsteering = do_bandsteering
         self.do_roaming = do_roaming
         self.per_client_graphs = per_client_graphs
@@ -387,6 +386,7 @@ class Youtube(Realm):
         self.selected_profiles = selected_profiles
         self.config_obj = config_obj
         self.serial_list = []
+        self.android_serial_by_resource = {}
         self.user_list = []
         self.lanforge_port_list = set()
         self.lanforge_os_type = list()
@@ -395,7 +395,6 @@ class Youtube(Realm):
         self.playback_stats_lock = Lock()
         self.playback_stats_start_time = None
         self.playback_stats_end_time = None
-        self.windowed_ping_stats = None
         self.connectivity_started = False
         self.connectivity_end_time = None
         self.background_ping = None
@@ -406,7 +405,7 @@ class Youtube(Realm):
             "Instance Name", "TimeStamp", "Viewport", "DroppedFrames",
             "TotalFrames", "CurrentRes", "OptimalRes", "BufferHealth",
             "VideoCodec", "AudioCodec", "ConnectionSpeedKbps",
-            "NetworkActivityKB", "LiveLatency(sec)", "bandwidth (kbps)"
+            "NetworkActivityKB", "LiveLatency(sec)", "Bandwidth (Mbps)"
         ]
         if do_robo and not self.is_continuous_run:
             self.csv_headers.append("Angle")
@@ -877,7 +876,6 @@ class Youtube(Realm):
             self.generic_endps_profile.set_cmd(self.generic_endps_profile.created_endp[-(i + 1)], cmd)
 
     def select_real_devices(self, real_devices, real_sta_list=None, base_interop_obj=None):
-        final_device_list = []
         """
         Selects real devices for testing.
 
@@ -887,17 +885,7 @@ class Youtube(Realm):
         - base_interop_obj (object, optional): Base interop object to set for Devices.
 
         Returns:
-        - list: list of selected real station names for testing.
-
-        Steps:
-        1. If `real_sta_list` is not provided, queries and retrieves all user-defined real stations from `real_devices`.
-        2. Otherwise, assigns the provided `real_sta_list` to `self.real_sta_list`.
-        3. If `base_interop_obj` is provided, assigns it to `self.Devices`.
-        4. Sorts `self.real_sta_list` based on the second part of each station name.
-        5. Logs an error and exits if no real stations are selected for testing.
-        6. Logs the selected real station names.
-        7. Adds real station data to `self.real_sta_data_dict`.
-        8. Returns the list of selected real station names.
+        - list: selected non-iOS station names with device metadata, in selection order.
         """
         real_devices.get_devices()
         # Query and retrieve all user-defined real stations if `real_sta_list` is not provided
@@ -934,20 +922,19 @@ class Youtube(Realm):
             exit(0)
 
         real_devices.get_devices()
-        self.real_sta_list = self.filter_ios_devices(self.real_sta_list)
-
-        if len(self.real_sta_list) == 0:
-            logger.error('There are no real devices in this testbed. Aborting test')
-            exit(0)
-
-        for sta_name in self.real_sta_list:
+        selected_station_data = {}
+        for sta_name in self.filter_ios_devices(self.real_sta_list):
             if sta_name not in real_devices.devices_data:
                 logger.error(f"Real station '{sta_name}' not in devices data, ignoring it from testing")
-                self.real_sta_list.remove(sta_name)
-
                 continue
 
-            self.real_sta_data_dict[sta_name] = real_devices.devices_data[sta_name]
+            selected_station_data[sta_name] = real_devices.devices_data[sta_name]
+
+        self.real_sta_data_dict = selected_station_data
+        self.real_sta_list = list(selected_station_data)
+        if not self.real_sta_list:
+            logger.error('No usable real devices are available. Aborting test')
+            exit(0)
 
         return self.real_sta_list
 
@@ -993,6 +980,8 @@ class Youtube(Realm):
         - Protocol
         - Bandwidth
         """
+        is_android = os_type.lower() == "android"
+
         # 1. CONFIGURABLE SPEED TABLE
         speed_db = {
             "2160p": 20,
@@ -1000,14 +989,16 @@ class Youtube(Realm):
             "1080p": 8,
             "720p": 5,
             "480p": 3,
-            "240p": 1
+            "360p": 2,
+            "240p": 1,
+            "144p": 0.5
         }
 
         # 2. AVERAGES
-        if os_type.lower() == "android":
-            if "bandwidth (kbps)" in df:
+        if is_android:
+            if "Bandwidth (Mbps)" in df:
                 speed_series = pd.to_numeric(
-                    df["bandwidth (kbps)"],
+                    df["Bandwidth (Mbps)"],
                     errors="coerce"
                 )
                 avg_speed = speed_series.mean()
@@ -1026,7 +1017,14 @@ class Youtube(Realm):
         if pd.isna(avg_speed):
             avg_speed = 0
         avg_buffer = df["BufferHealth"].mean() if "BufferHealth" in df else 0
-        resolution = self.resolution
+        resolution = str(self.resolution).strip().lower()
+        auto_resolution = self._auto_resolution_requested()
+        android_optimal_height = None
+        if is_android and auto_resolution and "OptimalRes" in df:
+            optimal_heights = df["OptimalRes"].map(self._resolution_height).dropna()
+            if not optimal_heights.empty:
+                android_optimal_height = int(optimal_heights.mode().iloc[0])
+                resolution = f"{android_optimal_height}p"
         recommended_speed = speed_db.get(resolution, 5)
 
         # 3. CONNECTION SPEED SCORE
@@ -1052,35 +1050,19 @@ class Youtube(Realm):
         else:
             drop_score = ((10 - drop_percent) / 10) * 5
         # 6. RESOLUTION STABILITY
-        if os_type.lower() == "android":
-
-            resolution_map = {
-                "2160p": "2160",
-                "1440p": "1440",
-                "1080p": "1080",
-                "720p": "720",
-                "480p": "480",
-                "240p": "240"
-            }
-
-            target_res = resolution_map.get(self.resolution, "720")
-
-            matches = 0
-
-            for val in df["CurrentRes"]:
-                if isinstance(val, str):
-                    match = re.search(r'(\d{3,4})x(\d{3,4})', val)
-                    if match:
-                        current_res = match.group(2)
-                        if current_res == target_res:
-                            matches += 1
+        if is_android:
+            target_height = (android_optimal_height if auto_resolution
+                             else self._resolution_height(resolution))
+            current_heights = df["CurrentRes"].map(self._resolution_height)
+            matches = current_heights.ge(target_height).sum() if target_height is not None else 0
 
             stability_percent = (matches / len(df)) * 100 if len(df) > 0 else 0
 
         else:
-            # existing logic for laptops
             if "CurrentRes" in df and "OptimalRes" in df:
-                matches = (df["CurrentRes"] == df["OptimalRes"]).sum()
+                current_heights = df["CurrentRes"].map(self._resolution_height)
+                optimal_heights = df["OptimalRes"].map(self._resolution_height)
+                matches = current_heights.ge(optimal_heights).sum()
                 stability_percent = (matches / len(df)) * 100
             else:
                 stability_percent = 0
@@ -1088,7 +1070,7 @@ class Youtube(Realm):
         resolution_score = (stability_percent / 100) * 5
 
         # 7. NETWORK ACTIVITY (Laptop Only)
-        if os_type.lower() != "android" and "NetworkActivityKB" in df:
+        if not is_android and "NetworkActivityKB" in df:
             net_series = df["NetworkActivityKB"]
             net_series = net_series[net_series > 0]
 
@@ -1128,7 +1110,7 @@ class Youtube(Realm):
             "protocol": 5
         }
 
-        if os_type.lower() == "android":
+        if is_android:
             multiplier = 100 / 90
             weights = {
                 "speed": 30 * multiplier,
@@ -1149,7 +1131,7 @@ class Youtube(Realm):
             protocol_score * weights["protocol"]
         )
 
-        if os_type.lower() != "android":
+        if not is_android:
             weighted_total += network_score * weights["network"]
 
         overall_score = weighted_total / 5
@@ -1159,7 +1141,7 @@ class Youtube(Realm):
             "avg_buffer": round(avg_buffer, 2),
             "drop_percent": round(drop_percent, 2),
             "stability_percent": round(stability_percent, 2),
-            "fluctuation": round(fluctuation if os_type.lower() != "android" else 0, 2),
+            "fluctuation": round(fluctuation if not is_android else 0, 2),
 
             "speed_score": round(speed_score, 2),
             "buffer_score": round(buffer_score, 2),
@@ -1176,7 +1158,7 @@ class Youtube(Realm):
         """
         Populate hostnames, OS types, and per-OS device counts for real stations.
 
-        Android devices use serial numbers as hostnames (mapped sequentially),
+        Android devices use the active serial mapped by LANforge resource ID,
         while other OS types use their reported hostnames. Also builds a combined
         hostname-OS list for display and updates OS counters.
 
@@ -1187,18 +1169,15 @@ class Youtube(Realm):
         self.real_sta_os_types = []
         self.real_sta_hostname = []
 
-        serial_idx = 0  # separate counter just for Android devices
-
-        for _, sta_info in self.real_sta_data_dict.items():
+        for station, sta_info in self.real_sta_data_dict.items():
             os_type = sta_info.get('ostype', '')
             self.real_sta_os_types.append(os_type)
 
             if os_type.lower() == "android":
-                if serial_idx < len(self.serial_list):
-                    self.real_sta_hostname.append(self.serial_list[serial_idx])
-                    serial_idx += 1  # advance only for Androids
-                else:
-                    self.real_sta_hostname.append("NA")
+                resource_id = '.'.join(station.split('.')[:2])
+                self.real_sta_hostname.append(
+                    self.android_serial_by_resource.get(
+                        resource_id, sta_info.get('hostname', 'NA')))
             else:
                 self.real_sta_hostname.append(sta_info.get('hostname', 'NA'))
 
@@ -1527,7 +1506,6 @@ class Youtube(Realm):
                     with self.playback_stats_lock:
                         self.playback_stats_start_time = None
                         self.playback_stats_end_time = None
-                        self.windowed_ping_stats = None
                     return jsonify({"message": "Data cleared"}), 200
 
                 received_stats = False
@@ -2223,15 +2201,29 @@ class Youtube(Realm):
             report.build_custom()
 
     @staticmethod
-    def _resolution_label(value):
-        """Return a comparable vertical resolution label such as ``1080p``."""
-        dimensions = re.search(r"(\d+)\s*x\s*(\d+)", str(value), re.IGNORECASE)
-        label = re.fullmatch(r"\s*(\d+)p\s*", str(value), re.IGNORECASE)
+    def _resolution_height(value):
+        """Return the video height represented by a Stats for Nerds value."""
+        text = str(value)
+        dimensions = re.search(r"(\d+)\s*x\s*(\d+)", text, re.IGNORECASE)
         if dimensions:
-            return f"{dimensions.group(2)}p"
+            return min(int(dimensions.group(1)), int(dimensions.group(2)))
+        label = re.fullmatch(r"\s*(\d+)p\s*", text, re.IGNORECASE)
         if label:
-            return f"{label.group(1)}p"
-        return "Unknown"
+            return int(label.group(1))
+        return None
+
+    def _auto_resolution_requested(self):
+        """Return whether this run uses YouTube automatic quality."""
+        return str(self.resolution).strip().lower() == "auto"
+
+    @staticmethod
+    def _rssi_value(value):
+        """Return a valid negative RSSI value, or ``None`` when unavailable."""
+        signal = pd.to_numeric(
+            re.sub(r"\s*dBm\s*$", "", str(value), flags=re.IGNORECASE),
+            errors="coerce",
+        )
+        return float(signal) if pd.notna(signal) and -127 <= signal < 0 else None
 
     @staticmethod
     def _elapsed_seconds(values):
@@ -2307,6 +2299,7 @@ class Youtube(Realm):
             for name, frame in file_groups[csv_file_path].items():
                 client_frames.setdefault(name, []).append(frame)
 
+        auto_resolution = self._auto_resolution_requested()
         metrics = {}
         for hostname, os_type in zip(self.real_sta_hostname, self.real_sta_os_types):
             frames = client_frames.get(str(hostname), [])
@@ -2316,7 +2309,7 @@ class Youtube(Realm):
                 continue
 
             data = pd.concat(frames, ignore_index=True)
-            for column in ("BufferHealth", "ConnectionSpeedKbps", "NetworkActivityKB", "bandwidth (kbps)"):
+            for column in ("BufferHealth", "ConnectionSpeedKbps", "NetworkActivityKB", "Bandwidth (Mbps)"):
                 if column in data:
                     data[column] = pd.to_numeric(data[column], errors="coerce")
             if "TotalFrames" not in data or self.sum_reset_counter(data["TotalFrames"]) <= 0:
@@ -2324,8 +2317,12 @@ class Youtube(Realm):
                 metrics[hostname] = None
                 continue
             required = ["BufferHealth", "DroppedFrames", "TotalFrames", "CurrentRes"]
-            required += (["bandwidth (kbps)"] if os_type.lower() == "android"
-                         else ["ConnectionSpeedKbps", "NetworkActivityKB", "OptimalRes"])
+            if os_type.lower() == "android":
+                required += ["Bandwidth (Mbps)"]
+                if auto_resolution:
+                    required += ["OptimalRes"]
+            else:
+                required += ["ConnectionSpeedKbps", "NetworkActivityKB", "OptimalRes"]
             missing = [column for column in required
                        if column not in data or data[column].isna().all()]
             score_input = data.copy()
@@ -2334,16 +2331,19 @@ class Youtube(Realm):
                     score_input[column] = float("nan")
             score_data = self.calculate_device_score(score_input, os_type=os_type)
             resolution_counts = {}
-            if "CurrentRes" in data and "TimeStamp" in data:
-                labels = data["CurrentRes"].map(self._resolution_label)
+            if auto_resolution and "CurrentRes" in data and "TimeStamp" in data:
+                resolution_heights = data["CurrentRes"].map(self._resolution_height)
                 elapsed = self._elapsed_seconds(data["TimeStamp"])
                 # Attribute each observed interval to its starting resolution.
-                # Do not invent a duration after the final sample.
                 durations = elapsed.shift(-1) - elapsed
-                valid = durations.gt(0) & elapsed.notna()
+                valid = (durations.gt(0) & elapsed.notna()
+                         & resolution_heights.between(144, 2160, inclusive="both"))
                 if valid.any():
-                    totals = durations[valid].groupby(labels[valid]).sum()
-                    resolution_counts = (totals / totals.sum() * 100).to_dict()
+                    totals = durations[valid].groupby(resolution_heights[valid]).sum()
+                    resolution_counts = {
+                        f"{int(height)}p": percent
+                        for height, percent in (totals / totals.sum() * 100).items()
+                    }
             network = data["NetworkActivityKB"].mean() if "NetworkActivityKB" in data else float("nan")
             metrics[hostname] = {
                 "data": data,
@@ -2364,23 +2364,18 @@ class Youtube(Realm):
         Frame drops: zero, <=0.1 negligible, <1 low, <10 elevated,
         <50 very high, otherwise extremely high. Ping loss <=2% is low.
         """
-        signal = pd.to_numeric(re.sub(r"\s*dBm\s*$", "", str(rssi), flags=re.IGNORECASE), errors="coerce")
-        valid_signal = pd.notna(signal) and -127 <= signal < 0
+        signal = self._rssi_value(rssi)
+        valid_signal = signal is not None
         if valid_signal:
             strength = "Strong" if signal >= -67 else "Moderate" if signal >= -75 else "Weak"
             network_text = f"{strength} measured RSSI ({signal:g} dBm)"
         else:
             network_text = "RSSI unavailable"
-        station = self.hostname_to_station_map.get(hostname)
-        row = self._windowed_ping_results().get(station, {})
-        sent = pd.to_numeric(row.get("sent"), errors="coerce")
-        received = pd.to_numeric(row.get("recv"), errors="coerce")
-        loss = None
-        if pd.notna(sent) and pd.notna(received) and sent > 0 and 0 <= received <= sent:
-            loss = 100 * (sent - received) / sent
+        loss = self._background_ping_loss(hostname)
+        if loss is not None:
             network_text += f"; {'low' if loss <= 2 else 'elevated'} ping packet loss ({loss:.2f}%)"
         else:
-            network_text += "; connectivity unverified (no valid playback-window ping measurements)"
+            network_text += "; connectivity unverified (no valid background-ping measurements)"
         observations = [network_text]
 
         data = item["data"]
@@ -2429,13 +2424,13 @@ class Youtube(Realm):
             labels = {"ConnectionSpeedKbps": "connection speed", "NetworkActivityKB": "network activity",
                       "BufferHealth": "buffer health", "DroppedFrames": "dropped frames",
                       "TotalFrames": "total frames", "CurrentRes": "current resolution",
-                      "OptimalRes": "optimal resolution", "bandwidth (kbps)": "bandwidth"}
+                      "OptimalRes": "optimal resolution", "Bandwidth (Mbps)": "bandwidth"}
             observations.append("Score unavailable; missing: " + ", ".join(
                 labels.get(column, column) for column in item["missing"]))
         return observations
 
-    def _test_summary_findings(self, metrics, overall_rating):
-        """Describe this run in the reference's five-point order, without changing scores.
+    def _test_summary_findings(self, metrics):
+        """Summarize client ratings, buffer health, packet loss, and signal strength.
 
         Summary-only thresholds: low buffer <10 s (the scorer's full-credit
         boundary), minimal frame drops <1%, low ping loss <=2%, strong RSSI
@@ -2473,8 +2468,19 @@ class Youtube(Realm):
                 buffers.append(values.dropna())
         low_buffer_clients = sum(bool((values < 10).any()) for values in buffers)
         if averages:
-            buffer_text = (f"Per-client average buffer health ranged from {min(averages):.2f} to "
-                           f"{max(averages):.2f} seconds. ")
+            # Compare the same two-decimal values displayed in the report so
+            # visually identical averages are summarized as identical.
+            displayed_averages = [round(value, 2) for value in averages]
+            repeated_average, repeated_count = Counter(displayed_averages).most_common(1)[0]
+            if len(displayed_averages) == 1:
+                buffer_text = ("Single client with an average buffer health of "
+                               f"{displayed_averages[0]:.2f} seconds. ")
+            elif repeated_count > 1:
+                buffer_text = (f"{repeated_count} out of {len(displayed_averages)} clients have the same "
+                               f"average buffer health of {repeated_average:.2f} seconds. ")
+            else:
+                buffer_text = (f"Per-client average buffer health ranged from {min(displayed_averages):.2f} to "
+                               f"{max(displayed_averages):.2f} seconds. ")
             if low_buffer_clients:
                 buffer_text += (f"Buffer fell below 10 seconds on {low_buffer_clients} of "
                                 f"{len(buffers)} clients.")
@@ -2485,15 +2491,12 @@ class Youtube(Realm):
         if missing_buffer_samples:
             buffer_text += " Some buffer samples were unavailable."
 
-        ping_stats = self._windowed_ping_results()
+        ping_stats = self._background_ping_results()
         losses = []
         for name in names:
-            station = self.hostname_to_station_map.get(name)
-            row = ping_stats.get(station, {})
-            sent = pd.to_numeric(row.get("sent"), errors="coerce")
-            received = pd.to_numeric(row.get("recv"), errors="coerce")
-            if pd.notna(sent) and pd.notna(received) and sent > 0 and 0 <= received <= sent:
-                losses.append(100 * (sent - received) / sent)
+            loss = self._background_ping_loss(name, ping_stats)
+            if loss is not None:
+                losses.append(loss)
         if losses:
             low_loss = sum(loss <= 2 for loss in losses)
             connectivity = (f"Packet loss was 2% or less on {low_loss} of {len(losses)} measured clients "
@@ -2507,26 +2510,29 @@ class Youtube(Realm):
 
         signals = []
         for index, _ in enumerate(names):
-            raw = self.rssi_list[index] if index < len(self.rssi_list) else None
-            value = pd.to_numeric(re.sub(r"\s*dBm\s*$", "", str(raw), flags=re.IGNORECASE), errors="coerce")
-            if pd.notna(value) and -127 <= value < 0:
-                signals.append(value)
+            raw_rssi = self.rssi_list[index] if index < len(self.rssi_list) else None
+            signal_value = self._rssi_value(raw_rssi)
+            if signal_value is not None:
+                signals.append(signal_value)
         if signals:
             strong = sum(value >= -67 for value in signals)
-            signal = (f"Measured signal strength ranged from {min(signals):g} to {max(signals):g} dBm; "
-                      f"{strong} of {len(signals)} clients with RSSI measurements met the strong-signal "
-                      "summary threshold (at least -67 dBm).")
+            repeated_signal, repeated_count = Counter(signals).most_common(1)[0]
+            if len(signals) == 1:
+                signal = f"Measured signal strength of the single client is {signals[0]:g} dBm."
+            elif repeated_count > 1:
+                signal = (f"{repeated_count} out of {len(signals)} clients have a measured signal strength "
+                          f"of {repeated_signal:g} dBm.")
+            else:
+                signal = (f"Measured signal strength ranged from {min(signals):g} to "
+                          f"{max(signals):g} dBm.")
+            signal += (f" {strong} of {len(signals)} clients with RSSI measurements met the strong-signal "
+                       "summary threshold (at least -67 dBm).")
             if len(signals) < len(names):
                 signal += f" RSSI was unavailable or invalid for {len(names) - len(signals)} configured clients."
         else:
             signal = "Signal strength could not be assessed because no valid RSSI measurements were available."
 
-        if overall_rating in ("Excellent", "Good", "Average", "Poor"):
-            overall = (f"Overall, the AP demonstrated {overall_rating.lower()} "
-                       "YouTube streaming performance.")
-        else:
-            overall = "Overall, insufficient scoring data was available to rate the AP's YouTube streaming performance."
-        return [ratings, buffer_text, connectivity, signal, overall]
+        return [ratings, buffer_text, connectivity, signal]
 
     def _build_dropped_frames_percentage_graph(self, report, metrics):
         names = [name for name in self.real_sta_hostname if metrics.get(name)]
@@ -2544,13 +2550,25 @@ class Youtube(Realm):
         report.build_graph()
 
     def _build_resolution_distribution_graph(self, report, metrics):
+        if not self._auto_resolution_requested():
+            return
         names = [name for name in self.real_sta_hostname if metrics.get(name)]
         observed = {resolution for name in names for resolution in metrics[name]["resolutions"]}
-        resolutions = sorted(observed - {"Unknown"}, key=lambda value: int(value[:-1]))
-        if "Unknown" in observed:
-            resolutions.append("Unknown")
-        if not names or not any(metrics[name]["resolutions"] for name in names):
+        resolutions = sorted(
+            (resolution for resolution in observed
+             if re.fullmatch(r"\d+p", resolution) and 144 <= int(resolution[:-1]) <= 2160),
+            key=lambda value: int(value[:-1]),
+        )
+        if not names or not resolutions:
             return
+        report.set_obj_html(
+            _obj_title="Video Playback Resolution Distribution Across Devices",
+            _obj=("The graph below illustrates the distribution of video playback resolutions observed across "
+                  "each device during the test. The X-axis represents the percentage of playback time at different "
+                  "resolutions, while the Y-axis lists the individual device identifiers. Each stacked segment "
+                  "represents a specific resolution level (144p to 2160p), helping users understand how video "
+                  "quality varied across devices during the test."))
+        report.build_objective()
         graph = lf_bar_graph_horizontal(
             _data_set=[
                 [round(metrics[name]["resolutions"].get(resolution, 0.0), 2) for name in names]
@@ -2626,7 +2644,7 @@ class Youtube(Realm):
         logger.info("Starting requested YouTube connectivity monitoring")
         if args.enable_bg_ping:
             try:
-                self.background_ping = InteropPing(
+                self.background_ping = lf_interop_ping.Ping(
                     host=args.mgr, port=args.mgr_port,
                     target=args.bg_ping_target or args.upstream_port,
                     interval=args.bg_ping_interval,
@@ -2806,159 +2824,29 @@ class Youtube(Realm):
             logger.warning("Wifi connectivity analysis could not be added to the report: %s", e)
 
     def _add_connectivity_report(self, report):
-        """Include connectivity results limited to the observed playback-stat window."""
+        """Add YouTube Wi-Fi analysis and the shared background-ping report."""
         window = self._playback_stats_window()
-        if window is None:
-            return
-
-        self.add_wifi_analysis_to_report(report, window)
+        if window is not None:
+            self.add_wifi_analysis_to_report(report, window)
         ping = getattr(self, "background_ping", None)
-        if not ping or not ping.bg_stats:
-            return
-        self._add_background_ping_timeline_to_report(report, window)
-        self._add_background_ping_stats_to_report(report, window)
+        if ping:
+            ping.add_background_ping_to_report(report)
 
-    @staticmethod
-    def _ping_window_offsets(ping, window):
-        """Return collector-relative start/end offsets for the playback window."""
-        if ping.bg_start_time is None or ping.bg_stop_time is None:
-            return None
-        start_time = max(window[0], ping.bg_start_time)
-        end_time = min(window[1], ping.bg_stop_time)
-        if end_time < start_time:
-            return None
-        return (start_time - ping.bg_start_time,
-                end_time - ping.bg_start_time,
-                end_time - start_time)
-
-    def _windowed_ping_results(self):
-        """Return cached per-client ping results for the playback-stat window."""
-        if self.windowed_ping_stats is not None:
-            return self.windowed_ping_stats
-
-        self.windowed_ping_stats = {}
+    def _background_ping_results(self):
+        """Return the finalized results collected by the shared ping helper."""
         ping = getattr(self, "background_ping", None)
-        window = self._playback_stats_window()
-        offsets = self._ping_window_offsets(ping, window) if ping and window else None
-        if offsets is None:
-            return self.windowed_ping_stats
+        return (getattr(ping, "bg_stats", None) or {}) if ping else {}
 
-        window_start, window_end, _ = offsets
-        interval = float(ping.interval)
-        for device in ping.real_sta_list:
-            metadata = ping.bg_stats.get(device, {})
-            samples = {
-                sequence: value
-                for sequence, value in (ping.bg_packet_results.get(device) or {}).items()
-                if sequence * interval > window_start
-                and (sequence - 1) * interval < window_end
-            }
-            received_samples = [value for value in samples.values() if value > 0]
-            sent = len(samples)
-            received = len(received_samples)
-            self.windowed_ping_stats[device] = {
-                **metadata,
-                "samples": samples,
-                "sent": sent,
-                "recv": received,
-                "loss_percent": round(100 * (sent - received) / sent, 2) if sent else None,
-                "avg_rtt": round(sum(received_samples) / received, 3) if received else None,
-            }
-        return self.windowed_ping_stats
-
-    def _add_background_ping_stats_to_report(self, report, window):
-        """Build ping statistics only from samples inside the playback window."""
-        ping = self.background_ping
-        offsets = self._ping_window_offsets(ping, window)
-        if offsets is None:
-            return
-        _, _, duration = offsets
-        rows = []
-        for device in ping.real_sta_list:
-            result = self._windowed_ping_results().get(device, {})
-            rows.append({
-                "Wireless Client": result.get("name", device),
-                "MAC": result.get("mac", ""),
-                "RSSI (dBm)": result.get("rssi", ""),
-                "Channel": result.get("channel", ""),
-                "Packets Sent": result.get("sent", 0),
-                "Packets Received": result.get("recv", 0),
-                "Packet Loss %": result.get("loss_percent") if result.get("sent") else "NA",
-                "AVG RTT (ms)": result.get("avg_rtt") if result.get("recv") else "NA",
-            })
-        report.set_table_title(
-            "Ping statistics during observed YouTube playback "
-            "(target {}, duration {}, {}s interval)".format(
-                ping.target, str(timedelta(seconds=int(duration))), ping.interval))
-        report.build_table_title()
-        report.set_table_dataframe(pd.DataFrame(rows))
-        report.build_table()
-
-    def _add_background_ping_timeline_to_report(self, report, window):
-        """Add the ping timeline cropped to the playback-stat window."""
-        ping = self.background_ping
-        if not ping or not ping.bg_stats or ping.bg_start_time is None or ping.bg_stop_time is None:
-            return
-        try:
-            offsets = self._ping_window_offsets(ping, window)
-            if offsets is None:
-                return
-            window_start, window_end, test_seconds = offsets
-            interval = float(ping.interval)
-            clients, stations, segments = [], [], []
-            for device in ping.real_sta_list:
-                result = self._windowed_ping_results().get(device, {})
-                sequences = result.get("samples", {})
-                spans = []
-                for sequence in sorted(sequences):
-                    start = max(window_start, (sequence - 1) * interval)
-                    end = min(window_end, sequence * interval)
-                    if end <= start:
-                        continue
-                    spans.append([
-                        "drop" if sequences[sequence] == 0 else "up",
-                        start - window_start,
-                        end - window_start,
-                    ])
-                merged = []
-                for span in spans:
-                    if (merged and merged[-1][0] == span[0]
-                            and span[1] <= merged[-1][2]):
-                        merged[-1][2] = span[2]
-                    else:
-                        merged.append(span)
-                segments.extend({
-                    "clientIndex": len(clients), "start": round(start, 3),
-                    "end": round(end, 3), "status": status,
-                } for status, start, end in merged)
-                clients.append(result.get("name", device))
-                stations.append(device)
-            payload = {
-                "clients": clients, "stations": stations, "segments": segments,
-                "duration": round(test_seconds, 3),
-                "emptyMessage": "No time-series ping samples were collected",
-            }
-            report.set_obj_html(
-                _obj_title="Client Connectivity Results Throughout the Test Duration",
-                _obj="The graph illustrates connectivity between the first and latest YouTube playback "
-                     "statistics received by the test. Green segments represent "
-                     "successful responses, while red segments indicate packet loss or connectivity drops "
-                     "observed during the test.")
-            report.build_objective()
-            report.set_custom_html("""
-                <div class='chart-card'>
-                  <h3>Wireless Client Connectivity Status vs Time</h3>
-                  <div id='background-ping-connectivity-timeline' class='chart'></div>
-                  <script>
-                    window.__lfModernReport.renderConnectivityTimeline(
-                        'background-ping-connectivity-timeline', {payload});
-                  </script>
-                </div>
-                """.format(payload=json.dumps(payload)))
-            report.build_custom()
-            report.set_custom_html("")
-        except Exception as error:
-            logger.warning("Background ping timeline could not be added to the report: %s", error)
+    def _background_ping_loss(self, hostname, results=None):
+        """Return valid packet loss for a client, or ``None`` when unavailable."""
+        results = self._background_ping_results() if results is None else results
+        station = self.hostname_to_station_map.get(hostname)
+        row = results.get(station, {})
+        sent = pd.to_numeric(row.get("sent"), errors="coerce")
+        received = pd.to_numeric(row.get("recv"), errors="coerce")
+        if pd.notna(sent) and pd.notna(received) and sent > 0 and 0 <= received <= sent:
+            return 100 * (sent - received) / sent
+        return None
 
     def _build_configuration_card(self, report, configuration):
         items = []
@@ -3148,7 +3036,7 @@ class Youtube(Realm):
             {"label": "Average YouTube Streaming Score (Scored Devices)", "value": average_text},
             {"label": "Overall Rating", "value": rating_html},
         ])
-        findings = self._test_summary_findings(metrics, overall_rating)
+        findings = self._test_summary_findings(metrics)
         self.report.set_obj_html(_obj_title="Key Findings", _obj="<ul>" + "".join(
             f"<li>{escape(finding)}</li>" for finding in findings) + "</ul>")
         self.report.build_objective()
@@ -3182,12 +3070,6 @@ class Youtube(Realm):
         self.report.build_objective()
         self._build_dropped_frames_percentage_graph(self.report, metrics)
 
-        self.report.set_obj_html(
-            _obj_title="Video Playback Resolution Distribution Across Devices",
-            _obj="Each stacked bar shows the percentage of observed playback time at each resolution. "
-                 "Intervals use the resolution at their starting sample; no duration is assumed after the last sample. "
-                 "Hover over a segment to inspect its resolution and percentage.")
-        self.report.build_objective()
         self._build_resolution_distribution_graph(self.report, metrics)
 
         table_rows = []
@@ -3221,7 +3103,7 @@ class Youtube(Realm):
             })
 
         if table_rows and self.selected_groups and self.selected_profiles:
-            groups_devices_map = self.configobj.get_groups_devices(
+            groups_devices_map = self.config_obj.get_groups_devices(
                 data=self.selected_groups, groupdevmap=True)
             for group in self.selected_groups:
                 group_rows = [row for row in table_rows
@@ -3897,18 +3779,24 @@ class Youtube(Realm):
             None
         """
         interop_data = self.json_get_with_retry('/adb')
+        self.android_serial_by_resource = {}
         try:
             interop_mobile_data = interop_data.get('devices', {})
 
             if isinstance(interop_mobile_data, dict):
                 for user in self.user_list:
                     if user != '':
-                        if interop_mobile_data.get('user-name') == user:
+                        if (interop_mobile_data.get('user-name') == user
+                                and str(interop_mobile_data.get('phantom', False)).lower() != 'true'):
 
                             serial = interop_mobile_data.get('name', '')
                             resource = serial.split('.')[1]
                             serial_no = serial.split('.')[2]
-                            self.serial_list.append(serial_no)
+                            if serial_no not in self.serial_list:
+                                self.serial_list.append(serial_no)
+                            resource_id = interop_mobile_data.get('resource-id', '')
+                            if resource_id:
+                                self.android_serial_by_resource[str(resource_id)] = serial_no
                             lanforge_port = f"1.{resource}.eth0"
                             self.lanforge_port_list.add(lanforge_port)
 
@@ -3917,10 +3805,15 @@ class Youtube(Realm):
                     if user != '':
                         for mobile_device in interop_mobile_data:
                             for serial, device_data in mobile_device.items():
-                                if device_data.get('user-name') == user:
+                                if (device_data.get('user-name') == user
+                                        and str(device_data.get('phantom', False)).lower() != 'true'):
                                     resource = serial.split('.')[1]
                                     serial_no = serial.split('.')[2]
-                                    self.serial_list.append(serial_no)
+                                    if serial_no not in self.serial_list:
+                                        self.serial_list.append(serial_no)
+                                    resource_id = device_data.get('resource-id', '')
+                                    if resource_id:
+                                        self.android_serial_by_resource[str(resource_id)] = serial_no
                                     lanforge_port = f"1.{resource}.eth0"
                                     self.lanforge_port_list.add(lanforge_port)
                                     break
@@ -4863,7 +4756,9 @@ NOTES:
         optional.add_argument('--mac_dir', default=MACOS_REAL_APP_DIR,
                               help='YouTube application directory on macOS clients')
         parser.add_argument('--log_level', default=None, help='Set logging level: debug | info | warning | error | critical')
-        parser.add_argument('--res', default='Auto', help="to set resolution to  144p,240p,720p")
+        parser.add_argument(
+            '--res', default='Auto',
+            help="Video resolution such as 144p, 240p, 720p, 1080p, or Auto (default)")
         parser.add_argument("--lf_logger_config_json", help="--lf_logger_config_json <json file> , json configuration of logger")
 
         # Add webUI specific arguments
@@ -5079,6 +4974,12 @@ NOTES:
                 logging.error("Specify either expected_passfail_value or device_csv_name")
                 exit(1)
 
+            group_inputs = (args.group_name, args.profile_name, args.file_name)
+            if any(value is not None for value in group_inputs) and not all(
+                    value is not None for value in group_inputs):
+                parser.error(
+                    "--group_name, --profile_name, and --file_name must be provided together")
+
             if args.group_name is not None:
                 args.group_name = args.group_name.strip()
                 selected_groups = args.group_name.split(',')
@@ -5100,9 +5001,6 @@ NOTES:
                 exit(0)
             elif args.ssid is not None and args.profile_name is not None:
                 logging.error("Either ssid or profile name should be given")
-                exit(0)
-            elif args.file_name is not None and (args.group_name is None or args.profile_name is None):
-                logging.error("Please enter the correct set of arguments")
                 exit(0)
             elif args.config and (
                     args.ssid is None or args.encryp is None
@@ -5153,15 +5051,24 @@ NOTES:
 
             resources = []
             youtube.Devices = Devices
-            if args.file_name:
-                new_filename = args.file_name.removesuffix(".csv")
-            else:
-                new_filename = args.file_name
-            config_obj = DeviceConfig.DeviceConfig(lanforge_ip=args.mgr, file_name=new_filename, wait_time=args.wait_time)
-            youtube.configobj = config_obj
-            if not args.expected_passfail_value and args.device_csv_name is None:
-                config_obj.device_csv_file(csv_name="device.csv")
-            if args.group_name is not None and args.file_name is not None and args.profile_name is not None:
+            group_configuration = (
+                args.group_name is not None
+                and args.file_name is not None
+                and args.profile_name is not None
+            )
+            config_obj = None
+            if args.config or group_configuration:
+                new_filename = args.file_name.removesuffix(".csv") if args.file_name else None
+                config_obj = DeviceConfig.DeviceConfig(
+                    lanforge_ip=args.mgr,
+                    file_name=new_filename,
+                    wait_time=args.wait_time,
+                )
+                youtube.config_obj = config_obj
+                if not args.expected_passfail_value and args.device_csv_name is None:
+                    config_obj.device_csv_file(csv_name="device.csv")
+
+            if group_configuration:
                 selected_groups = args.group_name.split(',')
                 selected_profiles = args.profile_name.split(',')
                 config_devices = {}
@@ -5218,12 +5125,10 @@ NOTES:
                     'server_ip': args.upstream_port,
                 }
                 if args.resources:
-                    all_devices = config_obj.get_all_devices()
-                    if args.group_name is None and args.file_name is None and args.profile_name is None:
+                    if args.config:
                         dev_list = args.resources.split(',')
-                        if args.config:
-                            asyncio.run(config_obj.connectivity(device_list=dev_list, wifi_config=config_dict))
-                else:
+                        asyncio.run(config_obj.connectivity(device_list=dev_list, wifi_config=config_dict))
+                elif args.config:
                     all_devices = config_obj.get_all_devices()
                     device_list = []
                     for device in all_devices:
@@ -5238,8 +5143,7 @@ NOTES:
 
                     args.resources = input("Enter the desired resources to run the test:")
                     dev1_list = args.resources.split(',')
-                    if args.config:
-                        asyncio.run(config_obj.connectivity(device_list=dev1_list, wifi_config=config_dict))
+                    asyncio.run(config_obj.connectivity(device_list=dev1_list, wifi_config=config_dict))
 
             if not do_webUI:
                 if args.resources:
