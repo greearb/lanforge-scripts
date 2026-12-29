@@ -2899,7 +2899,8 @@ class Youtube(Realm):
             self.add_wifi_analysis_to_report(report, window)
         ping = getattr(self, "background_ping", None)
         if ping:
-            ping.add_background_ping_to_report(report)
+            ping.add_background_ping_to_report(
+                report, csv_file=os.path.join(report.path_date_time, "client_connectivity_ping_statistics.csv"), date_axis=True)
 
     def _background_ping_results(self):
         """Return the finalized results collected by the shared ping helper."""
