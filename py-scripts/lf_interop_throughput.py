@@ -4979,7 +4979,8 @@ class Throughput(Realm):
         # Wi-Fi connectivity stats
         self.add_wifi_analysis_to_report(report)
         if self.background_ping:
-            self.background_ping.add_background_ping_to_report(report)
+            self.background_ping.add_background_ping_to_report(
+                report, csv_file=os.path.join(report.path_date_time, "client_connectivity_ping_statistics.csv"), date_axis=True)
         if self.device_issue_log:
             pd.DataFrame(self.device_issue_log).to_csv(os.path.join(report_path_date_time, "clients_issue.csv"), index=False)
         # report.build_custom()
@@ -5663,7 +5664,8 @@ class Throughput(Realm):
         # Wi-Fi connectivity stats
         self.add_wifi_analysis_to_report(report)
         if self.background_ping:
-            self.background_ping.add_background_ping_to_report(report)
+            self.background_ping.add_background_ping_to_report(
+                report, csv_file=os.path.join(report.path_date_time, "client_connectivity_ping_statistics.csv"), date_axis=True)
         if self.device_issue_log:
             pd.DataFrame(self.device_issue_log).to_csv(os.path.join(report_path_date_time, "clients_issue.csv"), index=False)
         # report.build_custom()
