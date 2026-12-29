@@ -16,6 +16,8 @@
     NOTES:
     1. Run this on the LANforge the iOS device is plugged into. Cesium control and the
        Stats for Nerds reader (pymobiledevice3) only work on that machine.
+       It needs the Cesium SDK (cesium_ios) and pymobiledevice3. On LANforge, update_dependencies.py
+       installs pymobiledevice3 and Cesium's "setup.sh --lanforge" installs the SDK into LANforge's Python.
     2. The YouTube app must be installed, and opened once to clear any sign-in or consent screens.
     3. Duration is in minutes and starts once Stats for Nerds is visible.
     4. Only values shown on the screen are posted. Missing values are left out, so the
@@ -34,6 +36,7 @@ import asyncio
 import csv
 import io
 import logging
+import os
 import re
 import signal
 import subprocess
@@ -640,8 +643,6 @@ def main():
     parser.add_argument("--device_name", required=True, help="Device name used in the report")
     parser.add_argument("--res", default="Auto", help="Resolution such as 1080p, or Auto (default)")
     parser.add_argument("--stats_interval", type=float, default=3, help="Seconds between stats samples (default: 3)")
-    parser.add_argument("--cesium_sdk_dir", default="/home/lanforge/ios_dev/cesium-ios/cesium_sdk",
-                        help="Directory that contains the cesium_ios Python package")
     args = parser.parse_args()
 
     log_buffer = io.StringIO()
@@ -657,14 +658,22 @@ def main():
             logger.error("No YouTube video ID found in the URL: %s", args.url)
             return 1
 
-        sys.path.insert(0, args.cesium_sdk_dir)
         try:
             import pymobiledevice3  # noqa: F401
+        except ImportError as error:
+            logger.error("%s. pymobiledevice3 is not installed for %s. Run update_dependencies.py, "
+                         "or run this with a Python that has it.", error, sys.executable)
+            return 1
+        try:
+            import cesium_ios
             from cesium_ios import IOSDevice
         except ImportError as error:
-            logger.error("%s. Run this with a Python that has pymobiledevice3 (such as /usr/bin/python3), "
-                         "and check --cesium_sdk_dir (%s).", error, args.cesium_sdk_dir)
+            logger.error("%s. The Cesium SDK (cesium_ios) is not installed for %s. Install Cesium with "
+                         "'sudo ./setup.sh --lanforge', which installs the SDK into LANforge's Python, "
+                         "and run the test again.", error, sys.executable)
             return 1
+        logger.info("Using the Cesium SDK %s from %s", getattr(cesium_ios, "__version__", "(unknown version)"),
+                    os.path.dirname(cesium_ios.__file__))
 
         if args.udid not in IOSDevice.get_connected_devices():
             logger.error("This iOS device is not connected to this machine. Run the test on the LANforge it is "
