@@ -20,15 +20,19 @@
     3. Duration is in minutes and starts once Stats for Nerds is visible.
     4. Only values shown on the screen are posted. Missing values are left out, so the
        report shows them as NA.
-    5. --res is not applied. YouTube chooses the resolution.
+    5. --res is set from the player menu (Quality > Advanced) on iPhone. It needs tesseract, and YouTube in
+       English. If an option is not found, the video plays in the resolution YouTube chooses. It is not set on iPad.
+    6. Skip and the resolution options are only tapped where their text is found on the screen.
 """
 
 import argparse
 import asyncio
+import csv
 import io
 import logging
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -38,7 +42,8 @@ import requests
 
 YOUTUBE_BUNDLE_ID = "com.google.ios.youtube"
 START_ATTEMPTS = 3      # tries to open the video and show Stats for Nerds
-AD_WAIT = 30            # seconds to wait for ads before opening the player settings
+AD_WAIT = 90            # seconds to wait for ads before opening the player settings
+MIN_WORD_CONFIDENCE = 40
 MAX_MISSES = 8          # reads in a row without stats before the video is reopened
 MAX_RESTARTS = 2
 SCAN_TIMEOUT = 5        # seconds for one read of the screen
@@ -49,7 +54,48 @@ STAT_PATTERN = re.compile(
     r"\b(conn speed|readahead|framedrop|net activity|view(?:port)?|video|audio)\s*:\s*([^\n]+)", re.IGNORECASE)
 # Matches "Skip", "Skip ad" and "Skip ads", but not player controls such as "Skip forward 10 seconds"
 SKIP_AD_PATTERN = re.compile(r"^\s*skip(?:\s+ads?)?\s*(?:,.*)?$", re.IGNORECASE)
-AD_PATTERN = re.compile(r"^\s*(sponsored|visit advertiser)\b", re.IGNORECASE)
+# Matches "Sponsored, 2 of 2, 12 seconds remaining", but not sponsored items below the video
+AD_PATTERN = re.compile(r"^\s*(?:sponsored|ad)\b.*\bremaining\b", re.IGNORECASE)
+
+
+def is_ad_playing(captions):
+    return any(AD_PATTERN.match(caption) or SKIP_AD_PATTERN.match(caption) for caption in captions)
+
+
+def parse_words(tsv):
+    """Convert tesseract TSV output into a list of (word, x, y). Positions are a fraction (0 to 1) of the screen."""
+    rows = list(csv.DictReader(io.StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE))
+    page = next((row for row in rows if row["level"] == "1"), None)
+    if page is None:
+        return []
+    width, height = int(page["width"]), int(page["height"])
+    words = []
+    for row in rows:
+        word = (row["text"] or "").strip(" .,:;|()[]<>")
+        if row["level"] == "5" and word and float(row["conf"]) >= MIN_WORD_CONFIDENCE:
+            words.append((word, (int(row["left"]) + int(row["width"]) / 2) / width,
+                          (int(row["top"]) + int(row["height"]) / 2) / height))
+    return words
+
+
+def find_word(words, pattern, min_x=0, min_y=0, exclude_row=None):
+    """
+    Find a word that is on the screen exactly once.
+
+    Args:
+        words (list): (word, x, y) from parse_words().
+        pattern (str): Regular expression for the whole word.
+        min_x, min_y (float): Ignore words to the left of or above this position.
+        exclude_row (str): Ignore words in the same row as this word.
+
+    Returns:
+        tuple or None: (x, y), or None if the word is not found or there is more than one.
+    """
+    excluded = [y for word, _, y in words if exclude_row and re.fullmatch(exclude_row, word, re.IGNORECASE)]
+    matches = [(x, y) for word, x, y in words
+               if re.fullmatch(pattern, word, re.IGNORECASE) and x >= min_x and y >= min_y
+               and not any(abs(y - row) < 0.015 for row in excluded)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def extract_video_id(url):
@@ -169,7 +215,7 @@ class ScreenReader:
 
 class YouTubeIosTest:
 
-    def __init__(self, device, reader, video_id, duration, host, device_name, stats_interval):
+    def __init__(self, device, reader, video_id, duration, host, device_name, stats_interval, resolution=None):
         self.device = device
         self.reader = reader
         self.video_url = f"https://www.youtube.com/watch?v={video_id}"
@@ -178,6 +224,7 @@ class YouTubeIosTest:
         self.device_name = device_name
         self.stats_interval = stats_interval
         self.is_tablet = device.is_tablet
+        self.resolution = resolution
         self.stop_event = threading.Event()
 
     def should_stop(self):
@@ -213,25 +260,45 @@ class YouTubeIosTest:
         except Exception as error:
             logger.warning("Unable to close YouTube: %s", error)
 
-    def skip_ad(self, captions):
-        """Tap the Skip button if it is on the screen."""
-        if not any(SKIP_AD_PATTERN.match(caption) for caption in captions):
-            return False
-        logger.info("Skipping ad")
+    def read_words(self):
+        """Read the words on the screen and their positions from a screenshot."""
         try:
-            self.device.tap(0.88, 0.62 if self.is_tablet else 0.80)
+            result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+                                    input=self.device.screenshot(), capture_output=True, timeout=20, check=True)
+            return parse_words(result.stdout.decode("utf-8", errors="ignore"))
+        except Exception as error:
+            logger.warning("Unable to read the words on the screen: %s", error)
+            return []
+
+    def skip_ad(self, captions):
+        """Tap Skip, but only if the button is available and its text is found exactly once."""
+        if not any(SKIP_AD_PATTERN.match(caption) for caption in captions):
+            return
+        position = find_word(self.read_words(), r"skip", min_x=0.5)  # Skip is on the right of the player
+        if position is None:
+            logger.info("The Skip button was not clearly found, waiting for the ad to end")
+            return
+        logger.info("Skipping ad at (%.2f, %.2f)", *position)
+        try:
+            self.device.tap(*position)
         except Exception as error:
             logger.warning("Unable to tap the Skip button: %s", error)
-        return True
 
     def wait_for_ads(self):
+        """Wait until no ad is playing. Returns False if an ad is still playing after AD_WAIT seconds."""
         end_time = time.monotonic() + AD_WAIT
-        while time.monotonic() < end_time:
+        clear_reads = 0
+        while True:
             captions = self.reader.read()
-            if not self.skip_ad(captions) and not any(AD_PATTERN.match(caption) for caption in captions):
-                return
-            if self.wait_or_stop(2):
-                return
+            if is_ad_playing(captions):
+                clear_reads = 0
+                self.skip_ad(captions)
+            elif captions:
+                clear_reads += 1
+                if clear_reads == 2:  # one clear read can be the gap between two ads
+                    return True
+            if time.monotonic() >= end_time or self.wait_or_stop(1):
+                return False
 
     def tap_text(self, text, fx, fy):
         """Tap text found on the screen, or the given position if it is not found."""
@@ -250,32 +317,64 @@ class YouTubeIosTest:
             self.device.tap(0.94, 0.255)
         time.sleep(1.5)
 
-    def open_stats_for_nerds(self):
+    def open_player_settings(self):
         """The tap positions are from Cesium's YouTube test (youtube_automation_driverless.py)."""
         if self.is_tablet:
             self.device.tap(0.50, 0.50)  # show the player controls
             time.sleep(0.5)
-            self.device.tap(0.958, 0.035)  # settings
-            time.sleep(1.2)
+            self.device.tap(0.958, 0.035)
+        else:
+            self.device.tap(0.50, 0.20)  # show the player controls
+            time.sleep(0.4)
+            self.device.tap(0.93, 0.10)
+        time.sleep(1.2)
+
+    def open_stats_for_nerds(self):
+        self.open_player_settings()
+        if self.is_tablet:
             self.tap_text("More", 0.580, 0.247)
             time.sleep(1.2)
             self.tap_text("Stats for nerds", 0.576, 0.296)
             time.sleep(1)
             self.device.tap(0.50, 0.50)  # resume the video
         else:
-            self.device.tap(0.50, 0.20)  # show the player controls
-            time.sleep(0.4)
-            self.device.tap(0.93, 0.10)  # settings
-            time.sleep(1.2)
             self.device.tap(0.20, 0.92)  # More
             time.sleep(1.2)
             self.tap_text("Stats for nerds", 0.30, 0.92)
         time.sleep(1)
 
+    def set_resolution(self):
+        """
+        Select the resolution from Quality > Advanced in the player settings.
+
+        Returns:
+            bool: False if an option is not clearly found. A menu can still be open.
+        """
+        self.open_player_settings()
+        for name, pattern, min_y in (("Quality", r"quality", 0.4), ("Advanced", r"advanced", 0.4),
+                                     (self.resolution, rf"{self.resolution}\d*", 0.25)):
+            # "1080p Premium" needs a YouTube Premium account
+            words = self.read_words()
+            position = find_word(words, pattern, min_y=min_y, exclude_row=r"premium")
+            if position is None and name == self.resolution:
+                self.device.swipe(0.50, 0.85, 0.50, 0.65)  # lower resolutions can be further down the list
+                time.sleep(1)
+                words = self.read_words()
+                position = find_word(words, pattern, min_y=min_y, exclude_row=r"premium")
+            if position is None:
+                logger.warning("'%s' was not clearly found in the menu. Words on the screen: %s",
+                               name, [word for word, _, y in words if y >= min_y][:40])
+                return False
+            logger.info("Selecting '%s' at (%.2f, %.2f)", name, *position)
+            self.device.tap(*position)
+            time.sleep(1.5)
+        return True
+
     def start_playback(self):
         """Open the video in full screen. Returns True only when Stats for Nerds is visible."""
-        for attempt in range(1, START_ATTEMPTS + 1):
-            logger.info("Opening %s (attempt %d/%d)", self.video_url, attempt, START_ATTEMPTS)
+        attempts = START_ATTEMPTS + (1 if self.resolution else 0)  # one more, in case the resolution cannot be set
+        for attempt in range(1, attempts + 1):
+            logger.info("Opening %s (attempt %d/%d)", self.video_url, attempt, attempts)
             try:
                 self.close_youtube()
                 if self.wait_or_stop(1):
@@ -283,9 +382,18 @@ class YouTubeIosTest:
                 self.device.launch_app(YOUTUBE_BUNDLE_ID, url=self.video_url)
                 if self.wait_or_stop(4):
                     return False
-                self.wait_for_ads()
+                ads_ended = self.wait_for_ads()
                 if self.should_stop():
                     return False
+                if not ads_ended:
+                    # Tapping the player settings during an ad can open the ad's own menu
+                    logger.warning("An ad is still playing or the screen could not be read. Opening the video again.")
+                    continue
+                if self.resolution and not self.set_resolution():
+                    logger.warning("%s could not be set. Opening the video again without setting the resolution.",
+                                   self.resolution)
+                    self.resolution = None
+                    continue
 
                 # On iPad the settings button is found in full screen. On iPhone, full screen
                 # rotates the display, so Stats for Nerds is opened first.
@@ -308,11 +416,11 @@ class YouTubeIosTest:
             if self.should_stop():
                 return False
         logger.error("Stats for Nerds could not be opened after %d attempts. Check that the YouTube app is "
-                     "installed and no sign-in or consent screen is open.", START_ATTEMPTS)
+                     "installed and no sign-in or consent screen is open.", attempts)
         return False
 
     def collect_stats(self):
-        samples = misses = restarts = 0
+        samples = misses = restarts = resolution_samples = 0
         end_time = time.monotonic() + self.duration
         logger.info("Collecting stats for %d seconds", self.duration)
         while time.monotonic() < end_time and not self.should_stop():
@@ -324,7 +432,10 @@ class YouTubeIosTest:
                     logger.info("First Stats for Nerds sample: %s", captions)
                 self.post_stats(stats)
                 samples += 1
+                resolution_samples += stats.get("CurrentRes") == self.resolution
                 misses = 0
+            elif is_ad_playing(captions):
+                logger.info("An ad is playing")
             else:
                 misses += 1
                 logger.warning("Stats for Nerds not found (%d/%d)", misses, MAX_MISSES)
@@ -342,6 +453,8 @@ class YouTubeIosTest:
             if self.wait_or_stop(self.stats_interval):
                 break
         logger.info("Collected %d sample(s)", samples)
+        if self.resolution:
+            logger.info("The video played in %s in %d of %d sample(s)", self.resolution, resolution_samples, samples)
         return samples > 0 or self.stop_event.is_set()
 
     def run(self):
@@ -376,6 +489,7 @@ def main():
     parser.add_argument("--duration", type=int, required=True, help="Test duration in minutes")
     parser.add_argument("--host", default="127.0.0.1", help="IP address of the machine running lf_interop_youtube.py")
     parser.add_argument("--device_name", required=True, help="Device name used in the report")
+    parser.add_argument("--res", default="Auto", help="Resolution such as 1080p, or Auto (default)")
     parser.add_argument("--stats_interval", type=float, default=3, help="Seconds between stats samples (default: 3)")
     parser.add_argument("--cesium_sdk_dir", default="/home/lanforge/ios_dev/cesium-ios/cesium_sdk",
                         help="Directory that contains the cesium_ios Python package")
@@ -408,10 +522,18 @@ def main():
                          "plugged into, and check that Cesium is running there.")
             return 1
 
+        device = IOSDevice(udid=args.udid)
+        resolution = args.res.strip().lower()
+        if resolution == "auto":
+            resolution = None
+        elif not re.fullmatch(r"\d{3,4}p", resolution) or device.is_tablet:
+            logger.warning("--res %s cannot be set on this device. YouTube will choose the resolution.", args.res)
+            resolution = None
+
         test = YouTubeIosTest(
-            device=IOSDevice(udid=args.udid), reader=ScreenReader(args.udid), video_id=video_id,
+            device=device, reader=ScreenReader(args.udid), video_id=video_id,
             duration=args.duration * 60, host=args.host, device_name=args.device_name,
-            stats_interval=args.stats_interval)
+            stats_interval=args.stats_interval, resolution=resolution)
         # lf_interop_youtube.py sends SIGTERM to stop the test. Setting the event lets run() close YouTube.
         for signal_number in (signal.SIGINT, signal.SIGTERM):
             signal.signal(signal_number, lambda *_: test.stop_event.set())
