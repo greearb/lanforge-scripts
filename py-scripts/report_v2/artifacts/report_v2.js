@@ -218,6 +218,19 @@
     el.style.height = Math.max(320, clients.length * 38 + 150) + "px";
     var chart = initChart(el);
 
+    // with a start time the elapsed seconds are shown as the date and clock time of the test, e.g. 28/12 05:41:54 AM
+    var hasDates = payload.startEpoch !== undefined;
+    function dateLabel(seconds) {
+      var d = new Date((payload.startEpoch + Number(seconds)) * 1000);
+      var two = function (n) { return String(n).padStart(2, "0"); };
+      var hours = d.getHours() % 12 || 12;
+      return two(d.getDate()) + "/" + two(d.getMonth() + 1) + " " + two(hours) + ":" + two(d.getMinutes()) + ":" +
+        two(d.getSeconds()) + " " + (d.getHours() < 12 ? "AM" : "PM");
+    }
+    function timeLabel(seconds) {
+      return hasDates ? dateLabel(seconds) : Number(seconds).toFixed(1) + " s";
+    }
+
     function renderSegment(params, api) {
       var category = api.value(0);
       var start = api.coord([api.value(1), category]);
@@ -257,20 +270,20 @@
           var station = stations[values[0]];
           var stationLine = station ? " (" + station + ")" : "";
           return p.marker + " <b>" + clients[values[0]] + "</b>" + stationLine + "<br/>" +
-            p.seriesName + ": " + Number(values[1]).toFixed(1) + "–" +
-            Number(values[2]).toFixed(1) + " s";
+            p.seriesName + ": " + (hasDates ? timeLabel(values[1]) + " – " + timeLabel(values[2]) :
+              Number(values[1]).toFixed(1) + "–" + Number(values[2]).toFixed(1) + " s");
         }
       },
       legend: { bottom: 0, data: [payload.connectedLabel || "Up", "Drop"], textStyle: { color: "#5f6f82" } },
-      grid: { left: 165, right: 30, top: 25, bottom: 72, containLabel: false },
+      grid: { left: 165, right: 30, top: 25, bottom: hasDates ? 100 : 72, containLabel: false },
       xAxis: {
         type: "value",
         min: 0,
         max: payload.duration,
-        name: payload.xAxisName || "Time (seconds)",
+        name: payload.xAxisName || (hasDates ? "Time" : "Time (seconds)"),
         nameLocation: "middle",
-        nameGap: 36,
-        axisLabel: { color: "#5f6f82" },
+        nameGap: hasDates ? 50 : 36,
+        axisLabel: hasDates ? { color: "#5f6f82", formatter: dateLabel, rotate: 30 } : { color: "#5f6f82" },
         splitLine: { lineStyle: { color: "#ecf1f6" } }
       },
       yAxis: {
