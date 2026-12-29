@@ -1672,6 +1672,8 @@ class HttpDownload(Realm):
         Example:
             self.add_bandsteering_summary_to_report(report)
         """
+        # Use the client name (username for Android, hostname for laptops) to identify each client in the report instead of the port
+        port_to_name = {port: str(entry).split(" ")[-1] for port, entry in zip(self.port_list, self.devices_list)}
         event_counts = {}
         for dev_name, df in self.individual_device_data.items():
             if df.empty or "BSSID" not in df.columns:
@@ -1695,7 +1697,7 @@ class HttpDownload(Realm):
         report.build_objective()
         pie = lf_pie_graph(
             _data_set=list(event_counts.values()),
-            _label=list(event_counts.keys()),
+            _label=[port_to_name.get(dev_name, dev_name) for dev_name in event_counts],
             _graph_title="Overall Band Steer Events Occurred Per Client",
             _graph_image_name="bandsteer_events_summary",
             _label_formatter="{c}",
@@ -1740,11 +1742,14 @@ class HttpDownload(Realm):
         """
 
         data = self.individual_device_data
+        # Use the client name (username for Android, hostname for laptops) to identify each client in the report instead of the port
+        port_to_name = {port: str(entry).split(" ")[-1] for port, entry in zip(self.port_list, self.devices_list)}
 
         for dev_name, df in data.items():
 
             if df.empty:
                 continue
+            client_name = port_to_name.get(dev_name, dev_name)
 
             rename_map = {
                 "timestamp": "TIMESTAMP",
@@ -1799,7 +1804,7 @@ class HttpDownload(Realm):
             y_axis = [[float(v)] for v in final_bssid_counts.values()]
 
             report.set_obj_html(
-                _obj_title=f"BSSID Change Count Of The Client {dev_name}",
+                _obj_title=f"BSSID Change Count Of The Client {client_name}",
                 _obj=" "
             )
             report.build_objective()
@@ -1813,7 +1818,7 @@ class HttpDownload(Realm):
                 _graph_image_name=f"bssid_change_count_{dev_name}",
                 _label=x_axis,
                 _xaxis_step=1,
-                _graph_title=f"BSSID change count for device : {dev_name}",
+                _graph_title=f"BSSID change count for device : {client_name}",
                 _title_size=16,
                 _bar_width=0.15,
                 _figsize=(18, 6),
@@ -1832,14 +1837,14 @@ class HttpDownload(Realm):
             # If no band steering events, show informational message
             if skip_table:
                 report.set_obj_html(
-                    _obj_title=f"Band Steering Results for {dev_name}",
+                    _obj_title=f"Band Steering Results for {client_name}",
                     _obj="No band steering events observed for the configured BSSID list."
                 )
                 report.build_objective()
                 continue
 
             report.set_obj_html(
-                _obj_title=f"Band Steering Results for {dev_name}",
+                _obj_title=f"Band Steering Results for {client_name}",
                 _obj=" "
             )
             report.build_objective()
@@ -1890,10 +1895,13 @@ class HttpDownload(Realm):
         device_names = []
         combined_counts = []
         per_device_tables = []
+        # Use the client name (username for Android, hostname for laptops) to identify each client in the report instead of the port
+        port_to_name = {port: str(entry).split(" ")[-1] for port, entry in zip(self.port_list, self.devices_list)}
 
         for dev_name, df in self.individual_device_data.items():
             if df.empty:
                 continue
+            client_name = port_to_name.get(dev_name, dev_name)
 
             rename_map = {
                 "timestamp": "TIMESTAMP",
@@ -1930,10 +1938,10 @@ class HttpDownload(Realm):
             event_type_list = ["Roaming" if is_roam else "Band Steering" for is_roam in roamed[transitioned].tolist()]
 
             node_counts = Counter(node_series[roamed].tolist())
-            device_names.append(dev_name)
+            device_names.append(client_name)
             combined_counts.append([float(node_counts.get(node, 0)) for node in node_names])
 
-            per_device_tables.append((dev_name, {
+            per_device_tables.append((client_name, {
                 "Timestamp": timestamp_list,
                 "Event Type": event_type_list,
                 "From Node": from_node_list,
@@ -2023,6 +2031,14 @@ class HttpDownload(Realm):
                 return label, color
         return cls.SCORE_RATING_BANDS[-1][1], cls.SCORE_RATING_BANDS[-1][2]
 
+    # How the overall rating is described in the closing key finding
+    RATING_PERFORMANCE_DESCRIPTION = {
+        "Excellent": "excellent",
+        "Good": "good",
+        "Average": "inconsistent",
+        "Poor": "poor"
+    }
+
     def add_wifi_analysis_to_report(self, report):
         """Append the wifi connectivity event summary graph and stats table to the report."""
         if self.wifi_analysis_log and os.path.exists(self.wifi_analysis_log):
@@ -2030,6 +2046,12 @@ class HttpDownload(Realm):
                 shutil.copy(self.wifi_analysis_log, os.path.join(report.path_date_time, "wifi_analysis_messages.json"))
             except OSError as error:
                 logger.warning("Wifi analysis messages could not be copied to the report folder: %s", error)
+        if self.wifi_analysis_log and os.path.exists(os.path.splitext(self.wifi_analysis_log)[0] + ".csv"):
+            try:
+                shutil.copy(os.path.splitext(self.wifi_analysis_log)[0] + ".csv",
+                            os.path.join(report.path_date_time, "wifi_analysis_messages.csv"))
+            except OSError as error:
+                logger.warning("Wifi analysis messages CSV could not be copied to the report folder: %s", error)
         if not self.wifi_analysis_stats:
             return
         try:
@@ -2120,14 +2142,14 @@ class HttpDownload(Realm):
 
         # Download Score (0-5), Time Stability Score (0-5), Reliability Score (0-5), Final Score (%) and Rating per client
         max_downloads = max(downloads) if downloads else 0
-        active_times = [avg_time for count, avg_time in zip(downloads, avg_time_ms) if count > 0 and avg_time > 0]
-        group_avg_time = sum(active_times) / len(active_times) if active_times else 0.0
+        # the group average covers every configured client, including the ones with zero downloads (their average time is 0)
+        group_avg_time = sum(avg_time_ms) / len(avg_time_ms) if avg_time_ms else 0.0
         download_scores, time_scores, reliability_scores, final_pcts, ratings = [], [], [], [], []
         for count, avg_time, failures in zip(downloads, avg_time_ms, total_err):
             download_score = (count / max_downloads) * 5.0 if max_downloads > 0 else 0.0
             reliability_score = max(0.0, min(5.0, 5.0 - (int(failures) * 0.1)))
             if count > 0 and avg_time > 0:
-                time_score = 5.0 if avg_time <= group_avg_time else 5.0 * (group_avg_time / avg_time)
+                time_score = 5.0 * (group_avg_time / avg_time) if group_avg_time < avg_time else 5.0
             else:
                 time_score = 0.0
             final_score = (download_score * 0.7) + (time_score * 0.2) + (reliability_score * 0.1)
@@ -2218,6 +2240,9 @@ class HttpDownload(Realm):
         elif active:
             summary.append("HTTP performance {} across clients, with successful downloads ranging from {} to {} per client.".format(
                 "varied significantly" if min(active) < 0.5 * max(active) else "was consistent", min(active), max(active)))
+        summary.append("Overall, the test demonstrated {} HTTP performance across clients, based on file download count, average "
+                       "download time stability and transfer reliability, resulting in an overall {} rating.".format(
+                           self.RATING_PERFORMANCE_DESCRIPTION.get(overall_rating, overall_rating.lower()), overall_rating))
         items = "".join("<li style='font-size:14px; line-height:1.5;'>{}</li>".format(point) for point in summary)
         report.set_custom_html("<div class='info-card'><div class='info-card-header'>Key Findings</div>"
                                "<ul style='margin:0; padding-left:20px;'>{}</ul></div>".format(items))
@@ -2270,8 +2295,18 @@ class HttpDownload(Realm):
 
         report.set_table_title("Overall Tabular Results for all Wi-Fi Clients")
         report.build_table_title()
+        # rating note built from the same bands the ratings are classified with, e.g. "Excellent ≥ 90, Good 80–89.99, Average 55–79.99, Poor < 55"
+        band_notes, upper_limit = [], None
+        for threshold, label, _ in self.SCORE_RATING_BANDS:
+            if upper_limit is None:
+                band_notes.append("{} ≥ {}".format(label, threshold))
+            elif threshold == 0:
+                band_notes.append("{} < {}".format(label, upper_limit))
+            else:
+                band_notes.append("{} {}–{}".format(label, threshold, "{:g}.99".format(upper_limit - 1)))
+            upper_limit = threshold
         report.set_custom_html("<p align='left'>The table below lists the connection details and HTTP download results "
-                               "recorded for each Wi-Fi client.</p>")
+                               "recorded for each Wi-Fi client.<br>Note: Rating (based on Final Score): {}</p>".format(", ".join(band_notes)))
         report.build_custom()
         if self.expected_passfail_value or self.device_csv_name:
             test_input_list, pass_fail_list = self.get_pass_fail_list(downloads)
@@ -2403,7 +2438,8 @@ class HttpDownload(Realm):
             self.add_wifi_analysis_to_report(report)
             if self.background_ping:
                 # Add background ping timeline and stats using shared method from lf_interop_ping.py
-                self.background_ping.add_background_ping_to_report(report)
+                self.background_ping.add_background_ping_to_report(
+                    report, csv_file=os.path.join(report.path_date_time, "client_connectivity_ping_statistics.csv"), date_axis=True)
             if self.device_issue_log:
                 issues_df = pd.DataFrame(self.device_issue_log)
                 issues_df.to_csv(os.path.join(report_path_date_time, "clients_issue.csv"), index=False)
@@ -2523,13 +2559,18 @@ class HttpDownload(Realm):
             if (self.do_roaming or self.do_bandsteering) and self.per_client_graphs:
                 band_categories = ["2.4 GHz", "5 GHz", "6 GHz"]
                 band_key_to_index = {'2': 0, '5': 1, '6': 2}
+                # Use the client name (username for Android, hostname for laptops) to identify each client in the report instead of the port
+                port_to_name = {port: str(entry).split(" ")[-1] for port, entry in zip(self.port_list, self.devices_list)}
                 for dev_name, df in self.individual_device_data.items():
                     if df.empty:
                         continue
+                    client_name = port_to_name.get(dev_name, dev_name)
                     client_timestamps = pd.to_datetime(df['TIMESTAMP']).dt.strftime("%d/%m %I:%M:%S %p").tolist()
-                    client_channel = df['Channel'].values.tolist()
+                    client_channel = [int(channel) if pd.notna(channel) and channel > 0 else None
+                                      for channel in pd.to_numeric(df['Channel'], errors='coerce')]
                     client_bssid = df['BSSID'].values.tolist()
-                    client_rssi = pd.to_numeric(df['RSSI'], errors='coerce').tolist()
+                    client_rssi = [rssi if pd.notna(rssi) else None
+                                   for rssi in pd.to_numeric(df['RSSI'].astype(str).str.replace("dBm", "").str.strip(), errors='coerce')]
 
                     def band_index(bssid, channel, band_key_to_index=band_key_to_index):
                         if self.do_roaming:
@@ -2537,16 +2578,15 @@ class HttpDownload(Realm):
                             digits = ''.join(ch for ch in (band_key or '') if ch.isdigit())
                             if digits in band_key_to_index:
                                 return band_key_to_index[digits]
-                        try:
-                            return 0 if int(channel) <= 14 else 1
-                        except (TypeError, ValueError):
-                            return 0
+                        if channel is None:
+                            return None
+                        return 0 if channel <= 14 else 1
 
                     client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
 
                     report.set_obj_html(
-                        _obj_title=f"Real Time Band - {dev_name}",
-                        _obj=f"The graph below illustrates the Wi-Fi band {dev_name} was connected to "
+                        _obj_title=f"Real Time Band - {client_name}",
+                        _obj=f"The graph below illustrates the Wi-Fi band {client_name} was connected to "
                         f"throughout the test. The X-axis represents time, while the Y-axis "
                         f"indicates the band (2.4 GHz, 5 GHz, or 6 GHz).")
                     report.build_objective()
@@ -2564,8 +2604,8 @@ class HttpDownload(Realm):
                     report.build_graph()
 
                     report.set_obj_html(
-                        _obj_title=f"Real Time WiFi Channel - {dev_name}",
-                        _obj=f"The graph below illustrates the Wi-Fi channel {dev_name} was connected to "
+                        _obj_title=f"Real Time WiFi Channel - {client_name}",
+                        _obj=f"The graph below illustrates the Wi-Fi channel {client_name} was connected to "
                         f"throughout the test. The X-axis represents time, while the Y-axis "
                         f"indicates the channel number.")
                     report.build_objective()
@@ -2582,19 +2622,18 @@ class HttpDownload(Realm):
                     report.build_graph()
 
                     report.set_obj_html(
-                        _obj_title=f"Real Time RSSI - {dev_name}",
+                        _obj_title=f"Real Time RSSI - {client_name}",
                         _obj=f"The graph below illustrates the received signal strength (RSSI) of "
-                        f"{dev_name} throughout the test, against a -75 dBm reference threshold. "
+                        f"{client_name} throughout the test. "
                         f"The X-axis represents time, while the Y-axis indicates the signal "
                         f"strength in dBm.")
                     report.build_objective()
                     graph_png = lf_line_graph(
-                        _data_set=[client_rssi, [-75] * len(client_rssi)],
+                        _data_set=[client_rssi],
                         _xaxis_name="Time",
                         _yaxis_name="RSSI (dBm)",
                         _xaxis_categories=client_timestamps,
-                        _label=["RSSI", "-75 dBm threshold"],
-                        _dashed=[False, True],
+                        _label=["RSSI"],
                         _graph_image_name=f"line_graph_rssi_{dev_name}",
                     ).build_line_graph()
                     report.set_graph_image(graph_png)
@@ -2607,7 +2646,8 @@ class HttpDownload(Realm):
             self.add_wifi_analysis_to_report(report)
             if background_ping:
                 # Add background ping timeline and stats using shared method from lf_interop_ping.py
-                background_ping.add_background_ping_to_report(report)
+                background_ping.add_background_ping_to_report(
+                    report, csv_file=os.path.join(report.path_date_time, "client_connectivity_ping_statistics.csv"), date_axis=True)
 
             try:
                 dur_sec = int(duration)
