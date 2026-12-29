@@ -3373,9 +3373,10 @@ class Youtube(Realm):
                 display_name = escape(self._report_client_name(device_name))
 
                 client_timestamps = client_df["TimeStamp"].values.tolist()
-                client_channel = client_df["Channel"].values.tolist()
+                client_channel = [int(channel) if pd.notna(channel) and channel > 0 else None
+                                  for channel in pd.to_numeric(client_df["Channel"], errors='coerce')]
                 client_bssid = client_df["BSSID"].values.tolist()
-                client_rssi = pd.to_numeric(client_df["RSSI"], errors='coerce').tolist()
+                client_rssi = [rssi if pd.notna(rssi) else None for rssi in pd.to_numeric(client_df["RSSI"], errors='coerce')]
 
                 def band_index(bssid, channel, band_key_to_index=band_key_to_index):
                     if self.do_roaming:
@@ -3383,10 +3384,9 @@ class Youtube(Realm):
                         digits = ''.join(ch for ch in (band_key or '') if ch.isdigit())
                         if digits in band_key_to_index:
                             return band_key_to_index[digits]
-                    try:
-                        return 0 if int(channel) <= 14 else 1
-                    except (TypeError, ValueError):
-                        return 0
+                    if channel is None:
+                        return None
+                    return 0 if channel <= 14 else 1
 
                 client_band = [band_index(bssid, channel) for bssid, channel in zip(client_bssid, client_channel)]
 
@@ -3430,17 +3430,16 @@ class Youtube(Realm):
                 self.report.set_obj_html(
                     _obj_title=f"Real Time RSSI - {display_name}",
                     _obj=f"The graph below illustrates the received signal strength (RSSI) of "
-                         f"{display_name} throughout the test, against a -75 dBm reference threshold. "
+                         f"{display_name} throughout the test. "
                          f"The X-axis represents time, while the Y-axis indicates the signal "
                          f"strength in dBm.")
                 self.report.build_objective()
                 graph_png = lf_line_graph(
-                    _data_set=[client_rssi, [-75] * len(client_rssi)],
+                    _data_set=[client_rssi],
                     _xaxis_name="Time",
                     _yaxis_name="RSSI (dBm)",
                     _xaxis_categories=client_timestamps,
-                    _label=["RSSI", "-75 dBm threshold"],
-                    _dashed=[False, True],
+                    _label=["RSSI"],
                     _graph_image_name=f"youtube_line_graph_rssi_{device_name}",
                 ).build_line_graph()
                 self.report.set_graph_image(graph_png)
