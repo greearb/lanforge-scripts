@@ -2803,12 +2803,34 @@ class Youtube(Realm):
                     json.dump(filtered_messages, log_file)
             except OSError as error:
                 logger.warning("Filtered wifi analysis messages could not be saved: %s", error)
+            try:
+                csv_rows = [[message["timestamp"],
+                             datetime.fromtimestamp(int(message["timestamp"]) / 1000).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                             port_name, event, message["text"]]
+                            for port_name, events in filtered_messages.items()
+                            for event, messages in events.items()
+                            for message in messages]
+                csv_rows.sort(key=lambda row: int(row[0]))
+                with open(os.path.join(report.path_date_time, "wifi_analysis_messages.csv"),
+                          "w", newline="", encoding="utf-8") as csv_file:
+                    csv_writer = csv.writer(csv_file)
+                    csv_writer.writerow(["Timestamp (ms)", "Date Time", "Client", "Event", "Message"])
+                    csv_writer.writerows(csv_rows)
+            except (OSError, ValueError, KeyError) as error:
+                logger.warning("Filtered wifi analysis messages could not be saved as CSV: %s", error)
         elif wifi_analysis_log and os.path.exists(wifi_analysis_log):
             try:
                 shutil.copy(wifi_analysis_log, os.path.join(
                     report.path_date_time, "wifi_analysis_messages.json"))
             except OSError as error:
                 logger.warning("Wifi analysis messages could not be copied to the report folder: %s", error)
+            wifi_analysis_csv = os.path.splitext(wifi_analysis_log)[0] + ".csv"
+            if os.path.exists(wifi_analysis_csv):
+                try:
+                    shutil.copy(wifi_analysis_csv, os.path.join(
+                        report.path_date_time, "wifi_analysis_messages.csv"))
+                except OSError as error:
+                    logger.warning("Wifi analysis messages CSV could not be copied to the report folder: %s", error)
         if not wifi_stats:
             return
         try:
