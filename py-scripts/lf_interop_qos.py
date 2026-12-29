@@ -2591,7 +2591,8 @@ class ThroughputQOS(Realm):
             self.add_wifi_analysis_to_report(report)
             if self.background_ping:
                 # Add background ping timeline and stats using shared method from lf_interop_ping.py
-                self.background_ping.add_background_ping_to_report(report)
+                self.background_ping.add_background_ping_to_report(
+                    report, csv_file=os.path.join(report.path_date_time, "client_connectivity_ping_statistics.csv"), date_axis=True)
             report.build_info_card(title="Test Configuration", items=[{"label": label, "value": str(value)} for label, value in test_setup_info.items()])
             report.build_device_summary_card([{"name": name.split("(")[0], "platform": platform} for name, platform in zip(all_devices_names, device_type)])
         # recorded device issues in csv
@@ -3771,8 +3772,8 @@ class ThroughputQOS(Realm):
                 self.generate_individual_coordinate(report, data, connections_download_avg, connections_upload_avg, avg_drop_a, avg_drop_b, coordinate, None)
         self.add_wifi_analysis_to_report(report)
         if self.background_ping:
-            self.add_background_ping_timeline_to_report(report)
-            self.background_ping.add_background_ping_to_report(report)
+            self.background_ping.add_background_ping_to_report(
+                report, csv_file=os.path.join(report.path_date_time, "client_connectivity_ping_statistics.csv"), date_axis=True)
         input_setup_info = {
             "contact": "support@candelatech.com"
         }
