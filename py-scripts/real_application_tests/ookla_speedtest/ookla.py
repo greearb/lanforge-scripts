@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import logging
 import time
 import csv
 import tempfile
@@ -11,10 +12,11 @@ from pathlib import Path
 
 try:
     import requests
-except Exception:
+except ImportError:
     requests = None
 
 
+logger = logging.getLogger(__name__)
 UI_XML_NAME = "speedtest_view.xml"
 
 
@@ -295,22 +297,94 @@ class SpeedtestAdb:
 
 
 # ----------------- Desktop Selenium -----------------
+GO_BUTTON_SELECTOR = "button[aria-label^='start speed test']"
+RESULT_XPATHS = (
+    "//p[starts-with(normalize-space(), 'Download ')]/following-sibling::h3[1]",
+    "//p[starts-with(normalize-space(), 'Upload ')]/following-sibling::h3[1]",
+    "//*[@aria-label='Idle Latency']/following-sibling::span[1]",
+    "//*[@aria-label='Download Latency']/following-sibling::span[1]",
+    "//*[@aria-label='Upload Latency']/following-sibling::span[1]",
+)
+
+
+def click_go_if_unobstructed(browser):
+    """Click GO only when the button or a child occupies its center."""
+    from selenium.webdriver.common.by import By
+
+    # Consent or a layout change can replace GO or leave it under the header.
+    button = browser.find_element(By.CSS_SELECTOR, GO_BUTTON_SELECTOR)
+    if not button.is_displayed() or not button.is_enabled():
+        return False
+    is_unobstructed = browser.execute_script("""
+        const button = arguments[0];
+        button.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+        const bounds = button.getBoundingClientRect();
+        const centerElement = document.elementFromPoint(
+            bounds.left + bounds.width / 2, bounds.top + bounds.height / 2
+        );
+        return centerElement !== null && button.contains(centerElement);
+    """, button)
+    if not is_unobstructed:
+        return False
+    button.click()
+    return True
+
+
+def read_browser_results(browser):
+    """Return normalized measurements or None while any field is missing."""
+    from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
+    from selenium.webdriver.common.by import By
+
+    try:
+        measurements = tuple(
+            browser.find_element(By.XPATH, path).text.strip().replace(",", ".")
+            for path in RESULT_XPATHS
+        )
+    except (NoSuchElementException, StaleElementReferenceException):
+        return None
+    if not all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value) for value in measurements):
+        return None
+    return measurements
+
+
+def wait_for_stable_results(browser, timeout=90, poll_interval=2):
+    """Wait for two consecutive, identical sets of numeric measurements."""
+    from selenium.common.exceptions import TimeoutException
+
+    deadline = time.monotonic() + timeout
+    previous_reading = None
+    while True:
+        current_reading = read_browser_results(browser)
+        if current_reading is not None and current_reading == previous_reading:
+            return current_reading
+        previous_reading = current_reading
+        remaining_seconds = deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            raise TimeoutException("Speedtest measurements did not stabilize")
+        time.sleep(min(poll_interval, remaining_seconds))
+
+
 def speed_test_by_ookla():
     from selenium import webdriver
+    from selenium.common.exceptions import (
+        ElementClickInterceptedException,
+        StaleElementReferenceException,
+        TimeoutException,
+    )
     from selenium.webdriver.common.by import By
     from selenium.webdriver.chrome.options import Options
     from selenium.webdriver.support.ui import WebDriverWait
     from selenium.webdriver.support import expected_conditions as EC
 
     chrome_options = Options()
-    prefs = {
+    chrome_preferences = {
         "profile.managed_default_content_settings.notifications": 1,
         "profile.managed_default_content_settings.geolocation": 1,
-        "profile.managed_default_content_settings.media_stream": 1}
+        "profile.managed_default_content_settings.media_stream": 1,
+    }
     chrome_options.add_argument("--disable-gpu")
-    chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-notifications")
-    chrome_options.add_experimental_option("prefs", prefs)
+    chrome_options.add_experimental_option("prefs", chrome_preferences)
     chrome_options.add_argument("--disable-blink-features=AutomationControlled")
     chrome_options.add_argument("--new-window")
     chrome_options.add_argument("--start-maximized")
@@ -318,38 +392,56 @@ def speed_test_by_ookla():
     chrome_options.add_argument("--disable-extensions")
     chrome_options.add_argument("--disable-infobars")
 
-    user_data_dir = tempfile.mkdtemp()
-    chrome_options.add_argument(f"--user-data-dir={user_data_dir}")
+    # ChromeDriver owns the temporary profile and removes it on quit.
     driver = webdriver.Chrome(options=chrome_options)
-    driver.get("https://www.speedtest.net/")
+    go_locator = (By.CSS_SELECTOR, GO_BUTTON_SELECTOR)
 
     try:
-        consent = WebDriverWait(driver, 10).until(
-            EC.element_to_be_clickable((By.ID, "onetrust-accept-btn-handler"))
-        )
-        consent.click()
+        driver.get("https://www.speedtest.net/")
+        try:
+            consent_button = WebDriverWait(driver, 10).until(
+                EC.element_to_be_clickable((By.ID, "onetrust-accept-btn-handler"))
+            )
+            try:
+                consent_button.click()
+            except ElementClickInterceptedException:
+                driver.execute_script("arguments[0].click();", consent_button)
+            WebDriverWait(driver, 10).until(
+                EC.invisibility_of_element_located((By.ID, "onetrust-banner-sdk"))
+            )
+        except (TimeoutException, StaleElementReferenceException):
+            logger.info("Cookie banner absent or changed")
+
+        WebDriverWait(driver, 60).until(EC.element_to_be_clickable(go_locator))
+        try:
+            WebDriverWait(driver, 10, ignored_exceptions=(
+                StaleElementReferenceException, ElementClickInterceptedException
+            )).until(click_go_if_unobstructed)
+        except TimeoutException:
+            logger.info("GO remained obstructed; using DOM click.")
+            button = WebDriverWait(driver, 10).until(EC.element_to_be_clickable(go_locator))
+            driver.execute_script("arguments[0].click();", button)
+
+        logger.info("Speedtest started; waiting for stable result values.")
+        measurements = wait_for_stable_results(driver)
+        for label, value, unit in zip(
+            ("Download Speed", "Upload Speed", "Idle Latency", "Download Latency", "Upload Latency"),
+            measurements, ("Mbps", "Mbps", "ms", "ms", "ms")
+        ):
+            logger.info("%s: %s %s", label, value, unit)
+        return measurements
     except Exception:
-        pass
-
-    go_button = WebDriverWait(driver, 60).until(EC.element_to_be_clickable((By.CLASS_NAME, "start-text")))
-    go_button.click()
-    time.sleep(40)
-
-    download_speed = driver.find_element(By.CLASS_NAME, "download-speed").text
-    upload_speed = driver.find_element(By.CLASS_NAME, "upload-speed").text
-    idle_latency = driver.find_element(By.XPATH, "//span[@title='Idle Latency']").text
-    download_latency = driver.find_element(By.XPATH, "//span[@title='Download Latency']").text
-    upload_latency = driver.find_element(By.XPATH, "//span[@title='Upload Latency']").text
-
-    print(" Download Speed     :", download_speed, "Mbps")
-    print(" Upload Speed       :", upload_speed, "Mbps")
-    print(" Idle Latency       :", idle_latency, "ms")
-    print(" Download Latency   :", download_latency, "ms")
-    print(" Upload Latency     :", upload_latency, "ms")
-    driver.quit()
-
-    print('REMOVING TEMP USER DATA DIR')
-    return download_speed, upload_speed, idle_latency, download_latency, upload_latency
+        # The deployment folder may be read-only on managed laptops.
+        try:
+            diagnostics_dir = Path(tempfile.mkdtemp(prefix="ookla_diagnostics_"))
+            logger.error("Speedtest failed at %s. Diagnostics: %s", driver.current_url, diagnostics_dir)
+            driver.save_screenshot(str(diagnostics_dir / "speedtest.png"))
+            (diagnostics_dir / "speedtest.html").write_text(driver.page_source, encoding="utf-8")
+        except Exception as error:
+            logger.warning("Could not save browser diagnostics: %s", error)
+        raise
+    finally:
+        driver.quit()
 
 
 # ----------------- speedtest-cli -----------------
@@ -358,69 +450,62 @@ def speed_test_using_cli():
         result = subprocess.run(
             ["speedtest-cli", "--csv"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-        fields = list(csv.reader([result.stdout.strip()]))[0]
-        d = float(fields[5]) / 1_000_000 if fields[5] else 0.0
-        u = float(fields[6]) / 1_000_000 if fields[6] else 0.0
-        p = float(fields[7]) if fields[7] else 0.0
-        print(f"\nDownload: {d:.2f} Mbps")
-        print(f"Upload  : {u:.2f} Mbps")
-        print(f"Ping    : {p:.2f} ms")
-        return f"{d:.2f}", f"{u:.2f}", f"{p:.2f}"
+        fields = next(csv.reader([result.stdout.strip()]))
+        # speedtest-cli CSV columns 5–7 are ping (ms), download and upload (bit/s).
+        ping_text, download_bps, upload_bps = fields[5:8]
+        download_mbps = float(download_bps) / 1_000_000
+        upload_mbps = float(upload_bps) / 1_000_000
+        ping_ms = float(ping_text)
+        print(f"\nDownload: {download_mbps:.2f} Mbps")
+        print(f"Upload  : {upload_mbps:.2f} Mbps")
+        print(f"Ping    : {ping_ms:.2f} ms")
+        return f"{download_mbps:.2f}", f"{upload_mbps:.2f}", f"{ping_ms:.2f}"
     except subprocess.CalledProcessError as e:
-        print("Error running speedtest-cli:", e.stderr)
-        return "0.00", "0.00", "0.00"
+        logger.error("Error running speedtest-cli: %s", e.stderr)
+        raise
 
 
 # ----------------- main -----------------
 def parse_args():
-    p = argparse.ArgumentParser(description='Speed Test')
-    p.add_argument('--type', choices=['cli', 'ookla', 'adb'], default='ookla')
-    p.add_argument('--adb_devices', help='Comma-separated ADB serials (default: all connected)')
-    p.add_argument('--ip', help='IP address (for adb)')
-    p.add_argument('--post_url', help='Optional: POST results JSON to this URL')
-    return p.parse_args()
+    parser = argparse.ArgumentParser(description='Speed Test')
+    parser.add_argument('--type', choices=['cli', 'ookla', 'adb'], default='ookla')
+    parser.add_argument('--adb_devices', help='Comma-separated ADB serials (default: all connected)')
+    parser.add_argument('--ip', help='Device IP address to include in the results')
+    parser.add_argument('--post_url', help='Optional: POST results JSON to this URL')
+    return parser.parse_args()
 
 
 def maybe_post(post_url, payload):
     if not post_url:
         return
     if requests is None:
-        print("[WARN] requests not available; skipping POST")
-        return
-    try:
-        headers = {
-            'Content-Type': 'application/json',
-        }
-        r = requests.post(post_url, json=payload, timeout=5, headers=headers)
-
-        print('-----------------------------------[POST]------------------------------------')
-        print('[POST] Sending payload to POST URL:', post_url)
-        print(payload)
-        print(f"[STATUS CODE] {r.status_code}")
-        print('-----------------------------------------------------------------------------')
-
-    except Exception as e:
-        print(f"[POST] failed: {e}")
+        raise RuntimeError("Install requests to submit Speedtest results with --post_url")
+    response = requests.post(post_url, json=payload, timeout=5)
+    response.raise_for_status()
+    logger.info("Submitted Speedtest results for %s (HTTP %s)", payload.get("ip"), response.status_code)
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     args = parse_args()
     if args.type != 'adb':
         if args.type == 'ookla':
-            download, upload, idle, dlat, ulat = speed_test_by_ookla()
+            (download_mbps, upload_mbps, idle_latency_ms,
+             download_latency_ms, upload_latency_ms) = speed_test_by_ookla()
         else:
-            download, upload, ping = speed_test_using_cli()
-            idle = dlat = ulat = "N/A"
+            download_mbps, upload_mbps, ping_ms = speed_test_using_cli()
+            idle_latency_ms = ping_ms
+            download_latency_ms = upload_latency_ms = "N/A"
 
         payload = {
-            "ip": args.ip,  # os.popen("hostname -I 2>/dev/null").read().strip().split()[0] if os.name != "nt" else ""
+            "ip": args.ip,
             "hostname": os.environ.get("COMPUTERNAME") or os.popen("hostname").read().strip(),
             "serial": None,
-            "download_mbps": str(download),
-            "upload_mbps": str(upload),
-            "idle_ms": str(idle).replace(" ms", ""),
-            "download_latency_ms": str(dlat).replace(" ms", ""),
-            "upload_latency_ms": str(ulat).replace(" ms", ""),
+            "download_mbps": str(download_mbps),
+            "upload_mbps": str(upload_mbps),
+            "idle_ms": str(idle_latency_ms).replace(" ms", ""),
+            "download_latency_ms": str(download_latency_ms).replace(" ms", ""),
+            "upload_latency_ms": str(upload_latency_ms).replace(" ms", ""),
         }
         maybe_post(args.post_url, payload)
         return
