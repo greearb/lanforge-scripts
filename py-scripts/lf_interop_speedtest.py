@@ -149,7 +149,10 @@ class SpeedTest(Realm):
             rotation=None,
             upstream_port=None,
             do_webgui=False,
-            get_live_view=False):
+            get_live_view=False,
+            windows_dir=WINDOWS_SPEEDTEST_DIR,
+            linux_dir=LINUX_SPEEDTEST_DIR,
+            mac_dir=MAC_SPEEDTEST_DIR):
         super().__init__(
             lfclient_host=manager_ip,
             debug_=_debug_on)
@@ -166,6 +169,9 @@ class SpeedTest(Realm):
         self.do_interoperability = do_interoperability
         self.result_dir = result_dir
         self.type = type
+        self.windows_dir = windows_dir
+        self.linux_dir = linux_dir
+        self.mac_dir = mac_dir
         self.devices_data = {}
         self.android_data = {}
         self.laptop_data = {}
@@ -1088,15 +1094,15 @@ class SpeedTest(Realm):
         """Build a command for the remote laptop, using its own path conventions."""
         args = ["--type", self.type, *speedtest_args(ip_address, self._post_url)]
         if "Windows" in dev_type:
-            launcher = ntpath.join(WINDOWS_SPEEDTEST_DIR, "speedtest.bat")
+            launcher = ntpath.join(self.windows_dir, "speedtest.bat")
             return " ".join(f'"{arg}"' for arg in [launcher, *args])
         if "Mac" in dev_type:
             command = ["sudo", "-H", "-u", "lanforge", "bash",
-                       os.path.join(MAC_SPEEDTEST_DIR, "ctspeedtest.bash"), *args]
+                       os.path.join(self.mac_dir, "ctspeedtest.bash"), *args]
             return " ".join(shlex.quote(arg) for arg in command)
 
         interface = device_key.split(".", 2)[-1]
-        command = ["bash", os.path.join(LINUX_SPEEDTEST_DIR, "ctspeedtest.bash"), interface, *args]
+        command = ["bash", os.path.join(self.linux_dir, "ctspeedtest.bash"), interface, *args]
         login_command = " ".join(shlex.quote(arg) for arg in command)
         return f"su - lanforge -c {shlex.quote(login_command)}"
 
@@ -1975,6 +1981,12 @@ def main():
         default='',
         help='Directory to store test results')
 
+    optional.add_argument('--windows_dir', default=WINDOWS_SPEEDTEST_DIR,
+                          help='Speedtest folder containing speedtest.bat on Windows laptops')
+    optional.add_argument('--linux_dir', default=LINUX_SPEEDTEST_DIR,
+                          help='Speedtest folder containing ctspeedtest.bash on Linux laptops')
+    optional.add_argument('--mac_dir', default=MAC_SPEEDTEST_DIR,
+                          help='Speedtest folder containing ctspeedtest.bash on macOS laptops')
     optional.add_argument(
         '--type',
         choices=['cli', 'ookla'],
@@ -2061,6 +2073,9 @@ def main():
         do_interoperability=args.do_interoperability,
         result_dir=args.result_dir,
         type=args.type,
+        windows_dir=args.windows_dir,
+        linux_dir=args.linux_dir,
+        mac_dir=args.mac_dir,
         robot_test=args.robot_test,
         robot_ip=args.robot_ip,
         coordinate=args.coordinate,
