@@ -65,6 +65,7 @@ import sys
 import os
 import csv
 import time
+import shlex
 import shutil
 import importlib
 import logging
@@ -94,6 +95,26 @@ except ImportError:
 # from lf_robo_base_class import RobotClass  # Fake
 
 logger = logging.getLogger(__name__)
+
+# The ADB resource must have this checkout at the same absolute path.
+ANDROID_TEST_SCRIPT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "real_application_tests", "ookla_speedtest", "ookla.py"
+)
+
+
+def speedtest_args(ip_address, post_url):
+    """Build the result reporting arguments shared by Android and laptops."""
+    args = ["--post_url", post_url] if post_url else []
+    return [*args, "--ip", ip_address]
+
+
+def android_speedtest_command(serial, ip_address, post_url):
+    """Run the repository helper as the LANforge user on the ADB resource."""
+    args = ["python3", ANDROID_TEST_SCRIPT, "--type", "adb", "--adb_devices", serial]
+    args.extend(speedtest_args(ip_address, post_url))
+    command = " ".join(shlex.quote(arg) for arg in args)
+    return f"su - lanforge -c {shlex.quote(command)}"
+
 
 if sys.version_info[0] != 3:
     print("This script requires Python3")
@@ -1124,11 +1145,7 @@ class SpeedTest(Realm):
                 if dev_type == 'Android':
                     serial = dev.get('serial')
                     if serial:
-                        dev['cmd'] = (
-                            f"python3 ookla.py --type adb --adb_devices {serial}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
+                        dev['cmd'] = android_speedtest_command(serial, ip_address, self._post_url)
                 else:
                     # For laptop devices
                     if 'Linux' in dev_type:
