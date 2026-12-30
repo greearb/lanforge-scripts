@@ -297,22 +297,53 @@ class SpeedtestAdb:
 
 
 # ----------------- Desktop Selenium -----------------
+GO_BUTTON_SELECTOR = "button[aria-label^='start speed test']"
+
+
+def click_go_if_unobstructed(browser):
+    """Click GO only when the button or a child occupies its center."""
+    from selenium.webdriver.common.by import By
+
+    # Consent or a layout change can replace GO or leave it under the header.
+    button = browser.find_element(By.CSS_SELECTOR, GO_BUTTON_SELECTOR)
+    if not button.is_displayed() or not button.is_enabled():
+        return False
+    is_unobstructed = browser.execute_script("""
+        const button = arguments[0];
+        button.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+        const bounds = button.getBoundingClientRect();
+        const centerElement = document.elementFromPoint(
+            bounds.left + bounds.width / 2, bounds.top + bounds.height / 2
+        );
+        return centerElement !== null && button.contains(centerElement);
+    """, button)
+    if not is_unobstructed:
+        return False
+    button.click()
+    return True
+
+
 def speed_test_by_ookla():
     from selenium import webdriver
+    from selenium.common.exceptions import (
+        ElementClickInterceptedException,
+        StaleElementReferenceException,
+        TimeoutException,
+    )
     from selenium.webdriver.common.by import By
     from selenium.webdriver.chrome.options import Options
     from selenium.webdriver.support.ui import WebDriverWait
     from selenium.webdriver.support import expected_conditions as EC
 
     chrome_options = Options()
-    prefs = {
+    chrome_preferences = {
         "profile.managed_default_content_settings.notifications": 1,
         "profile.managed_default_content_settings.geolocation": 1,
-        "profile.managed_default_content_settings.media_stream": 1}
+        "profile.managed_default_content_settings.media_stream": 1,
+    }
     chrome_options.add_argument("--disable-gpu")
-    chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-notifications")
-    chrome_options.add_experimental_option("prefs", prefs)
+    chrome_options.add_experimental_option("prefs", chrome_preferences)
     chrome_options.add_argument("--disable-blink-features=AutomationControlled")
     chrome_options.add_argument("--new-window")
     chrome_options.add_argument("--start-maximized")
@@ -320,38 +351,52 @@ def speed_test_by_ookla():
     chrome_options.add_argument("--disable-extensions")
     chrome_options.add_argument("--disable-infobars")
 
-    user_data_dir = tempfile.mkdtemp()
-    chrome_options.add_argument(f"--user-data-dir={user_data_dir}")
+    # ChromeDriver owns the temporary profile and removes it on quit.
     driver = webdriver.Chrome(options=chrome_options)
-    driver.get("https://www.speedtest.net/")
+    go_locator = (By.CSS_SELECTOR, GO_BUTTON_SELECTOR)
 
     try:
-        consent = WebDriverWait(driver, 10).until(
-            EC.element_to_be_clickable((By.ID, "onetrust-accept-btn-handler"))
-        )
-        consent.click()
-    except Exception:
-        pass
+        driver.get("https://www.speedtest.net/")
+        try:
+            consent_button = WebDriverWait(driver, 10).until(
+                EC.element_to_be_clickable((By.ID, "onetrust-accept-btn-handler"))
+            )
+            try:
+                consent_button.click()
+            except ElementClickInterceptedException:
+                driver.execute_script("arguments[0].click();", consent_button)
+            WebDriverWait(driver, 10).until(
+                EC.invisibility_of_element_located((By.ID, "onetrust-banner-sdk"))
+            )
+        except (TimeoutException, StaleElementReferenceException):
+            logger.info("Cookie banner absent or changed")
 
-    go_button = WebDriverWait(driver, 60).until(EC.element_to_be_clickable((By.CLASS_NAME, "start-text")))
-    go_button.click()
-    time.sleep(40)
+        WebDriverWait(driver, 60).until(EC.element_to_be_clickable(go_locator))
+        try:
+            WebDriverWait(driver, 10, ignored_exceptions=(
+                StaleElementReferenceException, ElementClickInterceptedException
+            )).until(click_go_if_unobstructed)
+        except TimeoutException:
+            logger.info("GO remained obstructed; using DOM click.")
+            button = WebDriverWait(driver, 10).until(EC.element_to_be_clickable(go_locator))
+            driver.execute_script("arguments[0].click();", button)
 
-    download_speed = driver.find_element(By.CLASS_NAME, "download-speed").text
-    upload_speed = driver.find_element(By.CLASS_NAME, "upload-speed").text
-    idle_latency = driver.find_element(By.XPATH, "//span[@title='Idle Latency']").text
-    download_latency = driver.find_element(By.XPATH, "//span[@title='Download Latency']").text
-    upload_latency = driver.find_element(By.XPATH, "//span[@title='Upload Latency']").text
+        time.sleep(40)
 
-    print(" Download Speed     :", download_speed, "Mbps")
-    print(" Upload Speed       :", upload_speed, "Mbps")
-    print(" Idle Latency       :", idle_latency, "ms")
-    print(" Download Latency   :", download_latency, "ms")
-    print(" Upload Latency     :", upload_latency, "ms")
-    driver.quit()
+        download_speed = driver.find_element(By.CLASS_NAME, "download-speed").text
+        upload_speed = driver.find_element(By.CLASS_NAME, "upload-speed").text
+        idle_latency = driver.find_element(By.XPATH, "//span[@title='Idle Latency']").text
+        download_latency = driver.find_element(By.XPATH, "//span[@title='Download Latency']").text
+        upload_latency = driver.find_element(By.XPATH, "//span[@title='Upload Latency']").text
 
-    print('REMOVING TEMP USER DATA DIR')
-    return download_speed, upload_speed, idle_latency, download_latency, upload_latency
+        print(" Download Speed     :", download_speed, "Mbps")
+        print(" Upload Speed       :", upload_speed, "Mbps")
+        print(" Idle Latency       :", idle_latency, "ms")
+        print(" Download Latency   :", download_latency, "ms")
+        print(" Upload Latency     :", upload_latency, "ms")
+        return download_speed, upload_speed, idle_latency, download_latency, upload_latency
+    finally:
+        driver.quit()
 
 
 # ----------------- speedtest-cli -----------------
