@@ -298,6 +298,13 @@ class SpeedtestAdb:
 
 # ----------------- Desktop Selenium -----------------
 GO_BUTTON_SELECTOR = "button[aria-label^='start speed test']"
+RESULT_XPATHS = (
+    "//p[starts-with(normalize-space(), 'Download ')]/following-sibling::h3[1]",
+    "//p[starts-with(normalize-space(), 'Upload ')]/following-sibling::h3[1]",
+    "//*[@aria-label='Idle Latency']/following-sibling::span[1]",
+    "//*[@aria-label='Download Latency']/following-sibling::span[1]",
+    "//*[@aria-label='Upload Latency']/following-sibling::span[1]",
+)
 
 
 def click_go_if_unobstructed(browser):
@@ -321,6 +328,40 @@ def click_go_if_unobstructed(browser):
         return False
     button.click()
     return True
+
+
+def read_browser_results(browser):
+    """Return normalized measurements or None while any field is missing."""
+    from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
+    from selenium.webdriver.common.by import By
+
+    try:
+        measurements = tuple(
+            browser.find_element(By.XPATH, path).text.strip().replace(",", ".")
+            for path in RESULT_XPATHS
+        )
+    except (NoSuchElementException, StaleElementReferenceException):
+        return None
+    if not all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value) for value in measurements):
+        return None
+    return measurements
+
+
+def wait_for_stable_results(browser, timeout=90, poll_interval=2):
+    """Wait for two consecutive, identical sets of numeric measurements."""
+    from selenium.common.exceptions import TimeoutException
+
+    deadline = time.monotonic() + timeout
+    previous_reading = None
+    while True:
+        current_reading = read_browser_results(browser)
+        if current_reading is not None and current_reading == previous_reading:
+            return current_reading
+        previous_reading = current_reading
+        remaining_seconds = deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            raise TimeoutException("Speedtest measurements did not stabilize")
+        time.sleep(min(poll_interval, remaining_seconds))
 
 
 def speed_test_by_ookla():
@@ -381,20 +422,24 @@ def speed_test_by_ookla():
             button = WebDriverWait(driver, 10).until(EC.element_to_be_clickable(go_locator))
             driver.execute_script("arguments[0].click();", button)
 
-        time.sleep(40)
-
-        download_speed = driver.find_element(By.CLASS_NAME, "download-speed").text
-        upload_speed = driver.find_element(By.CLASS_NAME, "upload-speed").text
-        idle_latency = driver.find_element(By.XPATH, "//span[@title='Idle Latency']").text
-        download_latency = driver.find_element(By.XPATH, "//span[@title='Download Latency']").text
-        upload_latency = driver.find_element(By.XPATH, "//span[@title='Upload Latency']").text
-
-        print(" Download Speed     :", download_speed, "Mbps")
-        print(" Upload Speed       :", upload_speed, "Mbps")
-        print(" Idle Latency       :", idle_latency, "ms")
-        print(" Download Latency   :", download_latency, "ms")
-        print(" Upload Latency     :", upload_latency, "ms")
-        return download_speed, upload_speed, idle_latency, download_latency, upload_latency
+        logger.info("Speedtest started; waiting for stable result values.")
+        measurements = wait_for_stable_results(driver)
+        for label, value, unit in zip(
+            ("Download Speed", "Upload Speed", "Idle Latency", "Download Latency", "Upload Latency"),
+            measurements, ("Mbps", "Mbps", "ms", "ms", "ms")
+        ):
+            logger.info("%s: %s %s", label, value, unit)
+        return measurements
+    except Exception:
+        # The deployment folder may be read-only on managed laptops.
+        try:
+            diagnostics_dir = Path(tempfile.mkdtemp(prefix="ookla_diagnostics_"))
+            logger.error("Speedtest failed at %s. Diagnostics: %s", driver.current_url, diagnostics_dir)
+            driver.save_screenshot(str(diagnostics_dir / "speedtest.png"))
+            (diagnostics_dir / "speedtest.html").write_text(driver.page_source, encoding="utf-8")
+        except Exception as error:
+            logger.warning("Could not save browser diagnostics: %s", error)
+        raise
     finally:
         driver.quit()
 
