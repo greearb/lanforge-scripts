@@ -143,31 +143,26 @@ class SpeedtestAdb:
         time.sleep(10)
 
     def tap_go_button(self, serial):
-        try:
-            size = adb_shell(serial, "wm", "size").stdout
-            m = re.search(r'(\d+)\s*x\s*(\d+)', size)
-            w, h = map(int, m.groups())
+        xml_text = read_android_ui_xml(serial)
+        _, nodes = parse_visible_tokens_and_nodes(xml_text)
+        for node in nodes:
+            if node["text"].lower() in ("start a speedtest", "go") and node["bounds"]:
+                self.tap_center(serial, node["bounds"])
+                return
 
-            # Tap coordinates based on screen size
-            taps = [
-                (int(w * 0.50), int(h * 0.42)),
-                (int(w * 0.52), int(h * 0.44)),
-                (int(w * 0.48), int(h * 0.40)),
+        # Older versions may not expose an accessibility label for GO.
+        size = adb_shell(serial, "wm", "size").stdout
+        match = re.search(r"(\d+)\s*x\s*(\d+)", size)
+        if not match:
+            raise RuntimeError(f"[{serial}] Cannot locate GO or determine screen size")
+        width, height = map(int, match.groups())
+        logger.warning("[%s] GO label unavailable, using screen position", serial)
+        adb_run(serial, "input", "tap", str(width // 2), str(int(height * 0.42)))
 
-                # Additional taps around the button
-                # (350, 650),
-                # (650, 350),
-            ]
-        except Exception:
-            # Fallback tap coordinates (hardcoded)
-            taps = [
-                (530, 930), (360, 610), (540, 900), (580, 1000),
-                (610, 360), (360, 610), (370, 675)]  # Tab Go button
-
-        # Execute tap attempts
-        for x, y in taps:
-            adb_run(serial, "input", "tap", str(x), str(y))
-            time.sleep(0.2)
+    @staticmethod
+    def tap_center(serial, bounds):
+        left, top, right, bottom = bounds
+        adb_run(serial, "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
 
     def stop_speedtest_app(self, serial):
         print(f"[{serial}] Stopping Speedtest app?")
