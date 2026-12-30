@@ -47,91 +47,71 @@ def dump_ui(serial, remote_xml):
 # ----------------- Parsing helpers -----------------
 def parse_visible_tokens_and_nodes(xml_text):
     tokens, nodes = [], []
-    for m in re.finditer(r'<node[^>]+>', xml_text):
-        node = m.group(0)
-        txt = re.search(r'text="([^"]*)"', node)
-        desc = re.search(r'content-desc="([^"]*)"', node)
-        b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
-        val = (
-            txt.group(1) if txt and txt.group(1).strip()
-            else desc.group(1) if desc and desc.group(1).strip()
+    for node_match in re.finditer(r'<node[^>]+>', xml_text):
+        node = node_match.group(0)
+        text_match = re.search(r'text="([^"]*)"', node)
+        description_match = re.search(r'content-desc="([^"]*)"', node)
+        bounds_match = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+        node_text = (
+            text_match.group(1) if text_match and text_match.group(1).strip()
+            else description_match.group(1) if description_match and description_match.group(1).strip()
             else "")
 
-        if val:
-            clean = (val.replace("\u202f", " ").replace("\xa0", " ").replace(",", ".").strip())
-            tokens.append(clean)
-            nodes.append({"text": clean, "bounds": tuple(map(int, b.groups())) if b else None})
+        if node_text:
+            normalized_text = (node_text.replace("\u202f", " ").replace("\xa0", " ").replace(",", ".").strip())
+            tokens.append(normalized_text)
+            bounds = tuple(map(int, bounds_match.groups())) if bounds_match else None
+            nodes.append({"text": normalized_text, "bounds": bounds})
     return tokens, nodes
+
+
+def extract_first_measurement(pattern, text):
+    match = pattern.search(text)
+    return match.group(1) if match else None
 
 
 def parse_speedtest_from_xml(xml_text):
     tokens, _ = parse_visible_tokens_and_nodes(xml_text)
 
-    mbps_pat = re.compile(r'(\d+(?:\.\d+)?)\s*(?:Mbps|Mb/s|megabits?\s+per\s+second)', re.I)
-    ms_pat = re.compile(r'(\d+(?:\.\d+)?)\s*(?:ms|milliseconds)', re.I)
+    speed_pattern = re.compile(r'(\d+(?:\.\d+)?)\s*(?:Mbps|Mb/s|megabits?\s+per\s+second)', re.I)
+    latency_pattern = re.compile(r'(\d+(?:\.\d+)?)\s*(?:ms|milliseconds)', re.I)
 
-    def pick(pat, s):
-        m = pat.search(s)
-        return m.group(1) if m else None
+    download_mbps = upload_mbps = ping_ms = None
+    labeled_latency = re.compile(r"\b(idle|download|upload) (?:ping result|latency)\b[\s:=-]*" + latency_pattern.pattern)
+    latencies = {}
 
-    def pick_all(pat, s):
-        return pat.findall(s)
-
-    dl = ul = ping = idle = dlat = ulat = None
-
-    for t in tokens:
-        low = t.lower()
-
-        if dl is None and ("download speed" in low or low.startswith("download")):
-            v = pick(mbps_pat, t)
-            dl = v or dl
-        if ul is None and ("upload speed" in low or low.startswith("upload")):
-            v = pick(mbps_pat, t)
-            ul = v or ul
-
-        if "idle ping result" in low and "download ping result" in low and "upload ping result" in low:
-            ms = pick_all(ms_pat, t)
-            if len(ms) >= 3:
-                idle = ms[0]
-                dlat = ms[1]
-                ulat = ms[2]
+    unlabeled_speeds = []
+    for token in tokens:
+        label = token.lower()
+        # A single accessibility description can contain both speed labels.
+        for part in re.split(r"(?=\b(?:download|upload)\b)", label):
+            speed = extract_first_measurement(speed_pattern, part)
+            if speed is None:
                 continue
+            if part.startswith("download"):
+                download_mbps = download_mbps or speed
+            elif part.startswith("upload"):
+                upload_mbps = upload_mbps or speed
+            else:
+                unlabeled_speeds.append(speed)
 
-        if ping is None and ("ping" in low and "result" not in low):
-            ping = pick(ms_pat, t)
-        if idle is None and "idle latency" in low:
-            idle = pick(ms_pat, t)
-        if dlat is None and "download latency" in low:
-            dlat = pick(ms_pat, t)
-        if ulat is None and "upload latency" in low:
-            ulat = pick(ms_pat, t)
+        if ping_ms is None and ("ping" in label and "result" not in label):
+            ping_ms = extract_first_measurement(latency_pattern, token)
+        # Android may expose one combined description or a node per latency.
+        for name, value in labeled_latency.findall(label):
+            latencies.setdefault(name, value)
 
-    # Fallbacks: first two Mbps anywhere
-    if dl is None or ul is None:
-        mb = []
-        for t in tokens:
-            v = pick(mbps_pat, t)
-            if v:
-                mb.append(v)
-        if dl is None and len(mb) >= 1:
-            dl = mb[0]
-        if ul is None and len(mb) >= 2:
-            ul = mb[1]
-
-    # If ping missing, use idle (Speedtest usually equates ping to idle latency)
-    if ping is None and idle is not None:
-        ping = idle
-
-    def clean(v):
-        return (v.strip() if v and re.match(r'^\d+(?:\.\d+)?$', v.strip()) else None)
+    # Use screen order only when both readings are unlabeled and unambiguous.
+    if download_mbps is None and upload_mbps is None and len(unlabeled_speeds) == 2:
+        download_mbps, upload_mbps = unlabeled_speeds
 
     return {
-        "download_mbps": clean(dl),
-        "upload_mbps": clean(ul),
-        "ping_ms": clean(ping),
-        "idle_ms": clean(idle),
-        "download_latency_ms": clean(dlat),
-        "upload_latency_ms": clean(ulat),
+        "download_mbps": download_mbps,
+        "upload_mbps": upload_mbps,
+        "ping_ms": ping_ms or latencies.get("idle"),
+        "idle_ms": latencies.get("idle"),
+        "download_latency_ms": latencies.get("download"),
+        "upload_latency_ms": latencies.get("upload"),
     }
 
 
