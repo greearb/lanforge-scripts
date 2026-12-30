@@ -20,7 +20,6 @@ logger = logging.getLogger(__name__)
 UI_XML_NAME = "speedtest_view.xml"
 
 
-# Here serial will be in the form of 1.3.RZ8RB24HXNE instead of RZ8RB24HXNE Since ADB helpers only work with serials like RZ8RB24HXNE
 # ----------------- ADB helpers -----------------
 def adb_shell(serial, *args):
     return subprocess.run(
@@ -32,16 +31,26 @@ def adb_run(serial, *args):
     return subprocess.run(["adb", "-s", serial, "shell", *args])
 
 
-def adb_pull(serial, remote_path, local_path):
-    return subprocess.run(
-        ["adb", "-s", serial, "pull", remote_path, local_path],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def read_android_ui_xml(serial):
+    """Return only a complete hierarchy from this capture."""
+    remote_xml = f"/sdcard/{UI_XML_NAME}"
+    # UIAutomator can exit with status 0 on an idle timeout and leave the old file intact.
+    clear = adb_shell(serial, "rm", "-f", remote_xml)
+    if clear.returncode:
+        logger.warning("[%s] Could not clear previous UI dump: %s", serial, clear.stderr.strip())
+        return ""
 
+    dump = adb_shell(serial, "uiautomator", "dump", "--compressed", remote_xml)
+    message = (dump.stderr or dump.stdout).strip()
+    if dump.returncode or "error:" in message.lower():
+        logger.warning("[%s] UI capture failed: %s", serial, message)
+        return ""
 
-def dump_ui(serial, remote_xml):
-    out = adb_shell(serial, "uiautomator", "dump", "--compressed", remote_xml)
-    if out.stderr.strip():
-        print(f"[{serial}] uiautomator dump stderr: {out.stderr.strip()}")
+    result = adb_shell(serial, "cat", remote_xml)
+    if result.returncode or not result.stdout.rstrip().endswith("</hierarchy>"):
+        logger.warning("[%s] Missing or incomplete UI dump: %s", serial, result.stderr.strip())
+        return ""
+    return result.stdout
 
 
 # ----------------- Parsing helpers -----------------
@@ -119,7 +128,6 @@ def parse_speedtest_from_xml(xml_text):
 class SpeedtestAdb:
     def __init__(self):
         self.WAIT_DURATION = 50
-        self.REMOTE_XML = f"/sdcard/{UI_XML_NAME}"
         self.PACKAGE_NAME = "org.zwanoo.android.speedtest"
 
     def get_connected_devices(self):
@@ -166,19 +174,9 @@ class SpeedtestAdb:
         adb_run(serial, "am", "force-stop", self.PACKAGE_NAME)
 
     def dump_and_parse_results(self, serial, retries=6, delay=4):
-        # local_dir = Path("adb_results")
-        # local_dir.mkdir(exist_ok=True)
-        local_xml = Path(f"{serial}_{UI_XML_NAME}")
-        tokens = None
         for attempt in range(1, retries + 1):
-            dump_ui(serial, self.REMOTE_XML)
-            adb_pull(serial, self.REMOTE_XML, str(local_xml))
-
-            if local_xml.exists() and local_xml.stat().st_size > 0:
-                xml_text = local_xml.read_text(encoding="utf-8", errors="ignore")
-                if attempt == 1:
-                    tokens, _ = parse_visible_tokens_and_nodes(xml_text)
-                    print(f"[{serial}] Preview tokens (attempt {attempt}):\n" + "\n".join(tokens[:40]) + "\n")
+            xml_text = read_android_ui_xml(serial)
+            if xml_text:
                 res = parse_speedtest_from_xml(xml_text)
 
                 # ? Accept as soon as download & upload are present
@@ -186,21 +184,12 @@ class SpeedtestAdb:
                     if res.get("ping_ms") is None and res.get("idle_ms"):
                         res["ping_ms"] = res["idle_ms"]
                     return res
-
-            print(f"[{serial}] Results not ready (try {attempt}/{retries})?")
-            print(tokens[:40] if tokens else "No tokens yet")
             time.sleep(delay)
         return None
 
     def detect_and_handle_error_popup(self, serial):
         """Detect Ookla 'Test failed to complete' error popup and tap OK if visible."""
-        dump_ui(serial, self.REMOTE_XML)
-        local_xml = Path(f"{serial}_{UI_XML_NAME}")
-        adb_pull(serial, self.REMOTE_XML, str(local_xml))
-        if not local_xml.exists():
-            return False
-
-        xml_text = local_xml.read_text(encoding="utf-8", errors="ignore")
+        xml_text = read_android_ui_xml(serial)
         tokens, nodes = parse_visible_tokens_and_nodes(xml_text)
         if any("Test failed to complete" in t or "check your connection" in t for t in tokens):
             print(f"[{serial}] Detected Ookla connection error popup. Tapping OK...")
