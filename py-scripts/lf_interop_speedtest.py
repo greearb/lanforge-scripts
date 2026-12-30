@@ -204,7 +204,7 @@ class SpeedTest(Realm):
         self.robot_iteration_count = 0
         self.total_robot_tests = 0
         self.total_floors = 1
-        self.result_wait_timeout = 180
+        self.result_wait_timeout = 210
         self.background_ping = None
         self.wifi_analysis_stats = {}
         self.wifi_analysis_log = None
@@ -323,12 +323,13 @@ class SpeedTest(Realm):
         expected_ips = self.get_expected_post_ips()
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if all(self.has_post_for(ip) for ip in expected_ips):
-                return True
-            if self.is_stopped_by_user():
-                return False
+            if all(self.has_post_for(ip) for ip in expected_ips) or self.is_stopped_by_user():
+                break
             time.sleep(poll_interval)
-        return False
+
+        received = sum(self.has_post_for(ip) for ip in expected_ips)
+        print(f"[WAIT] Received {received}/{len(expected_ips)} Speedtest POSTs.")
+        return received == len(expected_ips)
 
     def write_results_to_csv(self, current_iter, csv_file):
         """Write speed test results to CSV file for a specific iteration.
@@ -1465,14 +1466,12 @@ class SpeedTest(Realm):
         self.generic_endps_profile.created_cx = []
         self.generic_endps_profile.created_endp = []
 
-    def generate_report(self, result_dir_name, do_webgui=False, per_post_timeout=120, poll_interval=2):
+    def generate_report(self, result_dir_name, do_webgui=False):
         """Generate comprehensive speed test report with graphs and tables.
 
         Args:
             result_dir_name (str): Directory name for report output
             do_webgui (bool): Whether the test is triggered from WEBGUI
-            per_post_timeout (int): Timeout for POST operations in seconds
-            poll_interval (int): Interval for polling operations in seconds
         """
         report = lf_report(
             _output_pdf="speedtest.pdf",
@@ -1508,20 +1507,6 @@ class SpeedTest(Realm):
 
         roster.sort(key=lambda r: (str(r["hostname"]), str(r["ip"])))
         device_count = len(roster)
-
-        def wait_for_iteration_posts(iter_idx, expected, timeout_s=per_post_timeout, sleep_s=poll_interval):
-            start = time.time()
-            while True:
-                # how many rows do we have recorded for this iteration?
-                iter_block = self.iteration_dict.get(iter_idx, None)
-                have = len(iter_block["ip"]) if iter_block and "ip" in iter_block else 0
-                if have >= expected:
-                    print(f"[WAIT] Iteration {iter_idx}: received {have}/{expected} posts continuing.")
-                    return True
-                if time.time() - start >= timeout_s:
-                    print(f"[WAIT] Iteration {iter_idx}: timed out at {have}/{expected} posts after {timeout_s}s.")
-                    return False
-                time.sleep(sleep_s)
 
         try:
             if self.robot_test:
@@ -1735,9 +1720,6 @@ class SpeedTest(Realm):
             print('ROSTER:', roster)
             for iter_idx in iteration_range:
                 print('Iteration DATA:', self.iteration_dict)
-
-                # Wait until we have m rows or timing out
-                wait_for_iteration_posts(iter_idx, expected=device_count)
 
                 iter_block = self.iteration_dict.get(iter_idx, {
                     'ip': [], 'hostname': [], 'download_speed': [], 'upload_speed': [], 'download_lat': [], 'upload_lat': []
