@@ -360,27 +360,29 @@ def speed_test_using_cli():
         result = subprocess.run(
             ["speedtest-cli", "--csv"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-        fields = list(csv.reader([result.stdout.strip()]))[0]
-        d = float(fields[5]) / 1_000_000 if fields[5] else 0.0
-        u = float(fields[6]) / 1_000_000 if fields[6] else 0.0
-        p = float(fields[7]) if fields[7] else 0.0
-        print(f"\nDownload: {d:.2f} Mbps")
-        print(f"Upload  : {u:.2f} Mbps")
-        print(f"Ping    : {p:.2f} ms")
-        return f"{d:.2f}", f"{u:.2f}", f"{p:.2f}"
+        fields = next(csv.reader([result.stdout.strip()]))
+        # speedtest-cli CSV columns 5–7 are ping (ms), download and upload (bit/s).
+        ping_text, download_bps, upload_bps = fields[5:8]
+        download_mbps = float(download_bps) / 1_000_000
+        upload_mbps = float(upload_bps) / 1_000_000
+        ping_ms = float(ping_text)
+        print(f"\nDownload: {download_mbps:.2f} Mbps")
+        print(f"Upload  : {upload_mbps:.2f} Mbps")
+        print(f"Ping    : {ping_ms:.2f} ms")
+        return f"{download_mbps:.2f}", f"{upload_mbps:.2f}", f"{ping_ms:.2f}"
     except subprocess.CalledProcessError as e:
-        print("Error running speedtest-cli:", e.stderr)
-        return "0.00", "0.00", "0.00"
+        logger.error("Error running speedtest-cli: %s", e.stderr)
+        raise
 
 
 # ----------------- main -----------------
 def parse_args():
-    p = argparse.ArgumentParser(description='Speed Test')
-    p.add_argument('--type', choices=['cli', 'ookla', 'adb'], default='ookla')
-    p.add_argument('--adb_devices', help='Comma-separated ADB serials (default: all connected)')
-    p.add_argument('--ip', help='IP address (for adb)')
-    p.add_argument('--post_url', help='Optional: POST results JSON to this URL')
-    return p.parse_args()
+    parser = argparse.ArgumentParser(description='Speed Test')
+    parser.add_argument('--type', choices=['cli', 'ookla', 'adb'], default='ookla')
+    parser.add_argument('--adb_devices', help='Comma-separated ADB serials (default: all connected)')
+    parser.add_argument('--ip', help='Device IP address to include in the results')
+    parser.add_argument('--post_url', help='Optional: POST results JSON to this URL')
+    return parser.parse_args()
 
 
 def maybe_post(post_url, payload):
@@ -398,20 +400,22 @@ def main():
     args = parse_args()
     if args.type != 'adb':
         if args.type == 'ookla':
-            download, upload, idle, dlat, ulat = speed_test_by_ookla()
+            (download_mbps, upload_mbps, idle_latency_ms,
+             download_latency_ms, upload_latency_ms) = speed_test_by_ookla()
         else:
-            download, upload, ping = speed_test_using_cli()
-            idle = dlat = ulat = "N/A"
+            download_mbps, upload_mbps, ping_ms = speed_test_using_cli()
+            idle_latency_ms = ping_ms
+            download_latency_ms = upload_latency_ms = "N/A"
 
         payload = {
-            "ip": args.ip,  # os.popen("hostname -I 2>/dev/null").read().strip().split()[0] if os.name != "nt" else ""
+            "ip": args.ip,
             "hostname": os.environ.get("COMPUTERNAME") or os.popen("hostname").read().strip(),
             "serial": None,
-            "download_mbps": str(download),
-            "upload_mbps": str(upload),
-            "idle_ms": str(idle).replace(" ms", ""),
-            "download_latency_ms": str(dlat).replace(" ms", ""),
-            "upload_latency_ms": str(ulat).replace(" ms", ""),
+            "download_mbps": str(download_mbps),
+            "upload_mbps": str(upload_mbps),
+            "idle_ms": str(idle_latency_ms).replace(" ms", ""),
+            "download_latency_ms": str(download_latency_ms).replace(" ms", ""),
+            "upload_latency_ms": str(upload_latency_ms).replace(" ms", ""),
         }
         maybe_post(args.post_url, payload)
         return
