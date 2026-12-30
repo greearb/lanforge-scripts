@@ -220,11 +220,11 @@ class SpeedTest(Realm):
 
         else:
             self.robot_test = False
+        # ADB runs on the LANforge host, outside the laptop Wi-Fi VRF.
+        self._android_post_url = f"http://{self.manager_ip}:5050/api/speedtest"
         if self.upstream_port:
             self.upstream_port = self.change_port_to_ip(self.upstream_port)
-            self._post_url = f"http://{self.upstream_port}:5050/api/speedtest"
-        else:
-            self._post_url = f"http://{self.manager_ip}:5050/api/speedtest"
+        self._post_url = f"http://{self.upstream_port or self.manager_ip}:5050/api/speedtest"
 
         self._start_ingest_server()
 
@@ -1145,7 +1145,7 @@ class SpeedTest(Realm):
                 if dev_type == 'Android':
                     serial = dev.get('serial')
                     if serial:
-                        dev['cmd'] = android_speedtest_command(serial, ip_address, self._post_url)
+                        dev['cmd'] = android_speedtest_command(serial, ip_address, self._android_post_url)
                 else:
                     # For laptop devices
                     if 'Linux' in dev_type:
