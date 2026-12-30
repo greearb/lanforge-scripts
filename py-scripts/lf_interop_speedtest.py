@@ -65,6 +65,7 @@ import sys
 import os
 import csv
 import time
+import ntpath
 import shlex
 import shutil
 import importlib
@@ -95,6 +96,10 @@ except ImportError:
 # from lf_robo_base_class import RobotClass  # Fake
 
 logger = logging.getLogger(__name__)
+
+WINDOWS_SPEEDTEST_DIR = r".\local\real_application_test\speed_test"
+LINUX_SPEEDTEST_DIR = "/home/lanforge/local/real_application_test/speed_test"
+MAC_SPEEDTEST_DIR = "/Users/lanforge/local/real_application_test/speed_test"
 
 # The ADB resource must have this checkout at the same absolute path.
 ANDROID_TEST_SCRIPT = os.path.join(
@@ -1079,6 +1084,22 @@ class SpeedTest(Realm):
 
         return resource_data
 
+    def laptop_command(self, dev_type, device_key, ip_address):
+        """Build a command for the remote laptop, using its own path conventions."""
+        args = ["--type", self.type, *speedtest_args(ip_address, self._post_url)]
+        if "Windows" in dev_type:
+            launcher = ntpath.join(WINDOWS_SPEEDTEST_DIR, "speedtest.bat")
+            return " ".join(f'"{arg}"' for arg in [launcher, *args])
+        if "Mac" in dev_type:
+            command = ["sudo", "-H", "-u", "lanforge", "bash",
+                       os.path.join(MAC_SPEEDTEST_DIR, "ctspeedtest.bash"), *args]
+            return " ".join(shlex.quote(arg) for arg in command)
+
+        interface = device_key.split(".", 2)[-1]
+        command = ["bash", os.path.join(LINUX_SPEEDTEST_DIR, "ctspeedtest.bash"), interface, *args]
+        login_command = " ".join(shlex.quote(arg) for arg in command)
+        return f"su - lanforge -c {shlex.quote(login_command)}"
+
     def get_resource_data(self):
         """Retrieve and select device resources from LANforge controller.
 
@@ -1147,33 +1168,7 @@ class SpeedTest(Realm):
                     if serial:
                         dev['cmd'] = android_speedtest_command(serial, ip_address, self._android_post_url)
                 else:
-                    # For laptop devices
-                    if 'Linux' in dev_type:
-                        port_name = device_key.split('.')[-1] if '.' in device_key else device_key
-                        dev['cmd'] = (
-                            f"DISPLAY=:1 ./vrf_exec.bash {port_name} python3 ookla.py --type {self.type}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
-                    elif 'Windows' in dev_type:
-                        dev['cmd'] = (
-                            f"py ookla.py --type {self.type}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
-                    elif 'Mac' in dev_type:
-                        dev['cmd'] = (
-                            f"python3 ookla.py --type {self.type}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
-                    else:
-                        # Default command for other devices
-                        dev['cmd'] = (
-                            f"python3 ookla.py --type {self.type}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
+                    dev['cmd'] = self.laptop_command(dev_type, device_key, ip_address)
         else:
             print(" No compatible devices found.")
 
