@@ -31,7 +31,7 @@ def adb_run(serial, *args):
     return subprocess.run(["adb", "-s", serial, "shell", *args])
 
 
-def read_android_ui_xml(serial):
+def read_adb_ui_xml(serial):
     """Return only a complete hierarchy from this capture."""
     remote_xml = f"/sdcard/{UI_XML_NAME}"
     # UIAutomator can exit with status 0 on an idle timeout and leave the old file intact.
@@ -51,6 +51,34 @@ def read_android_ui_xml(serial):
         logger.warning("[%s] Missing or incomplete UI dump: %s", serial, result.stderr.strip())
         return ""
     return result.stdout
+
+
+def read_android_ui_xml(serial):
+    """Use UIAutomator2 if the shell command cannot capture a busy screen."""
+    xml_text = read_adb_ui_xml(serial)
+    if xml_text:
+        return xml_text
+
+    try:
+        import uiautomator2
+    except ImportError:
+        logger.warning("[%s] uiautomator2 unavailable; will retry with ADB", serial)
+        return ""
+
+    logger.info("[%s] Retrying UI capture with uiautomator2", serial)
+    device = None
+    try:
+        device = uiautomator2.connect(serial)
+        return device.dump_hierarchy(compressed=True)
+    except Exception as error:
+        logger.warning("[%s] uiautomator2 capture failed: %s", serial, error)
+        return ""
+    finally:
+        if device is not None:
+            try:
+                device.stop_uiautomator()
+            except Exception as error:
+                logger.warning("[%s] uiautomator2 cleanup failed: %s", serial, error)
 
 
 # ----------------- Parsing helpers -----------------
