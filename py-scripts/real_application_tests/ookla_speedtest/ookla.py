@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import logging
 import time
 import csv
 import tempfile
@@ -11,10 +12,11 @@ from pathlib import Path
 
 try:
     import requests
-except Exception:
+except ImportError:
     requests = None
 
 
+logger = logging.getLogger(__name__)
 UI_XML_NAME = "speedtest_view.xml"
 
 
@@ -385,25 +387,14 @@ def maybe_post(post_url, payload):
     if not post_url:
         return
     if requests is None:
-        print("[WARN] requests not available; skipping POST")
-        return
-    try:
-        headers = {
-            'Content-Type': 'application/json',
-        }
-        r = requests.post(post_url, json=payload, timeout=5, headers=headers)
-
-        print('-----------------------------------[POST]------------------------------------')
-        print('[POST] Sending payload to POST URL:', post_url)
-        print(payload)
-        print(f"[STATUS CODE] {r.status_code}")
-        print('-----------------------------------------------------------------------------')
-
-    except Exception as e:
-        print(f"[POST] failed: {e}")
+        raise RuntimeError("Install requests to submit Speedtest results with --post_url")
+    response = requests.post(post_url, json=payload, timeout=5)
+    response.raise_for_status()
+    logger.info("Submitted Speedtest results for %s (HTTP %s)", payload.get("ip"), response.status_code)
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     args = parse_args()
     if args.type != 'adb':
         if args.type == 'ookla':
