@@ -127,7 +127,7 @@ def parse_speedtest_from_xml(xml_text):
 # ----------------- Android runner -----------------
 class SpeedtestAdb:
     def __init__(self):
-        self.WAIT_DURATION = 50
+        self.WAIT_DURATION = 35
         self.PACKAGE_NAME = "org.zwanoo.android.speedtest"
 
     def get_connected_devices(self):
@@ -136,8 +136,7 @@ class SpeedtestAdb:
         return [line.split()[0] for line in lines if "device" in line and "unauthorized" not in line]
 
     def launch_speedtest_app(self, serial):
-        print(f"[{serial}] Launching Speedtest app...")
-        #  adb -s J0AA002436J82910421 shell monkey -p org.zwanoo.android.speedtest -c android.intent.category.LAUNCHER 1
+        logger.info("[%s] Launching Speedtest app...", serial)
         adb_run(serial, "monkey", "-p", self.PACKAGE_NAME, "-c", "android.intent.category.LAUNCHER", "1")
 
         time.sleep(10)
@@ -165,99 +164,89 @@ class SpeedtestAdb:
         adb_run(serial, "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
 
     def stop_speedtest_app(self, serial):
-        print(f"[{serial}] Stopping Speedtest app?")
+        logger.info("[%s] Stopping Speedtest app.", serial)
         adb_run(serial, "am", "force-stop", self.PACKAGE_NAME)
 
-    def dump_and_parse_results(self, serial, retries=6, delay=4):
-        for attempt in range(1, retries + 1):
+    def dump_and_parse_results(self, serial, deadline, delay=4):
+        """Read both speeds or signal a retry when Ookla reports a connection failure."""
+        attempt = 0
+        while time.monotonic() < deadline:
+            attempt += 1
             xml_text = read_android_ui_xml(serial)
             if xml_text:
-                res = parse_speedtest_from_xml(xml_text)
-
-                # ? Accept as soon as download & upload are present
-                if res.get("download_mbps") and res.get("upload_mbps"):
-                    if res.get("ping_ms") is None and res.get("idle_ms"):
-                        res["ping_ms"] = res["idle_ms"]
-                    return res
+                if self.detect_and_handle_error_popup(serial, xml_text):
+                    return None
+                measurements = parse_speedtest_from_xml(xml_text)
+                if measurements["download_mbps"] is not None and measurements["upload_mbps"] is not None:
+                    return measurements
+                logger.info("[%s] Capture %d: waiting for both speeds (download=%s, upload=%s)",
+                            serial, attempt, measurements["download_mbps"], measurements["upload_mbps"])
+            else:
+                logger.info("[%s] Capture %d failed, retrying the same test", serial, attempt)
             time.sleep(delay)
-        return None
+        raise TimeoutError(f"[{serial}] Missing download or upload before the deadline")
 
-    def detect_and_handle_error_popup(self, serial):
-        """Detect Ookla 'Test failed to complete' error popup and tap OK if visible."""
-        xml_text = read_android_ui_xml(serial)
-        tokens, nodes = parse_visible_tokens_and_nodes(xml_text)
-        if any("Test failed to complete" in t or "check your connection" in t for t in tokens):
-            print(f"[{serial}] Detected Ookla connection error popup. Tapping OK...")
-            for n in nodes:
-                if n["text"].lower() == "ok" and n["bounds"]:
-                    x = (n["bounds"][0] + n["bounds"][2]) // 2
-                    y = (n["bounds"][1] + n["bounds"][3]) // 2
-                    adb_run(serial, "input", "tap", str(x), str(y))
-                    time.sleep(1)
-                    return True
-            # Fallback tap in bottom-center if 'OK' bounds not found
-            size = adb_shell(serial, "wm", "size").stdout
-            m = re.search(r'(\d+)\s*x\s*(\d+)', size)
-            if m:
-                w, h = map(int, m.groups())
-                adb_run(serial, "input", "tap", str(w // 2), str(int(h * 0.8)))
-                time.sleep(1)
-            return True
-        return False
+    def detect_and_handle_error_popup(self, serial, xml_text):
+        """Dismiss the Speedtest connection error if its OK button is visible."""
+        if "test failed to complete" not in xml_text.lower() and "check your connection" not in xml_text.lower():
+            return False
+        logger.warning("[%s] Ookla reported a connection error", serial)
+        _, nodes = parse_visible_tokens_and_nodes(xml_text)
+        for node in nodes:
+            if node["text"].lower() == "ok" and node["bounds"]:
+                self.tap_center(serial, node["bounds"])
+                break
+        return True
 
     def run_speedtest_on_device(self, serial, ip, post_url):
         # reduce animations to help dumps
-        for k in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
-            adb_run(serial, "settings", "put", "global", k, "0")
+        for animation_setting in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+            adb_run(serial, "settings", "put", "global", animation_setting, "0")
 
-        # Waiting a bit before launching app
-        self.stop_speedtest_app(serial)
-        self.launch_speedtest_app(serial)
-        self.tap_go_button(serial)
+        # Leave time for cleanup and the POST before the controller stops the endpoint.
+        deadline = time.monotonic() + 180
+        try:
+            for attempt in range(2):
+                self.stop_speedtest_app(serial)
+                self.launch_speedtest_app(serial)
+                self.tap_go_button(serial)
+                time.sleep(self.WAIT_DURATION)
+                results = self.dump_and_parse_results(serial, deadline)
+                if results is not None:
+                    break
+                if attempt or deadline - time.monotonic() < self.WAIT_DURATION + 15:
+                    raise RuntimeError(f"[{serial}] Ookla could not complete the test")
+                logger.info("[%s] Retrying Speedtest after connection error", serial)
+        finally:
+            self.stop_speedtest_app(serial)
 
-        time.sleep(self.WAIT_DURATION)
-
-        print(f"[{serial}] Reading results from UI")
-        results = self.dump_and_parse_results(serial)
-
-        if not (results and results.get("download_mbps") and results.get("upload_mbps")):
-            results = self.dump_and_parse_results(serial)
-            print(f"[{serial}] Falling back to Share Clipboard parse ")
-            print(f"[{serial}] Reading results from UI")
-
-        if not results:
-            print(f"[{serial}] Could not parse results.")
-            return None
-
-        d = results.get("download_mbps") or "0.00"
-        u = results.get("upload_mbps") or "0.00"
-        p = results.get("ping_ms") or "0.00"
-        il = results.get("idle_ms") or "N/A"
-        dl = results.get("download_latency_ms") or "N/A"
-        ul = results.get("upload_latency_ms") or "N/A"
+        download_mbps = results["download_mbps"]
+        upload_mbps = results["upload_mbps"]
+        ping_ms = results.get("ping_ms") or "N/A"
+        idle_latency_ms = results.get("idle_ms") or "N/A"
+        download_latency_ms = results.get("download_latency_ms") or "N/A"
+        upload_latency_ms = results.get("upload_latency_ms") or "N/A"
 
         # Print exactly like desktop
-        print(f" Download Speed     : {d} Mbps")
-        print(f" Upload Speed       : {u} Mbps")
-        print(f" Idle Latency       : {il} ms")
-        print(f" Download Latency   : {dl} ms")
-        print(f" Upload Latency     : {ul} ms")
-
-        self.stop_speedtest_app(serial)
+        print(f" Download Speed     : {download_mbps} Mbps")
+        print(f" Upload Speed       : {upload_mbps} Mbps")
+        print(f" Idle Latency       : {idle_latency_ms} ms")
+        print(f" Download Latency   : {download_latency_ms} ms")
+        print(f" Upload Latency     : {upload_latency_ms} ms")
 
         payload = {
             "ip": ip,
             "hostname": None,
             "serial": serial,
-            "download_mbps": d,
-            "upload_mbps": u,
-            "idle_ms": il,
-            "download_latency_ms": dl,
-            "upload_latency_ms": ul,
+            "download_mbps": download_mbps,
+            "upload_mbps": upload_mbps,
+            "idle_ms": idle_latency_ms,
+            "download_latency_ms": download_latency_ms,
+            "upload_latency_ms": upload_latency_ms,
         }
         maybe_post(post_url, payload)
-        return {"serial": serial, "download": d, "upload": u, "ping": p,
-                "idle": il, "dlat": dl, "ulat": ul}
+        return {"serial": serial, "download": download_mbps, "upload": upload_mbps, "ping": ping_ms,
+                "idle": idle_latency_ms, "dlat": download_latency_ms, "ulat": upload_latency_ms}
 
 
 # ----------------- Desktop Selenium -----------------
@@ -476,19 +465,22 @@ def main():
 
     else:
         android = SpeedtestAdb()
-        devices = [s.strip() for s in args.adb_devices.split(',')] if args.adb_devices else android.get_connected_devices()
+        devices = (
+            [serial.strip() for serial in args.adb_devices.split(',')]
+            if args.adb_devices else android.get_connected_devices()
+        )
         if not devices:
-            print("No connected ADB devices found.")
+            logger.error("No connected ADB devices found.")
             return
-        print(f"Found {len(devices)} device(s): {devices}")
+        logger.info("Found %d device(s): %s", len(devices), devices)
 
-        results = []
-        with concurrent.futures.ThreadPoolExecutor() as ex:
-            # TODO: since ip takes only one value, we are passing same ip to all android devices this needs to be fixed if we run for multiple devices at once
-            for f in concurrent.futures.as_completed([ex.submit(android.run_speedtest_on_device, s, args.ip, args.post_url) for s in devices]):
-                r = f.result()
-                if r:
-                    results.append(r)
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            tasks = [
+                executor.submit(android.run_speedtest_on_device, serial, args.ip, args.post_url)
+                for serial in devices
+            ]
+            for task in concurrent.futures.as_completed(tasks):
+                task.result()  # Propagate errors from the device worker.
 
 
 if __name__ == "__main__":
