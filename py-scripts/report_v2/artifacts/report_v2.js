@@ -79,8 +79,15 @@
     if (payload.xAxisType === "value") { option.xAxis.type = "value"; }
     if (payload.xAxisMax) { option.xAxis.max = payload.xAxisMax; }
     if (payload.yAxisCategories) { option.yAxis.type = "category"; option.yAxis.data = payload.yAxisCategories; }
-    if (payload.clockOffsetSeconds !== undefined) {
+    if (payload.clockOffsetSeconds !== undefined || payload.startEpoch !== undefined) {
       var clockLabel = function (value) {
+        // with a start time the elapsed seconds are shown as the date and clock time of the test, e.g. 28/12 05:41:54 AM
+        if (payload.startEpoch !== undefined) {
+          var d = new Date((payload.startEpoch + Number(value)) * 1000);
+          var two = function (n) { return String(n).padStart(2, "0"); };
+          return two(d.getDate()) + "/" + two(d.getMonth() + 1) + " " + two(d.getHours() % 12 || 12) + ":" + two(d.getMinutes()) + ":" +
+            two(d.getSeconds()) + " " + (d.getHours() < 12 ? "AM" : "PM");
+        }
         var seconds = ((Math.round(Number(value) + payload.clockOffsetSeconds) % 86400) + 86400) % 86400;
         return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
           .map(function (part) { return String(part).padStart(2, "0"); }).join(":");
