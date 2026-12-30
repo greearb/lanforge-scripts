@@ -65,6 +65,8 @@ import sys
 import os
 import csv
 import time
+import ntpath
+import shlex
 import shutil
 import importlib
 import logging
@@ -95,6 +97,30 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+WINDOWS_SPEEDTEST_DIR = r".\local\real_application_test\speed_test"
+LINUX_SPEEDTEST_DIR = "/home/lanforge/local/real_application_test/speed_test"
+MAC_SPEEDTEST_DIR = "/Users/lanforge/local/real_application_test/speed_test"
+
+# The ADB resource must have this checkout at the same absolute path.
+ANDROID_TEST_SCRIPT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "real_application_tests", "ookla_speedtest", "ookla.py"
+)
+
+
+def speedtest_args(ip_address, post_url):
+    """Build the result reporting arguments shared by Android and laptops."""
+    args = ["--post_url", post_url] if post_url else []
+    return [*args, "--ip", ip_address]
+
+
+def android_speedtest_command(serial, ip_address, post_url):
+    """Run the repository helper as the LANforge user on the ADB resource."""
+    args = ["python3", ANDROID_TEST_SCRIPT, "--type", "adb", "--adb_devices", serial]
+    args.extend(speedtest_args(ip_address, post_url))
+    command = " ".join(shlex.quote(arg) for arg in args)
+    return f"su - lanforge -c {shlex.quote(command)}"
+
+
 if sys.version_info[0] != 3:
     print("This script requires Python3")
     exit()
@@ -123,7 +149,10 @@ class SpeedTest(Realm):
             rotation=None,
             upstream_port=None,
             do_webgui=False,
-            get_live_view=False):
+            get_live_view=False,
+            windows_dir=WINDOWS_SPEEDTEST_DIR,
+            linux_dir=LINUX_SPEEDTEST_DIR,
+            mac_dir=MAC_SPEEDTEST_DIR):
         super().__init__(
             lfclient_host=manager_ip,
             debug_=_debug_on)
@@ -140,6 +169,9 @@ class SpeedTest(Realm):
         self.do_interoperability = do_interoperability
         self.result_dir = result_dir
         self.type = type
+        self.windows_dir = windows_dir
+        self.linux_dir = linux_dir
+        self.mac_dir = mac_dir
         self.devices_data = {}
         self.android_data = {}
         self.laptop_data = {}
@@ -199,11 +231,11 @@ class SpeedTest(Realm):
 
         else:
             self.robot_test = False
+        # ADB runs on the LANforge host, outside the laptop Wi-Fi VRF.
+        self._android_post_url = f"http://{self.manager_ip}:5050/api/speedtest"
         if self.upstream_port:
             self.upstream_port = self.change_port_to_ip(self.upstream_port)
-            self._post_url = f"http://{self.upstream_port}:5050/api/speedtest"
-        else:
-            self._post_url = f"http://{self.manager_ip}:5050/api/speedtest"
+        self._post_url = f"http://{self.upstream_port or self.manager_ip}:5050/api/speedtest"
 
         self._start_ingest_server()
 
@@ -1058,6 +1090,22 @@ class SpeedTest(Realm):
 
         return resource_data
 
+    def laptop_command(self, dev_type, device_key, ip_address):
+        """Build a command for the remote laptop, using its own path conventions."""
+        args = ["--type", self.type, *speedtest_args(ip_address, self._post_url)]
+        if "Windows" in dev_type:
+            launcher = ntpath.join(self.windows_dir, "speedtest.bat")
+            return " ".join(f'"{arg}"' for arg in [launcher, *args])
+        if "Mac" in dev_type:
+            command = ["sudo", "-H", "-u", "lanforge", "bash",
+                       os.path.join(self.mac_dir, "ctspeedtest.bash"), *args]
+            return " ".join(shlex.quote(arg) for arg in command)
+
+        interface = device_key.split(".", 2)[-1]
+        command = ["bash", os.path.join(self.linux_dir, "ctspeedtest.bash"), interface, *args]
+        login_command = " ".join(shlex.quote(arg) for arg in command)
+        return f"su - lanforge -c {shlex.quote(login_command)}"
+
     def get_resource_data(self):
         """Retrieve and select device resources from LANforge controller.
 
@@ -1124,39 +1172,9 @@ class SpeedTest(Realm):
                 if dev_type == 'Android':
                     serial = dev.get('serial')
                     if serial:
-                        dev['cmd'] = (
-                            f"python3 ookla.py --type adb --adb_devices {serial}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
+                        dev['cmd'] = android_speedtest_command(serial, ip_address, self._android_post_url)
                 else:
-                    # For laptop devices
-                    if 'Linux' in dev_type:
-                        port_name = device_key.split('.')[-1] if '.' in device_key else device_key
-                        dev['cmd'] = (
-                            f"DISPLAY=:1 ./vrf_exec.bash {port_name} python3 ookla.py --type {self.type}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
-                    elif 'Windows' in dev_type:
-                        dev['cmd'] = (
-                            f"py ookla.py --type {self.type}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
-                    elif 'Mac' in dev_type:
-                        dev['cmd'] = (
-                            f"python3 ookla.py --type {self.type}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
-                    else:
-                        # Default command for other devices
-                        dev['cmd'] = (
-                            f"python3 ookla.py --type {self.type}"
-                            f"{' --post_url ' + self._post_url if self._post_url else ''}"
-                            f" --ip {ip_address}"
-                        )
+                    dev['cmd'] = self.laptop_command(dev_type, device_key, ip_address)
         else:
             print(" No compatible devices found.")
 
@@ -1963,6 +1981,12 @@ def main():
         default='',
         help='Directory to store test results')
 
+    optional.add_argument('--windows_dir', default=WINDOWS_SPEEDTEST_DIR,
+                          help='Speedtest folder containing speedtest.bat on Windows laptops')
+    optional.add_argument('--linux_dir', default=LINUX_SPEEDTEST_DIR,
+                          help='Speedtest folder containing ctspeedtest.bash on Linux laptops')
+    optional.add_argument('--mac_dir', default=MAC_SPEEDTEST_DIR,
+                          help='Speedtest folder containing ctspeedtest.bash on macOS laptops')
     optional.add_argument(
         '--type',
         choices=['cli', 'ookla'],
@@ -2049,6 +2073,9 @@ def main():
         do_interoperability=args.do_interoperability,
         result_dir=args.result_dir,
         type=args.type,
+        windows_dir=args.windows_dir,
+        linux_dir=args.linux_dir,
+        mac_dir=args.mac_dir,
         robot_test=args.robot_test,
         robot_ip=args.robot_ip,
         coordinate=args.coordinate,
